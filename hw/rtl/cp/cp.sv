@@ -34,9 +34,11 @@
 //      就能管住握手,再用 cp_ret_state 记住"做完回哪个态"—— 一个状态复用给
 //      读行/读字/写字/信号量读写等全部 7 类访问。
 //    · 64B 行缓冲(line_buf / line_base / line_valid)把"连续取十几个字"摊成
-//      1 次突发。它的生命周期严格等于一条命令(ST_UPD_FIN 里无条件清 valid),
-//      因为 host 可以把 HEAD / QUEUE_BASE 搬回已消费区域,跨命令缓存会读到
-//      旧命令的字节(§6.1 的正确性要求,不是优化取舍)。
+//      1 次突发。命令行走 cmd_cache;LOAD_KERNEL 的镜像行则用 OP_RD_STREAM
+//      直接读进同一个缓冲(镜像不入命令缓存,避免每行只读一次的流式数据
+//      把命令环的行挤出去)。它的生命周期严格等于一条命令(ST_UPD_FIN 里
+//      无条件清 valid),因为 host 可以把 HEAD / QUEUE_BASE 搬回已消费区域,
+//      跨命令缓存会读到旧命令的字节(§6.1 的正确性要求,不是优化取舍)。
 //
 //  寄存器只有一份(cp_regs.sv),两个访问口:host 走 AXI4-Lite(ext_wr/ext_rd),
 //  状态机直连(int_wr / int_addr / int_rdata)做零延迟读写;两者撞车时状态机优先。
@@ -88,9 +90,13 @@ module cp import cp_pkg::*; #(
     input  wire         mem_wr_err     ,
 
     //命令缓存统计(只读,给仿真观察用)
-    output logic [31:0] cc_hit         ,   // CP 的真实请求命中次数
-    output logic [31:0] cc_miss        ,   // CP 的真实请求缺失次数
-    output logic [31:0] cc_pref        ,   // 预取装进缓存的行数
+    output logic [31:0] cc_hit         ,   // 命令环请求命中次数
+    output logic [31:0] cc_miss        ,   // 命令环请求缺失次数
+    output logic [31:0] cc_pref        ,   // 预取真正装进缓存的行数
+    output logic [31:0] cc_pref_hit    ,   // 预取请求命中次数
+    output logic [31:0] cc_pub_cnt     ,   // 发布事件次数
+    output logic [31:0] cc_inval_cnt   ,   // 全片失效次数
+    output logic [31:0] cc_stream      ,   // 镜像旁路读的行数(不经过命令缓存)
 
     //SM
     output logic [ 1:0] sm_launch_valid,
@@ -128,7 +134,11 @@ module cp import cp_pkg::*; #(
     output logic [ 1:0] eng_err_clr
 );
     // 微操作(内存访问):ST_MEM 靠它 + req_sent + cp_ret_state 复用成一个通用执行器
-    typedef enum logic [1:0] { OP_NONE=0, OP_RD_LINE=1, OP_RD_WORD=2, OP_WR_WORD=3 } mem_op_t;
+    //   OP_RD_LINE   走命令缓存(取命令);
+    //   OP_RD_STREAM 直接读一整行到 line_buf(LOAD_KERNEL 的镜像流式读,不占命令缓存)
+    typedef enum logic [2:0] { OP_NONE=0, OP_RD_LINE=1, OP_RD_WORD=2, OP_WR_WORD=3,
+                               OP_RD_STREAM=4 } mem_op_t;
+    localparam int LBEAT_W = (LINE_WORDS > 1) ? $clog2(LINE_WORDS) : 1;
 
     // ── 主状态机:18 态,一态一件事 ──────────────────────────────────────────
     //   取命令:
@@ -219,11 +229,18 @@ module cp import cp_pkg::*; #(
     logic                     cc_m_rd_req;
     logic [31:0]              cc_m_rd_addr;
     logic [31:0]              cc_ctr_hit, cc_ctr_miss, cc_ctr_pref;
-    logic [31:0]              cc_ctr_pub, cc_ctr_inval, cc_ctr_rdline;
+    logic [31:0]              cc_ctr_pref_hit, cc_ctr_pub, cc_ctr_inval;
     logic                     cc_rd_ack, cc_rd_vld, cc_rd_last, cc_rd_err;
     logic [31:0]              cc_rd_word;
     logic                     cp_rd_ack, cp_rd_vld, cp_rd_last, cp_rd_err, cp_rd_req;
     logic                     cp_port_busy;
+
+    // 镜像行走 OP_RD_STREAM 直接落 line_buf:stream_active 覆盖"从发起到最后一个 R 拍"
+    // 的整段时间(包括 CP_RESET 之后旧流还在排空的尾巴),期间命令缓存不许动内存口,
+    // 否则它会把上一笔的 R 拍当成自己的回填数据。
+    logic                     stream_active;
+    logic [LBEAT_W-1:0]       stream_beat;
+    logic [31:0]              stream_cnt;
 
     // 寄存器文件接口
     logic [31:0] head, tail, queue_base, queue_size, sem_base, timeout_cycles;
@@ -451,14 +468,17 @@ module cp import cp_pkg::*; #(
     );
 
     // ── 内存口分时复用 ──────────────────────────────────────────────────────
-    // 整行读由 cmd_cache 发(它自己会预取下一行);CP 自己只做单字读和单字写。
-    // 两者互斥:缓存只在 CP 没有单字操作在飞时才开始回填,CP 只在缓存没占口时才发请求。
-    assign cp_port_busy = (mop == OP_RD_WORD) || (mop == OP_WR_WORD);
-    assign cp_rd_req    = (mop == OP_RD_WORD) & ~req_sent & ~cc_busy;
+    // 命令行的整行读由 cmd_cache 发(它自己会预取下一行);CP 自己只做单字读/写,
+    // 以及 LOAD_KERNEL 的镜像行读(OP_RD_STREAM,绕过命令缓存直接进 line_buf)。
+    // 三者互斥:缓存只在 CP 没有操作在飞时才开始回填,CP 只在缓存没占口时才发请求。
+    assign cp_port_busy = stream_active | (mop == OP_RD_WORD) | (mop == OP_WR_WORD)
+                        | (mop == OP_RD_STREAM);
+    assign cp_rd_req    = ((mop == OP_RD_WORD) || (mop == OP_RD_STREAM))
+                        & ~req_sent & ~cc_busy;
 
     assign mem_rd_req  = cc_busy ? cc_m_rd_req : cp_rd_req;
     assign mem_rd_addr = cc_busy ? cc_m_rd_addr : scratch2;
-    assign mem_rd_line = cc_busy;          // 缓存只读整行;CP 自己只读单字
+    assign mem_rd_line = cc_busy | stream_active | (mop == OP_RD_STREAM);  // 行读:缓存或镜像流
     assign mem_wr_req  = (mop == OP_WR_WORD) & ~req_sent & ~cc_busy;
     assign mem_wr_addr = scratch2;
     assign mem_wr_data = mem_wr_data_q;
@@ -479,7 +499,8 @@ module cp import cp_pkg::*; #(
     /* verilator lint_on UNUSEDSIGNAL */
 
     // 单字读/写共用一个 ST_MEM,这里按 mop 把两组响应选成一份
-    wire        mem_ack = (mop == OP_RD_WORD) ? cp_rd_ack : mem_wr_ack;
+    wire        mem_ack = ((mop == OP_RD_WORD) || (mop == OP_RD_STREAM))
+                        ? cp_rd_ack : mem_wr_ack;
     wire        mem_vld = (mop == OP_RD_WORD) ? cp_rd_vld : 1'b0;
     wire [31:0] mem_word = mem_rd_word;
     wire        mem_err = (mop == OP_RD_WORD) ? cp_rd_err : mem_wr_err;
@@ -525,10 +546,16 @@ module cp import cp_pkg::*; #(
             cc_pub_e = tail[31:6];
         end
         else if (cc_inval_all) begin
-            // 全片失效之后顺手把活跃区预热回来
-            cc_pub_s = head[31:6];
-            cc_pub_e = tail[31:6];
-            cc_pub   = (head[31:6] != tail[31:6]);
+            // HEAD / QUEUE_BASE / QUEUE_SIZE / CP_RESET 只做全片失效,不当发布事件:
+            // 驱动改写已消费区域后按协议还要写一次 TAIL 或 DOORBELL,那一次才是发布,
+            // 由它按新 head/tail 预热。若在这里预热,用的还是写之前的 head(寄存器
+            // 这一拍才更新),重放区头部会拿不到预取,而且随后的发布会把刚预热的行
+            // 再失效一遍,白做一趟。tail 反向/越界写没有后续发布,按活跃区预热。
+            if (tail_bad) begin
+                cc_pub_s = head[31:6];
+                cc_pub_e = tail[31:6];
+                cc_pub   = (head[31:6] != tail[31:6]);
+            end
         end
     end
 
@@ -588,21 +615,22 @@ module cp import cp_pkg::*; #(
         .m_rd_last  (cc_rd_last ),
         .m_rd_err   (cc_rd_err  ),
         .busy       (cc_busy    ),
-        .ctr_hit    (cc_ctr_hit   ),
-        .ctr_miss   (cc_ctr_miss  ),
-        .ctr_pref   (cc_ctr_pref  ),
-        .ctr_pub    (cc_ctr_pub   ),
-        .ctr_inval  (cc_ctr_inval ),
-        .ctr_rdline (cc_ctr_rdline)
+        .ctr_hit      (cc_ctr_hit      ),
+        .ctr_miss     (cc_ctr_miss     ),
+        .ctr_pref     (cc_ctr_pref     ),
+        .ctr_pref_hit (cc_ctr_pref_hit ),
+        .ctr_pub      (cc_ctr_pub      ),
+        .ctr_inval    (cc_ctr_inval    )
     );
 
-    // 统计口:命中/缺失/预取装载 给仿真观察(发布与失效次数内部留存,不引出)
-    assign cc_hit  = cc_ctr_hit;
-    assign cc_miss = cc_ctr_miss;
-    assign cc_pref = cc_ctr_pref;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [95:0] cc_stat_un = {cc_ctr_rdline, cc_ctr_pub, cc_ctr_inval};
-    /* verilator lint_on UNUSEDSIGNAL */
+    // 统计口:命令环命中/缺失、预取装载/命中、发布/失效、镜像旁路,给仿真观察
+    assign cc_hit       = cc_ctr_hit;
+    assign cc_miss      = cc_ctr_miss;
+    assign cc_pref      = cc_ctr_pref;
+    assign cc_pref_hit  = cc_ctr_pref_hit;
+    assign cc_pub_cnt   = cc_ctr_pub;
+    assign cc_inval_cnt = cc_ctr_inval;
+    assign cc_stream    = stream_cnt;
 
     // 指令 SRAM 预加载(广播到 sm_mask 选中的 SM)
     logic sram_en_q, sram_last_q;
@@ -660,6 +688,7 @@ module cp import cp_pkg::*; #(
     always_ff @(posedge clk) begin
         if (rst) begin
             cp_state <= ST_IDLE; cp_ret_state <= ST_IDLE; mop <= OP_NONE; req_sent <= 1'b0;
+            stream_active <= 1'b0; stream_beat <= '0; stream_cnt <= 32'h0;
             len_q <= 16'h0; flags_q <= 8'h0; op_q <= 8'h0;
             sig_q <= SEM_NONE; wait_q <= SEM_NONE;
             idx <= 12'h0; scratch <= 32'h0; scratch2 <= 32'h0; mem_wr_data_q <= 32'h0;
@@ -697,6 +726,12 @@ module cp import cp_pkg::*; #(
             ev_launch_done <= 1'b0;
             ev_2d_done     <= 1'b0;
             ev_gemm_done   <= 1'b0;
+
+            // 镜像行读的排空:用 cp_rd_last(只认"命令缓存没占口"的最后一拍),这样
+            // CP_RESET 中途把状态机踢回 ST_IDLE 也能正常清掉,而缓存自己的回填不会
+            // 误清这个标志。清掉之前命令缓存一直被 port_free 挡住。
+            if (stream_active && cp_rd_last)
+                stream_active <= 1'b0;
 
             if (cp_reset_evt) begin
                 cp_state        <= ST_IDLE; 
@@ -997,8 +1032,13 @@ module cp import cp_pkg::*; #(
                 // 逐字:全局内存读镜像 → 写指令 SRAM(按 sm_mask 广播)→ 顺带算 CRC
                 if (idx >= load_words) cp_state <= ST_LOADK_ND;
                 else if (!line_hit(load_word_addr)) begin
+                    // 镜像行直接读进 line_buf(OP_RD_STREAM),不经过命令缓存:
+                    // 镜像每行只读一次,进缓存只会把命令环的行挤掉、把命中率拉低。
                     scratch2       <= {load_word_addr[31:6], 6'b0};
-                    mop            <= OP_RD_LINE;
+                    stream_beat    <= '0;
+                    stream_active  <= 1'b1;
+                    stream_cnt     <= stream_cnt + 32'd1;
+                    mop            <= OP_RD_STREAM;
                     req_sent       <= 1'b0;
                     cp_ret_state   <= ST_LOADK;
                     cp_state       <= ST_MEM;
@@ -1159,7 +1199,8 @@ module cp import cp_pkg::*; #(
                 cp_state      <= ST_MEM;
             end
 
-            // 内存执行器:整行读走命令缓存;单字读/写走 req → ack → rsp 两段握手
+            // 内存执行器:命令行读走命令缓存;镜像行读走 OP_RD_STREAM(直接进 line_buf);
+            // 单字读/写走 req → ack → rsp 两段握手
             ST_MEM: begin
                 if (mop == OP_RD_LINE) begin
                     cc_req      <= 1'b1;
@@ -1182,6 +1223,28 @@ module cp import cp_pkg::*; #(
                 end
                 else if (!req_sent) begin
                     if (mem_ack) req_sent <= 1'b1;      // ack 之后 req 才会撤销
+                end
+                else if (mop == OP_RD_STREAM) begin
+                    // 镜像行:16 拍逐字落 line_buf(最后一拍与 line_valid 同拍写,
+                    // 下一拍 ST_LOADK 就能从缓冲里取到它)
+                    if (cp_rd_vld) begin
+                        line_buf[stream_beat] <= mem_rd_word;
+                        stream_beat <= stream_beat + 1'b1;
+                        if (cp_rd_last) begin
+                            req_sent    <= 1'b0;
+                            mop         <= OP_NONE;
+                            stream_beat <= '0;
+                            if (cp_rd_err) begin
+                                cp_err_we <= 1'b1; cp_err_we_data <= CPERR_BUS;
+                                ev_cp_error <= 1'b1; cp_state <= ST_ERR;
+                            end
+                            else begin
+                                line_base  <= scratch2[31:6];
+                                line_valid <= 1'b1;
+                                cp_state   <= cp_ret_state;
+                            end
+                        end
+                    end
                 end
                 else if (mop == OP_RD_WORD) begin
                     if (mem_vld) begin                  // 单字读只有一拍

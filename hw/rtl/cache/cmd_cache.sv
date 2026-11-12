@@ -1,31 +1,20 @@
-// ============================================================================
-// cmd_cache.sv —— 命令环的行缓存
-//
-// CP 取命令的粒度是 64B 行(一条命令最多跨一行)。这个缓存就是"命令环的窗口":
-//   * 直接映射:CACHE_SIZE 组,每组存一行 64B(16 个 32b 字,一个字一个 bank)
-//   * 命中 2 拍:接受请求 1 拍 + 标签/数据同拍读出判命中 1 拍
-//   * 缺失:发一次内存读,回来的数据按 AXI R 的节奏一拍一个字写进对应 bank,
-//           最后一拍同拍发 SRAM 读,下一拍就能把整行交给 CP
-//
 // 失效按**范围**而不是全片:host 的发布协议是"先写命令字节,再写 TAIL/DOORBELL",
 // 所以只有 [上次发布的 tail, 这次发布的 tail) 这一段可能变;把它按行失效即可。
 // 这样跨批次的热行不会被门铃打冷(全片失效只留给 CP_RESET 与搬动整个读区域
-// 的 CMD_HEAD / CMD_QUEUE_BASE / CMD_QUEUE_SIZE)。
-//
+// 的
 // 预取由"发布事件"踢一脚:发布一旦发生,缓存就在后台从新区域第一行一路走到
 // 新 tail(期间 CP 可能在等 SM/引擎)。走到头就停;走到环尾的下一条会折返到环首。
 // CP 没发布新命令时缓存不会自己去动内存 —— 队列空时范围为空,自然不动。
-// ============================================================================
 module cmd_cache #(
     parameter int ADDR_W     = 32,
-    parameter int CACHE_SIZE = 64,           // 组数(默认覆盖整个 4KB 命令环)
-    parameter int BLOCK_SIZE = 16,           // 行内字数(16 字 = 64B)
-    parameter int OFF_W      = 6             // 行内地址位数(64B 行)
+    parameter int CACHE_SIZE = 64,           // 组数
+    parameter int BLOCK_SIZE = 16,           // 行内字数
+    parameter int OFF_W      = 6             // 行内地址位数
 ) (
     input  wire                      clk            ,
     input  wire                      rst            ,
 
-    // ── CP 侧:取一整行 ──────────────────────────────────────────────────────
+    // CP 侧:取一整行
     input  wire                      req_valid      ,   // 电平:保持到看见 rsp_valid
     input  wire [ADDR_W-OFF_W-1:0]   req_line       ,   // 行号(地址 >> 6)
     output logic                     rsp_valid      ,   // 单拍脉冲
@@ -33,7 +22,7 @@ module cmd_cache #(
     output logic [BLOCK_SIZE*32-1:0] rsp_data       ,
     output logic                     rsp_err        ,
 
-    // ── 发布 / 失效事件 ────────────────────────────────────────────────────
+    // 发布 / 失效事件
     // 命令环里 [pub_start_line, pub_end_line) 是(重新)发布的新区域:
     // 这些行失效,同时成为预取的目标。pub_valid 保证这个范围非空。
     input  wire                      pub_valid      ,
@@ -45,10 +34,10 @@ module cmd_cache #(
     input  wire [ADDR_W-OFF_W-1:0]   ring_base_line ,
     input  wire [ADDR_W-OFF_W-1:0]   ring_end_line  ,
 
-    // CP 自己的单字读/写正在用内存口:缓存先别开始回填
+    // CP 自己的单字读/写正在用内存口
     input  wire                      port_free      ,
 
-    // ── 内存侧(AXI R 形状的拍流)────────────────────────────────────────────
+    // 内存侧
     output logic                     m_rd_req       ,
     output logic [ADDR_W-1:0]        m_rd_addr      ,
     input  wire                      m_rd_ack       ,   // 请求已被收下
@@ -58,13 +47,13 @@ module cmd_cache #(
     input  wire                      m_rd_err       ,
     output logic                     busy           ,
 
-    // ── 统计(只读,给测试与调试用)──────────────────────────────────────────
+    // 统计(只读,给测试与调试用)
     output logic [31:0]              ctr_hit        ,   // CP 的真实请求命中
     output logic [31:0]              ctr_miss       ,   // CP 的真实请求缺失
-    output logic [31:0]              ctr_pref       ,   // 预取装进来的行数
+    output logic [31:0]              ctr_pref       ,   // 预取真正装进 cache 的行数
+    output logic [31:0]              ctr_pref_hit   ,   // 预取请求命中(行本来就在)
     output logic [31:0]              ctr_pub        ,   // 发布事件次数
-    output logic [31:0]              ctr_inval      ,   // 全片失效次数
-    output logic [31:0]              ctr_rdline          // 发出去的行读次数
+    output logic [31:0]              ctr_inval          // 全片失效次数
 );
 
     localparam int LINE_W = ADDR_W - OFF_W;                              // 行号位宽
@@ -87,7 +76,7 @@ module cmd_cache #(
     logic               is_pf;        // 本次只装缓存,不回 rsp
     logic               rearm;        // 在飞的请求被失效打断 ⇒ 装完重来
     logic               fill_acked;
-    logic               req_seen;     // 已经接过这一次请求(req_valid 是电平)
+    logic               req_sign;     // 已经接过这一次请求(req_valid 是电平)
     logic [BEAT_W-1:0]  beat_q;
     logic               err_q;
     logic [31:0]        last_word_q;  // 回填最后一拍的字(那个 bank 当拍在读不到)
@@ -102,7 +91,7 @@ module cmd_cache #(
     logic [LINE_W:0]    pf_left_q;    // 还要预取几行(0 = 窗口空了)
     logic [LINE_W-1:0]  pf_line_q;
 
-    // ── 失效范围 → 组掩码 ───────────────────────────────────────────────────
+    // 失效范围
     wire [LINE_W:0] ring_lines = {1'b0, ring_end_line} - {1'b0, ring_base_line};
 
     // 发布范围的长度(行数):正常是 end - start;越过环尾折回环首时加一圈
@@ -132,7 +121,6 @@ module cmd_cache #(
     wire [CACHE_SIZE-1:0] pub_mask = pub_valid ? span_mask(pub_start_line[IDX_W-1:0], pub_len) : '0;
     wire [CACHE_SIZE-1:0] clr_mask = inval_all ? '1 : pub_mask;
 
-    // ── 本拍要访问哪一行 ───────────────────────────────────────────────────
     logic [LINE_W-1:0] cur_line;
     logic [IDX_W-1:0]  cur_idx;
     logic [TAG_W-1:0]  cur_tag;
@@ -158,25 +146,18 @@ module cmd_cache #(
     end
 
     always_comb begin
-        // 这一拍要接受哪一行,就必须读哪一行的标签 —— 否则会拿 A 的标签判 B 的命中
-        // (命令环里相邻两行的 tag 往往相同,只差组号,判错就是假命中)
         if (state != C_IDLE)             cur_line = a_line_q;
-        else if (req_valid && !req_seen) cur_line = req_line;
+        else if (req_valid && !req_sign) cur_line = req_line;
         else if (pf_pend)                cur_line = pf_line_q;
         else                             cur_line = a_line_q;
         cur_idx = cur_line[IDX_W-1:0];
         cur_tag = cur_line[LINE_W-1:IDX_W];
 
-        // 本拍发 SRAM 读的时机:
-        //   1) 接受一个新请求/预取
-        //   2) 回填的最后一拍(15 个 bank 读出刚写进去的新数据,正在写的那个由
-        //      last_word_q 补)
-        //   3) 失效后重来
         tagv_addra = cur_idx;
         for (int b = 0; b < BLOCK_SIZE; b = b + 1) begin
             bank_addra[b] = cur_idx;
             bank_dina[b]  = m_rd_word;
-            bank_ena[b]   = ((state == C_IDLE) & ((req_valid && !req_seen) | pf_pend | rearm))
+            bank_ena[b]   = ((state == C_IDLE) & ((req_valid && !req_sign) | pf_pend | rearm))
                           | ((state == C_MISS) & m_rd_vld & m_rd_last);
             bank_wea[b]   = 4'h0;
         end
@@ -184,7 +165,6 @@ module cmd_cache #(
         tagv_ena  = bank_ena[0];
         tagv_wea  = 1'b0;
 
-        // 回填:本拍这一个字写进它所在字位的 bank
         if ((state == C_MISS) && m_rd_vld) begin
             bank_addra[beat_q] = idx_q;
             bank_dina[beat_q]  = m_rd_word;
@@ -192,7 +172,6 @@ module cmd_cache #(
             bank_wea[beat_q]   = 4'hF;
         end
 
-        // 回填收尾:把标签写进这一组(出错的行不写,否则总线错误会变成数据错误)
         if ((state == C_MISS) && m_rd_vld && m_rd_last) begin
             tagv_addra = idx_q;
             tagv_dina  = tag_q;
@@ -201,13 +180,12 @@ module cmd_cache #(
         end
     end
 
-    // 命中:有效位(当拍可用)& 标签相同。同一拍被失效覆盖的组,宁可缺失重读。
     assign hit = valid_q[cur_idx] & (tagv_douta == cur_tag) & ~clr_mask[cur_idx];
 
-    // 回填收尾:最后一个字也到了,没出错、没被打断
+    // 回填
     assign fill_done = (state == C_MISS) && m_rd_vld && m_rd_last && !m_rd_err && !rearm;
 
-    // ── 预取游标 ───────────────────────────────────────────────────────────
+    // 预取游标
     wire [LINE_W-1:0] adv_line   = (a_line_q + 1 == ring_end_line) ? ring_base_line
                                                                   : a_line_q + 1;
     wire              pf_in_ring = (pf_line_q >= ring_base_line) && (pf_line_q < ring_end_line);
@@ -237,7 +215,7 @@ module cmd_cache #(
             is_pf      <= 1'b0;
             rearm      <= 1'b0;
             fill_acked <= 1'b0;
-            req_seen   <= 1'b0;
+            req_sign   <= 1'b0;
             beat_q     <= '0;
             err_q      <= 1'b0;
             pf_pend    <= 1'b0;
@@ -247,22 +225,20 @@ module cmd_cache #(
             rsp_line   <= '0;
             rsp_data   <= '0;
             rsp_err    <= 1'b0;
-            ctr_hit    <= '0;
-            ctr_miss   <= '0;
-            ctr_pref   <= '0;
-            ctr_pub    <= '0;
-            ctr_inval  <= '0;
-            ctr_rdline <= '0;
+            ctr_hit      <= '0;
+            ctr_miss     <= '0;
+            ctr_pref     <= '0;
+            ctr_pref_hit <= '0;
+            ctr_pub      <= '0;
+            ctr_inval    <= '0;
         end
         else begin
             rsp_valid <= 1'b0;
             rsp_err   <= 1'b0;
 
-            // req_valid 是电平:接过一次就置位,等 CP 撤掉才放开
-            // (否则 rsp 那一拍 CP 还举着 req,下一拍会被重复接受,吐出多余的 rsp)
-            if (!req_valid) req_seen <= 1'b0;
+            if (!req_valid) req_sign <= 1'b0;
 
-            // ── 失效与发布 ──────────────────────────────────────────────────
+            // 失效与发布
             if (inval_all) begin
                 pf_pend   <= 1'b0;
                 pf_left_q <= '0;
@@ -277,7 +253,7 @@ module cmd_cache #(
                            ? (LINE_W+1)'(CACHE_SIZE) : pub_len;
                 pf_line_q <= pub_start_line;
                 if (state != C_IDLE) begin
-                    // 在飞的行落在新区域里 ⇒ 装完也是旧数据,重来
+                    // 在飞的行落在新区域里,装完也是旧数据,重来
                     if (clr_mask[a_line_q[IDX_W-1:0]]) rearm <= 1'b1;
                 end
             end
@@ -285,10 +261,10 @@ module cmd_cache #(
             case (state)
             C_IDLE: begin
                 // 优先级:真实请求 > 失效后重来 > 预取
-                if (req_valid && !req_seen) begin
+                if (req_valid && !req_sign) begin
                     a_line_q <= req_line; idx_q <= cur_idx; tag_q <= cur_tag;
                     beat_q   <= '0;
-                    is_pf <= 1'b0; fill_acked <= 1'b0; req_seen <= 1'b1;
+                    is_pf <= 1'b0; fill_acked <= 1'b0; req_sign <= 1'b1;
                     state <= C_CHK;
                 end
                 else if (rearm) begin
@@ -320,30 +296,26 @@ module cmd_cache #(
                         end
                     end
                     else begin
-                        // 预取命中:游标接着往后走
-                        ctr_pref  <= ctr_pref + 32'd1;
-                        pf_line_q <= adv_line;
-                        pf_left_q <= pf_left_q - {{LINE_W{1'b0}}, 1'b1};
-                        pf_pend   <= (pf_left_q > {{LINE_W{1'b0}}, 1'b1});
+                        // 预取命中(行本来就在,没有回填)
+                        ctr_pref_hit <= ctr_pref_hit + 32'd1;
+                        pf_line_q    <= adv_line;
+                        pf_left_q    <= pf_left_q - {{LINE_W{1'b0}}, 1'b1};
+                        pf_pend      <= (pf_left_q > {{LINE_W{1'b0}}, 1'b1});
                     end
                     state <= C_IDLE;
                 end
                 else if (port_free) begin
                     if (!is_pf) ctr_miss <= ctr_miss + 32'd1;
-                    ctr_rdline <= ctr_rdline + 32'd1;   // 发一次行读
                     state <= C_MISS;
                 end
-                // 端口被 CP 的单字读写占着:留在本态等,输出保持不变
             end
 
-            // 一个状态里同时等 ack 和数据:数据按拍进(每拍写一个 bank),
-            // 收下请求(ack)就把请求线撤掉。两者互相独立,不需要两个状态。
             C_MISS: begin
                 if (m_rd_vld) begin
                     beat_q <= beat_q + {{(BEAT_W-1){1'b0}}, 1'b1};
                     if (m_rd_last) begin
                         err_q <= m_rd_err;
-                        state <= C_RSP;      // 这一拍已发了 SRAM 读,下一拍就能回
+                        state <= C_RSP;      
                     end
                 end
                 else if (m_rd_ack) begin
@@ -355,7 +327,7 @@ module cmd_cache #(
                 if (!rearm && !is_pf) begin
                     rsp_valid <= 1'b1;
                     rsp_line  <= a_line_q;
-                    // 行内最后一个字的 bank 这一拍正在写,读不回来 ⇒ 用 last_word_q 顶上去
+                    // 行内最后一个字的 bank 这一拍正在写,读不回来
                     rsp_data  <= {last_word_q, bank_pack[BLOCK_SIZE*32-33:0]};
                     rsp_err   <= err_q;
                     if (pf_kick_dem) begin
@@ -364,7 +336,8 @@ module cmd_cache #(
                     end
                 end
                 else if (is_pf) begin
-                    if (!err_q) ctr_pref <= ctr_pref + 32'd1;
+                    // 只有真正写进标签/有效位才算装载:被打断(rearm)的行没有装进去
+                    if (!rearm && !err_q) ctr_pref <= ctr_pref + 32'd1;
                     pf_line_q <= adv_line;
                     pf_left_q <= rearm ? pf_left_q
                                        : pf_left_q - {{LINE_W{1'b0}}, 1'b1};

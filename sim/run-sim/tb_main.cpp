@@ -1003,9 +1003,12 @@ int main(int argc, char** argv)
         const unsigned hit  = unsigned(top->ctr_cc_hit);
         const unsigned miss = unsigned(top->ctr_cc_miss);
         const unsigned tot  = hit + miss;
-        std::printf("命令缓存: 命中 %u, 缺失 %u, 预取装载 %u 行(命中率 %.1f%%)\n",
-                    hit, miss, unsigned(top->ctr_cc_pref),
-                    tot ? (100.0 * double(hit) / double(tot)) : 0.0);
+        std::printf("命令缓存: 命令环命中 %u, 缺失 %u(命中率 %.1f%%), 预取装载 %u 行 / 命中 %u 次\n",
+                    hit, miss, tot ? (100.0 * double(hit) / double(tot)) : 0.0,
+                    unsigned(top->ctr_cc_pref), unsigned(top->ctr_cc_pref_hit));
+        std::printf("          发布 %u 次, 全片失效 %u 次, 镜像旁路 %u 行\n",
+                    unsigned(top->ctr_cc_pub), unsigned(top->ctr_cc_inval),
+                    unsigned(top->ctr_cc_stream));
     }
 
     if (!dump.empty()) {

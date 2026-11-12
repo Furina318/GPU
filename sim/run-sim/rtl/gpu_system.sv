@@ -60,9 +60,13 @@ module gpu_system #(
     output logic [31:0] ctr_shared_extra,   // 共享内存 bank 冲突的额外拍数
     output logic [31:0] ctr_ar,             // 仲裁器主口上的 AR 事务数
     output logic [31:0] ctr_aw,             // 仲裁器主口上的 AW 事务数
-    output logic [31:0] ctr_cc_hit,         // CP 命令缓存:真实请求命中次数
-    output logic [31:0] ctr_cc_miss,        // CP 命令缓存:真实请求缺失次数
-    output logic [31:0] ctr_cc_pref         // CP 命令缓存:预取装进来的行数
+    output logic [31:0] ctr_cc_hit,         // CP 命令缓存:命令环请求命中次数
+    output logic [31:0] ctr_cc_miss,        // CP 命令缓存:命令环请求缺失次数
+    output logic [31:0] ctr_cc_pref,        // CP 命令缓存:预取真正装进来的行数
+    output logic [31:0] ctr_cc_pref_hit,    // CP 命令缓存:预取请求命中次数
+    output logic [31:0] ctr_cc_pub,         // CP 命令缓存:发布事件次数
+    output logic [31:0] ctr_cc_inval,       // CP 命令缓存:全片失效次数
+    output logic [31:0] ctr_cc_stream       // LOAD_KERNEL 镜像旁路读的行数
 );
 
     //  CP
@@ -144,6 +148,10 @@ module gpu_system #(
         .cc_hit          (ctr_cc_hit       ),
         .cc_miss         (ctr_cc_miss      ),
         .cc_pref         (ctr_cc_pref      ),
+        .cc_pref_hit     (ctr_cc_pref_hit  ),
+        .cc_pub_cnt      (ctr_cc_pub       ),
+        .cc_inval_cnt    (ctr_cc_inval     ),
+        .cc_stream       (ctr_cc_stream    ),
 
         .sram_load_en   (cp_sram_load_en   ), 
         .sram_load_addr (cp_sram_load_addr ),

@@ -72,6 +72,7 @@
 | v0.2 | 修正 ISA 的 setp 位域重复占用(D13)与 `ipdom` 共用 opcode(D19);CMDS 定死 MMIO 基址、队列格式、错误码编码方式、LAUNCH flags 其余位、`sm_mask` 语义 |
 | v0.3 | GFX.md 落定(顶点/帧缓冲格式、四条 2D 命令编码、光栅化与混合规则、`2D_STATUS`/`2D_ERROR`);清除对 `PLAN.md` 的功能性依赖;修正一批"引用了不存在的章节"的编号漂移 |
 | v0.4 | 2D 引擎从占位变为可运行实现(含参考模型与逐像素对拍);sg 语言编译器 `sw/compiler.py` 落地;SPEC 的 CP/SM/引擎/内存接口按 RTL 实现回填(含 `sram_load` 预加载口、流式 `engine_cmd`、契约 5–7);`CMD_QUEUE_SIZE` 约束由"4 的倍数"改为"≥8 且 8 的倍数"并以"命令路径报错 / host 直写忽略"区分写路径;`CMD_HEAD` 收紧为 host-only;修复 CP 取指行缓存在 `CMD_HEAD` 回退后读到旧命令字节的缺陷 |
+| v0.5 | 修复两处 SM 内核缺陷(由「abs 在 4 warp 卡死」牵出): ①`exu` 的 FPU/MDU 逐 lane 扫描恒从 lane0 起步, 发散后 taken 子集不含 lane0 时永远发不出第一条 op ⇒ 整条 warp 静默死等(表现为 CP 侧 `TIMEOUT`);改为按 `mask & ~已写回` 找待处理 lane, 并补"无待处理 lane 直接进 WB"的出口。②LSU 的 lane 掩码原先直接取指令掩码 `mask_lat`, 谓词化 `ld.g`/`st.g` 会带着被谓词关掉的 lane 一起访存(违反 ISA §2.4「谓词为假的 lane 不产生访存请求」, 尾部屏蔽会越界);改为 `pred_used ? mask_lat & pred_d : mask_lat` |
 
 ---
 

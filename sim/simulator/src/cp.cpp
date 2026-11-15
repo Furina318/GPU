@@ -5,11 +5,16 @@
 #include "cp.hpp"
 #include "log.hpp"
 
+#include "driver/cmd_builder.h"   
+#include "driver/ring.h"          
+
 #include <algorithm>
 #include <cstring>
 #include <vector>
 
 namespace simu {
+
+namespace cmd = gpu::cmd;
 
 const char* cp_err_name(CpErr e) {
     switch (e) {
@@ -120,107 +125,56 @@ bool CommandProcessor::submit(const std::vector<uint32_t>& words, std::string* e
     if (machine_.active())           return fail("内核运行中不能追加命令");
     if (queue_full_for(uint32_t(words.size() * 4))) return fail(err_detail_);
 
-    const uint32_t end = queue_base_ + queue_size_;
-    const uint32_t bytes = uint32_t(words.size() * 4);
-    if (tail_ + bytes > end) {                      // §2.1: 回绕前必须用 NOP 填到末尾
-        const uint32_t rest = end - tail_;
-        if (rest < 8) return fail("队列尾部剩 " + std::to_string(rest) + " 字节, 放不下 NOP 填充(建议 queue_size 是 8 的倍数)");
-        const uint32_t nop_words = rest / 4;
-        qwrite(tail_, (nop_words << 16) | (0u << 8) | CMD_NOP);
-        qwrite(tail_ + 4, 0xFFFF'FFFFu);
-        for (uint32_t i = 2; i < nop_words; ++i) qwrite(tail_ + i * 4, 0u);
-        LogD("队列回绕: 在 0x%08x 处写入 %u 字的 NOP 填充", tail_, nop_words);
-        tail_ = queue_base_;
+    // 回绕 NOP 填充 + pad 补齐 + 写命令: 与 sim/run-sim 的 host 侧共用同一份实现
+    // (sw/driver/ring.h)。这里只需要提供一个"写进本模型内存"的 poke。
+    gpu::driver::Ring ring(queue_base_, queue_size_, submit_pad_);
+    ring.set_tail(tail_);
+    if (!ring.push(cmd::Cmd{words}, [this](uint32_t a, uint32_t v) { qwrite(a, v); })) {
+        set_err(CpErr::CMD_ERROR, ring.error());
+        return fail(ring.error());
     }
-    for (size_t i = 0; i < words.size(); ++i) qwrite(tail_ + uint32_t(i) * 4, words[i]);
-    tail_ += bytes;
-    if (tail_ >= end) tail_ -= queue_size_;
-
-    // 驱动契约: 补齐到 submit_pad_ 边界(默认 0 = 不补)。补齐物是一条 NOP 命令(CMDS §6.1),
-    // 这样每写完一条命令 tail 都在边界上 ⇒ 回绕时剩下的空间一定 ≥ 一个完整块。
-    if (submit_pad_) {
-        const uint32_t off = (tail_ - queue_base_ + queue_size_) % queue_size_;
-        uint32_t pad = (submit_pad_ - (off % submit_pad_)) % submit_pad_;
-        if (pad == 4) pad += submit_pad_;                 // 4 字节写不下 NOP(≥2 字)
-        if (pad) {
-            const uint32_t nop_words = pad / 4;
-            qwrite(tail_, (nop_words << 16) | (0u << 8) | CMD_NOP);
-            qwrite(tail_ + 4, 0xFFFF'FFFFu);
-            for (uint32_t i = 2; i < nop_words; ++i) qwrite(tail_ + i * 4, 0u);
-            tail_ += pad;
-            if (tail_ >= end) tail_ -= queue_size_;
-        }
-    }
+    if (ring.wrapped())          // §2.1: 回绕前用一条 NOP 填满剩余空间
+        LogD("队列回绕: 在 0x%08x 处写入 %u 字的 NOP 填充", ring.wrapped_at(), ring.wrapped_words());
+    tail_ = ring.tail();
     return true;
 }
 
-static std::vector<uint32_t> hdr(uint8_t op, uint16_t len, uint8_t flags,
-                                 uint16_t signal_id, uint16_t wait_id) {
-    std::vector<uint32_t> w(len, 0);
-    w[0] = (uint32_t(len) << 16) | (uint32_t(flags) << 8) | op;
-    w[1] = (uint32_t(signal_id) << 16) | wait_id;
-    return w;
-}
-
 bool CommandProcessor::submit_nop(uint32_t n, std::string* err) {
-    if (n < 2) n = 2;
-    return submit(hdr(CMD_NOP, uint16_t(n), 0, SEM_NONE, SEM_NONE), err);
+    return submit(cmd::nop(uint16_t(n)).words, err);
 }
 
 bool CommandProcessor::submit_write_reg(uint32_t addr, uint32_t value, std::string* err) {
-    auto w = hdr(CMD_WRITE_REG, 4, 0, SEM_NONE, SEM_NONE);
-    w[2] = addr;
-    w[3] = value;
-    return submit(w, err);
+    return submit(cmd::write_reg(addr, value).words, err);
 }
 
 bool CommandProcessor::submit_read_reg(uint32_t addr, uint32_t dst_addr, std::string* err) {
-    auto w = hdr(CMD_READ_REG, 4, 0, SEM_NONE, SEM_NONE);
-    w[2] = addr;
-    w[3] = dst_addr;
-    return submit(w, err);
+    return submit(cmd::read_reg(addr, dst_addr).words, err);
 }
 
 bool CommandProcessor::submit_load_kernel(uint32_t src_addr, uint32_t size_bytes,
                                           uint8_t sm_mask, std::string* err) {
-    auto w = hdr(CMD_LOAD_KERNEL, 5, 0, SEM_NONE, SEM_NONE);
-    w[2] = src_addr;
-    w[3] = size_bytes;
-    w[4] = sm_mask;
-    return submit(w, err);
+    return submit(cmd::load_kernel(src_addr, size_bytes, sm_mask).words, err);
 }
 
 bool CommandProcessor::submit_launch(uint32_t kernel_pc, uint32_t num_warps, uint32_t launch_flags,
                                      uint16_t signal_id, uint16_t wait_id, std::string* err) {
-    auto w = hdr(CMD_LAUNCH, 5, 0, signal_id, wait_id);
-    w[2] = kernel_pc;
-    w[3] = num_warps & 0xFF;
-    w[4] = launch_flags;
-    return submit(w, err);
+    return submit(cmd::launch(kernel_pc, num_warps, launch_flags, signal_id, wait_id).words, err);
 }
 
 bool CommandProcessor::submit_fence(std::string* err) {
-    return submit(hdr(CMD_FENCE, 2, 0, SEM_NONE, SEM_NONE), err);
+    return submit(cmd::fence().words, err);
 }
 
 bool CommandProcessor::submit_signal(uint32_t sem_addr, uint32_t value, std::string* err) {
-    auto w = hdr(CMD_SIGNAL, 4, 0, SEM_NONE, SEM_NONE);
-    w[2] = sem_addr;
-    w[3] = value;
-    return submit(w, err);
+    return submit(cmd::signal(sem_addr, value).words, err);
 }
 
 bool CommandProcessor::submit_wait(uint32_t sem_addr, uint32_t value, std::string* err) {
-    auto w = hdr(CMD_WAIT, 4, 0, SEM_NONE, SEM_NONE);
-    w[2] = sem_addr;
-    w[3] = value;
-    return submit(w, err);
+    return submit(cmd::wait_mem(sem_addr, value).words, err);
 }
 
 bool CommandProcessor::submit_irq(uint8_t irq_id, std::string* err) {
-    auto w = hdr(CMD_IRQ, 3, 0, SEM_NONE, SEM_NONE);
-    w[2] = irq_id;
-    return submit(w, err);
+    return submit(cmd::irq(irq_id).words, err);
 }
 
 bool CommandProcessor::submit_params(uint32_t dst_off, const std::vector<uint32_t>& params,
@@ -229,17 +183,11 @@ bool CommandProcessor::submit_params(uint32_t dst_off, const std::vector<uint32_
         if (err) *err = "PARAMS 的 N 必须在 1..256(§6.10)";
         return false;
     }
-    auto w = hdr(CMD_PARAMS, uint16_t(4 + params.size()), 0, SEM_NONE, SEM_NONE);
-    w[2] = dst_off;
-    w[3] = uint32_t(params.size());
-    for (size_t i = 0; i < params.size(); ++i) w[4 + i] = params[i];
-    return submit(w, err);
+    return submit(cmd::params(dst_off, params).words, err);
 }
 
 bool CommandProcessor::submit_gemm(const uint32_t desc[16], std::string* err) {
-    std::vector<uint32_t> w(desc, desc + 16);
-    w[0] = (16u << 16) | (w[0] & 0xFF00u) | CMD_GEMM;
-    return submit(w, err);
+    return submit(cmd::gemm(desc).words, err);
 }
 
 bool CommandProcessor::submit_2d(uint8_t opcode, const std::vector<uint32_t>& params,
@@ -256,9 +204,7 @@ bool CommandProcessor::submit_2d(uint8_t opcode, const std::vector<uint32_t>& pa
                         " 个字(现有 " + std::to_string(params.size() + 2) + ", GFX.md §4)";
         return false;
     }
-    std::vector<uint32_t> w = hdr(opcode, uint16_t(plen), 0, signal_id, wait_id);
-    for (size_t i = 0; i < params.size(); ++i) w[2 + i] = params[i];
-    return submit(w, err);
+    return submit(cmd::two_d(opcode, params, signal_id, wait_id).words, err);
 }
 
 bool CommandProcessor::exec_2d(uint8_t opcode, CmdInfo& ci, const uint32_t* w) {

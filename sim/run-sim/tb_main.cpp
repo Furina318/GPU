@@ -10,6 +10,15 @@
 #include "Vgpu_system.h"
 #include "verilated.h"
 
+#include "driver/cmd_builder.h"   
+#include "driver/cp_port.h"        
+#include "driver/doorbell.h"       
+#include "driver/mem_loader.h"     
+#include "kernels/kernel_specs.h"  
+#include "verify/cases_builtin.h"  
+#include "driver/ring.h"           
+#include "api/gpu_api.h"           
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -31,6 +40,9 @@
 #if defined(RUNSIM_VCD)
 #include <verilated_vcd_c.h>
 #endif
+
+namespace kernels = gpu::kernels;
+namespace verify  = gpu::verify;
 
 static Vgpu_system* top;
 static uint64_t cyc = 0;
@@ -168,102 +180,21 @@ static bool axil_read(uint32_t addr, uint32_t* out)
 }
 
 // ---------------------------------------------------------------------------
-//  命令环
+//  把 CP 平台包装成 sw/driver::CpPort(驱动层只认这四个原语 + tick)
 // ---------------------------------------------------------------------------
-struct Queue {
-    uint32_t base;
-    uint32_t size = 0x1000;                   // CMD_QUEUE_SIZE 默认值(CMDS §7, 环在 4KB 窗口内)
-    uint32_t off = 0;                         // 已用字节
-
-    uint32_t tail_addr() const { return base + off; }
-
-    // 把环回卷到基址: head := tail := base(CMDS §7 允许 host 直写 CMD_HEAD)。
-    // 逐帧 demo 每帧都重新从基址写命令。否则环绕满一圈后, CP 会先把基址留下的
-    // 旧命令再读一遍(重放整段历史), 而 TB 同时在同一个位置写新帧 ⇒ 命令与参数错配。
-    void rewind()
-    {
-        off = 0;
-        axil_write(0x08, base);                  // CMD_HEAD
-        axil_write(0x0C, base);                  // CMD_TAIL
-    }
-
-    // 写一条占满 len 字的 NOP(补齐物的合法形态: len=0 的全 0 字会被当成错误命令)
-    void write_nop(uint32_t at, uint32_t nop_words)
-    {
-        ram_write(at, (nop_words << 16) | 0x00);         // len, op=NOP
-        if (nop_words >= 2) ram_write(at + 4, 0xFFFF'FFFF);
-        for (uint32_t i = 2; i < nop_words; i++) ram_write(at + 4 * i, 0);
-    }
-
-    // 一条命令不得跨环末尾回绕(驱动契约, CMDS §2.4)。装不下就先用一条 NOP 填满剩余空间,
-    // 让 CP 的 head 正好走到 base+size 后自己绕回 base。
-    void wrap_if_needed(uint32_t bytes)
-    {
-        if (off + bytes <= size) return;
-        const uint32_t rest = size - off;
-        if (rest >= 8) write_nop(base + off, rest / 4);
-        off = 0;
-    }
-
-    // 补到 64B 边界(驱动契约, CMDS §2)。补齐物必须是一条 NOP 命令,
-    // 不能是一串 0 —— 全 0 的字会被当成 len=0 的命令 ⇒ CMD_ERROR。
-    void push(const std::vector<uint32_t>& words)
-    {
-        const uint32_t cmd_bytes = uint32_t(4 * words.size());
-        uint32_t pad = (64 - cmd_bytes % 64) % 64;
-        if (pad == 4) pad += 64;                     // 4 字节放不下 NOP(≥2 字)
-        wrap_if_needed(cmd_bytes + pad);
-
-        for (size_t i = 0; i < words.size(); i++) ram_write(base + off + uint32_t(4 * i), words[i]);
-        off += cmd_bytes;
-        if (pad) { write_nop(base + off, pad / 4); off += pad; }
-    }
+struct RtlPort final : gpu::driver::CpPort {
+    void poke(uint32_t addr, uint32_t word) override { ram_write(addr, word); }
+    uint32_t peek(uint32_t addr) override { return ram_read(addr); }
+    void mmio_write(uint32_t off, uint32_t word) override { axil_write(off, word); }
+    uint32_t mmio_read(uint32_t off) override { uint32_t v = 0; axil_read(off, &v); return v; }
+    void tick(uint32_t cycles) override { ::tick(int(cycles)); }   // :: 避免递归到成员
 };
 
-static std::vector<uint32_t> hdr(uint32_t op, uint32_t len, uint32_t sig, uint32_t wait)
-{
-    std::vector<uint32_t> w(len, 0);
-    w[0] = (len << 16) | op;                         // flags = 0
-    w[1] = (sig << 16) | wait;
-    return w;
-}
+static RtlPort g_port;
 
-static void submit_load_kernel(Queue& q, uint32_t src, uint32_t bytes, uint32_t mask)
-{
-    auto w = hdr(0x03, 5, 0xFFFF, 0xFFFF);
-    w[2] = src;
-    w[3] = bytes;
-    w[4] = mask;
-    q.push(w);
-}
-
-static void submit_params(Queue& q, uint32_t dst_off, const std::vector<uint32_t>& params)
-{
-    auto w = hdr(0x09, 4 + uint32_t(params.size()), 0xFFFF, 0xFFFF);
-    w[2] = dst_off;
-    w[3] = uint32_t(params.size());
-    for (size_t i = 0; i < params.size(); i++) w[4 + i] = params[i];
-    q.push(w);
-}
-
-static void submit_launch(Queue& q, uint32_t entry, uint32_t warps, uint32_t flags,
-                          uint32_t sig, uint32_t wait)
-{
-    auto w = hdr(0x04, 5, sig, wait);
-    w[2] = entry;
-    w[3] = warps;
-    w[4] = flags;
-    q.push(w);
-}
-
-static void submit_wait(Queue& q, uint32_t sem_addr, uint32_t value)
-{
-    auto w = hdr(0x07, 4, 0xFFFF, 0xFFFF);
-    w[2] = sem_addr;
-    w[3] = value;
-    q.push(w);
-}
-
+// ---------------------------------------------------------------------------
+//  命令环
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 //  等待 CP 空闲(轮询 CP_STATUS @ 0x00: bit0 IDLE, bit1 BUSY, bit2 ERROR)
 // ---------------------------------------------------------------------------
@@ -280,11 +211,11 @@ static int wait_idle(uint64_t max_cycles)
     return -2;
 }
 
-static int flush_and_wait(Queue& q, uint64_t max_cycles, const char* what)
+// 敲门并等 CP 回到 IDLE: 动作本身是 sw/driver/doorbell.h 的 ring.sync+kick+轮询,
+// 这里保留"失败时打一屏诊断"的部分(TB 特有)。
+static int flush_and_wait(gpu::api::Gpu& gpu, uint64_t max_cycles, const char* what)
 {
-    if (!axil_write(0x0C, q.tail_addr())) return 3;   // CMD_TAIL 是队列内的绝对地址
-    if (!axil_write(0x10, 1)) return 3;              // DOORBELL
-    const int r = wait_idle(max_cycles);
+    const int r = gpu.flush_and_wait(max_cycles);
     if (r == 0) return 0;
 
     uint32_t e = 0, sm0 = 0, sm1 = 0, fpc = 0, hd = 0, tl = 0, st = 0;
@@ -343,97 +274,17 @@ static std::vector<uint32_t> parse_list(const char* s)
     return out;
 }
 
-// ---------------- 内核预设: 与 sim/simulator 的参考模型同一套输入与校验 ----------------
-static uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
-static float    as_fp(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+//  sw/verify 的两个适配器: 内核用例层只认"读内存/写内存"和"打日志"
+//  这里的 ram_read/ram_write 是 AXI RAM 模型的直写口(不经过 CP)
+struct RtlMem final : gpu::verify::Mem {
+    uint32_t read(uint32_t addr) override { return ram_read(addr); }
+    void write(uint32_t addr, uint32_t v) override { ram_write(addr, v); }
+};
 
-static const uint32_t G_IN = 0x1000'0000u, G_OUT = 0x1000'1000u, G_N = 32;
-static const uint32_t MM_N = 32;
-static const uint32_t MM_A = 0x1000'0000u, MM_B = 0x1000'1000u, MM_C = 0x1000'2000u;
-
-// gouraud: 32 个顶点 {x=0.5i, y=0.25i, r=i, g=255-i, b=2i, a=255}
-static void init_gouraud_bufs() {
-    for (uint32_t i = 0; i < G_N; ++i) {
-        const uint32_t v[6] = {fbits(float(i) * 0.5f), fbits(float(i) * 0.25f), fbits(float(i)),
-                               fbits(float(255u - i)), fbits(float(i * 2u)), fbits(255.0f)};
-        for (uint32_t j = 0; j < 6; ++j) ram_write(G_IN + (i * 6 + j) * 4, v[j]);
-    }
-    std::printf("gouraud: 顶点输入缓冲 0x%08x, %u 个顶点; 输出 0x%08x\n", G_IN, G_N, G_OUT);
-}
-
-// matmul: A 列主序、B 行主序, 元素是小整数 ⇒ 结果可按位比较
-static void init_matmul_bufs() {
-    for (uint32_t kk = 0; kk < MM_N; ++kk) {
-        for (uint32_t i = 0; i < MM_N; ++i) {
-            const float a = float((i * 7 + kk * 3) % 5) - 2.0f;
-            ram_write(MM_A + (kk * MM_N + i) * 4, fbits(a));
-        }
-        for (uint32_t j = 0; j < MM_N; ++j) {
-            const float b = float((j * 5 + kk * 2) % 7) - 3.0f;
-            ram_write(MM_B + (kk * MM_N + j) * 4, fbits(b));
-        }
-    }
-    std::printf("matmul: A(列主序) 0x%08x, B(行主序) 0x%08x, C 0x%08x, N=%u\n",
-                MM_A, MM_B, MM_C, MM_N);
-}
-
-// 与内核完全相同的运算顺序(含单次舍入的 fma), 否则尾位对不上
-static int check_gouraud(const std::vector<uint32_t>& P) {
-    auto gp = [&](size_t i, uint32_t def) { return i < P.size() ? P[i] : def; };
-    const float m00 = as_fp(gp(3, 0)), m01 = as_fp(gp(4, 0)), m10 = as_fp(gp(5, 0));
-    const float m11 = as_fp(gp(6, 0)), tx = as_fp(gp(7, 0)), ty = as_fp(gp(8, 0));
-    const uint32_t n_vtx = gp(2, G_N);
-    uint32_t bad = 0, first = 0;
-    for (uint32_t i = 0; i < n_vtx; ++i) {
-        const float x = as_fp(ram_read(G_IN + i * 24)), y = as_fp(ram_read(G_IN + i * 24 + 4));
-        const float xe = std::fma(x, m00, y * m01) + tx;
-        const float ye = std::fma(y, m11, x * m10) + ty;
-        bool ok = ram_read(G_OUT + i * 24) == fbits(xe) && ram_read(G_OUT + i * 24 + 4) == fbits(ye);
-        for (int c = 2; c < 6 && ok; ++c)
-            ok = ram_read(G_OUT + i * 24 + uint32_t(c) * 4) == ram_read(G_IN + i * 24 + uint32_t(c) * 4);
-        if (!ok) {
-            if (!bad) {
-                first = i;
-                std::fprintf(stderr,
-                    "  首个不符顶点 v%u: in=(%f,%f) got=(%08x,%08x) exp=(%08x,%08x)\n",
-                    i, (double)x, (double)y,
-                    ram_read(G_OUT + i * 24), ram_read(G_OUT + i * 24 + 4),
-                    fbits(xe), fbits(ye));
-            }
-            ++bad;
-        }
-    }
-    if (bad) {
-        std::fprintf(stderr, "gouraud 校验失败: %u/%u 个顶点不符; 首个顶点 %u\n", bad, n_vtx, first);
-        return 4;
-    }
-    std::printf("gouraud 校验通过: %u 个顶点的仿射变换与颜色透传全部按位一致\n", n_vtx);
-    return 0;
-}
-
-static int check_matmul(uint32_t rows) {
-    if (rows > MM_N) rows = MM_N;
-    uint32_t bad = 0, first = 0;
-    for (uint32_t i = 0; i < rows; ++i) {
-        for (uint32_t j = 0; j < MM_N; ++j) {
-            float acc = 0.0f;
-            for (uint32_t kk = 0; kk < MM_N; ++kk)
-                acc = std::fma(as_fp(ram_read(MM_A + (kk * MM_N + i) * 4)),
-                               as_fp(ram_read(MM_B + (kk * MM_N + j) * 4)), acc);
-            if (ram_read(MM_C + (i * MM_N + j) * 4) != fbits(acc)) { if (!bad) first = i * MM_N + j; ++bad; }
-        }
-    }
-    if (bad) {
-        std::fprintf(stderr, "matmul 校验失败: %u/%u 个元素不符; 首个 C[%u][%u] = 0x%08x\n",
-                     bad, rows * MM_N, first / MM_N, first % MM_N,
-                     ram_read(MM_C + first * 4));
-        return 4;
-    }
-    std::printf("matmul 校验通过: C 的前 %u 行(%u 个元素)与参考模型按位一致"
-                "(%u×%u×%u = %u 次 MAC)\n",
-                rows, rows * MM_N, rows, MM_N, MM_N, rows * MM_N * MM_N);
-    return 0;
-}
+struct RtlLog final : gpu::verify::LogSink {
+    void info(const std::string& msg) override { std::printf("%s\n", msg.c_str()); }
+    void error(const std::string& msg) override { std::fprintf(stderr, "%s\n", msg.c_str()); }
+};
 
 // ---------------------------------------------------------------------------
 //  SDL2 窗口(可选): 把帧缓冲直接贴到纹理上, 每帧 present 一次
@@ -507,65 +358,10 @@ private:
 #endif  // RUNSIM_HAVE_SDL
 
 // ---------------------------------------------------------------------------
-//  anim demo: 逐帧推参数, 每帧重算整幅画面(与 sw/demo/anim.cpp 同一套参数与公式)
-// ---------------------------------------------------------------------------
-static uint32_t hsv(double h, double s, double v)
-{
-    h = std::fmod(h, 360.0); if (h < 0) h += 360.0;
-    const double c = v * s, x = c * (1 - std::fabs(std::fmod(h / 60.0, 2.0) - 1)), m = v - c;
-    double r = 0, g = 0, b = 0;
-    if (h < 60)       { r = c; g = x; }
-    else if (h < 120) { r = x; g = c; }
-    else if (h < 180) { g = c; b = x; }
-    else if (h < 240) { g = x; b = c; }
-    else if (h < 300) { r = x; b = c; }
-    else              { r = c; b = x; }
-    const uint32_t R = uint32_t((r + m) * 255.0 + 0.5);
-    const uint32_t G = uint32_t((g + m) * 255.0 + 0.5);
-    const uint32_t B = uint32_t((b + m) * 255.0 + 0.5);
-    return 0xFF000000u | R << 16 | G << 8 | B;
-}
-
-// 常量区布局见 sw/kernels/anim.S(10 个字)
-static std::vector<uint32_t> anim_params(uint32_t w, uint32_t h, uint32_t warps,
-                                         uint32_t fb_base, uint32_t frame, uint32_t box)
-{
-    const double hue = double(frame % 360);
-    std::vector<uint32_t> p(10, 0);
-    p[0] = w * h;                                  // N
-    p[1] = warps * LANES_PER_WARP;                 // stride_elems(驱动契约: 每 warp 8 lane)
-    p[2] = fb_base;                                // fb_base
-    p[3] = frame;                                  // frame
-    p[4] = w - 1;                                  // W_mask
-    p[5] = uint32_t(std::log2(double(w)));         // H_shift
-    p[6] = box;                                    // box_size
-    p[7] = hsv(hue, 0.55, 0.22);                   // bg0
-    p[8] = hsv(hue + 45, 0.80, 0.55);              // bg1
-    p[9] = hsv(hue + 180, 0.90, 1.00);             // box_color
-    return p;
-}
-
-// 参考模型: 按 anim.S 的公式重算一帧(与 sw/demo/anim.cpp::verify_frame 一致)
-static uint32_t anim_bad_pixels(const std::vector<uint32_t>& fb, const std::vector<uint32_t>& p,
-                                uint32_t w, uint32_t h, uint32_t frame, uint32_t* first)
-{
-    const uint32_t box = p[6], bx = (frame * 3) & (w - 1), by = (frame * 2) & (h - 1);
-    const uint32_t bg0 = p[7], bg1 = p[8], boxc = p[9];
-    uint32_t bad = 0;
-    for (uint32_t i = 0; i < w * h; i++) {
-        const uint32_t x = i & (w - 1), y = i >> uint32_t(std::log2(double(w)));
-        uint32_t expect = ((((x + y + frame * 4) >> 5) & 1) ? bg1 : bg0);
-        if (((x - bx) & (w - 1)) + ((y - by) & (h - 1)) < box) expect = boxc;
-        if (fb[i] != expect) { if (!bad && first) *first = i; ++bad; }
-    }
-    return bad;
-}
-
-// ---------------------------------------------------------------------------
 //  把命令环里新写好的命令交给 CP(CMD_TAIL → DOORBELL)并等它跑完
 //  返回 0 = 成功; 3 = CP/SM 出错或超时(打印诊断)
 // ---------------------------------------------------------------------------
-static int flush_and_wait(struct Queue& q, uint64_t max_cycles, const char* what);
+static int flush_and_wait(gpu::api::Gpu& gpu, uint64_t max_cycles, const char* what);
 
 // ---------------------------------------------------------------------------
 //  显示后端的两个补充: 终端 ANSI 真彩色 / PPM 文件(与参考模型的 --ascii/--ppm-dir 对应)
@@ -609,16 +405,6 @@ static void write_ppm(const std::string& dir, uint32_t idx,
         std::fwrite(rgb, 1, 3, g);
     }
     std::fclose(g);
-}
-
-// clear: 每个被覆盖的像素都应当等于写入的颜色
-static uint32_t bad_pixels_constant(const std::vector<uint32_t>& px, uint32_t n, uint32_t color,
-                                    uint32_t* first)
-{
-    uint32_t bad = 0;
-    for (uint32_t i = 0; i < n; ++i)
-        if (px[i] != color) { if (!bad && first) *first = i; ++bad; }
-    return bad;
 }
 
 // ---- 镜像定位: --image clear 也能用, 不必写 build/clear.bin, 也不必 cd 到 sim/simulator ----
@@ -711,7 +497,7 @@ static void usage(const char* prog)
         "  --cycles N      单条命令的超时拍数(默认 5000000)\n"
         "  --fb-base ADDR  显示/读回用的缓冲基址(默认 0x10000000)\n"
         "  --dump FILE     把读回的画面按原始 32 位字写文件\n"
-        "  --params a,b,c  覆盖内核预设的常量区(逗号分隔, 支持 0x..)\n"
+        "  --params a,b,c  覆盖常量区(逗号分隔, 支持 0x..; 按字下标排)\n"
         "  --trace         逐拍打印 CP / SM 的状态变化\n"
         "  --help          这份说明\n",
         prog);
@@ -761,6 +547,8 @@ int main(int argc, char** argv)
         else if (a == "--params") params = parse_list(nxt());
         else if (a == "--trace") trace_on = true;
         else if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
+        // 位置参数 = 内核名或镜像路径: `run_sim clear` 与 `run_sim --kernel clear` 等价
+        else if (!a.empty() && a[0] != '-') { image = a; image_given = true; }
         else { std::fprintf(stderr, "未知选项 %s(试 --help)\n", a.c_str()); return 2; }
     }
     if (warps < 1) warps = 1;
@@ -826,81 +614,72 @@ int main(int argc, char** argv)
         }
         image = resolved;
     }
-    FILE* f = std::fopen(image.c_str(), "rb");
-    if (!f) { std::fprintf(stderr, "打不开镜像 %s\n", image.c_str()); return 2; }
-    std::fseek(f, 0, SEEK_END);
-    long sz = std::ftell(f);
-    std::fseek(f, 0, SEEK_SET);
-    std::vector<uint8_t> buf;
-    buf.resize(size_t(sz));
-    if (std::fread(buf.data(), 1, buf.size(), f) != buf.size()) {
-        std::fprintf(stderr, "读镜像失败\n");
+    // 镜像落地 + 本地校验(魔数/entry/size/payload/CRC)交给 sw/driver/mem_loader.h;
+    // CP 的 LOAD_KERNEL 之后还会自己再校验一遍(CMDS §8)。
+    gpu::driver::ImageHeader img;
+    const gpu::driver::ImageError ie = gpu::driver::load_image(g_port, IMG_BASE, image, &img);
+    if (ie != gpu::driver::ImageError::kOk) {
+        std::fprintf(stderr, "镜像 %s 不合法: %s\n", image.c_str(), gpu::driver::image_error_name(ie));
         return 2;
     }
-    std::fclose(f);
-    for (size_t i = 0; i < buf.size(); i += 4) {
-        uint32_t w = 0;
-        for (size_t b = 0; b < 4 && i + b < buf.size(); b++) w |= uint32_t(buf[i + b]) << (8 * b);
-        ram_write(IMG_BASE + uint32_t(i), w);
-    }
-    const uint32_t entry = (uint32_t(buf[4]) | uint32_t(buf[5]) << 8 |
-                            uint32_t(buf[6]) << 16 | uint32_t(buf[7]) << 24);
+    const uint32_t entry     = img.entry_off;
     // 镜像头 word3 = 标志位(uses_barrier / uses_shared / global_write)。LAUNCH 的 flags 必须
     // 与之一致(CMDS §5 交叉核对, 不匹配 CP 就报 CMD_ERROR), 所以驱动要把镜像的标志传下去。
-    const uint32_t img_flags = (uint32_t(buf[12]) | uint32_t(buf[13]) << 8 |
-                                uint32_t(buf[14]) << 16 | uint32_t(buf[15]) << 24);
-    std::printf("镜像 %s: %ld 字节, entry=0x%x, warp=%u\n", image.c_str(), sz, entry, warps);
+    const uint32_t img_flags = img.flags;
+    std::printf("镜像 %s: %u 字节, entry=0x%x, flags=0x%x, warp=%u\n",
+                image.c_str(), img.size_bytes, entry, img_flags, warps);
 
-    // ---- 2. 画面尺寸与帧数默认值 ----
-    // 这些内核不写帧缓冲(它们写自己的输出区), 所以默认把"画面"指向它们的输出:
-    // 每个 32 位字当一个像素看, 至少能看到结果确实变了。想换就显式给 --fb-base/--w/--h。
-    const bool display = view || ascii || !ppm_dir.empty();
-    if (kernel == "matmul") {
-        if (!fb_base_given) fb_base = MM_C;
-        if (!w_given) disp_w = MM_N;
-        if (!h_given) disp_h = MM_N;
-    } else if (kernel == "gouraud") {
-        if (!fb_base_given) fb_base = G_OUT;
-        if (!w_given) disp_w = 6;
-        if (!h_given) disp_h = (G_N < lanes) ? G_N : lanes;
+    // ---- 2. 画面尺寸与默认视口 ----
+    // 内核自己的画布约束(如 anim 要方形 2 的幂)与"不写帧缓冲时把输出区当画面"的默认,
+    // 都来自 sw/verify 的用例表; 显式给 --fb-base/--w/--h 就按用户说的算。
+    RtlMem vmem;
+    RtlLog vlog;
+    gpu::verify::Ctx vctx{vmem, vlog};
+    vctx.fb_base       = fb_base;
+    vctx.fb_base_given = fb_base_given;
+    vctx.fb_w          = disp_w;
+    vctx.fb_h          = disp_h;
+    vctx.lanes         = lanes;
+    {
+        uint32_t vw = disp_w, vh = disp_h;
+        gpu::verify::canvas(kernel.c_str(), &vw, &vh, vlog);
+        if (!w_given) disp_w = vw;
+        if (!h_given) disp_h = vh;
+        vctx.fb_w = disp_w;
+        vctx.fb_h = disp_h;
     }
-    if (disp_w == 0) disp_w = (kernel == "anim") ? 32 : lanes;
-    if (disp_h == 0) disp_h = (kernel == "anim") ? 32 : 1;
+    if (disp_w == 0) disp_w = lanes;
+    if (disp_h == 0) disp_h = 1;
+    vctx.fb_w = disp_w;
+    vctx.fb_h = disp_h;
+    gpu::verify::view(kernel.c_str(), vctx);          // 补 fb_base / w / h 的默认值
+    if (!fb_base_given) fb_base = vctx.fb_base;
+    if (!w_given) disp_w = vctx.fb_w;
+    if (!h_given) disp_h = vctx.fb_h;
+    vctx.fb_base = fb_base;
+    vctx.fb_w = disp_w;
+    vctx.fb_h = disp_h;
     if (frames < 0) frames = view ? 0 : 1;   // 只有交互窗口才默认一直跑
 
-    // ---- 3. 内核预设: 常量区参数 + 输入缓冲 ----
-    // 内核契约: 每个 lane 算 idx = tid + wid*8, 所以只有前 warps*8 个元素会被写;
-    // 顶点数 / 矩阵行数 都按这个上限缩, 不然后面的元素没人算(以前 warps<4 就"校验失败")。
-    uint32_t gouraud_n = 0, matmul_rows = 0, clear_n = 0, clear_color = 0;
-    if (kernel == "gouraud") {
-        gouraud_n = (G_N < lanes) ? G_N : lanes;
-        if (params.empty())
-            params = { G_IN, G_OUT, gouraud_n,
-                       fbits(1.5f), fbits(0.25f), fbits(-0.5f), fbits(2.0f),
-                       fbits(3.0f), fbits(-1.0f), 24 };
-        gouraud_n = params.size() > 2 ? params[2] : gouraud_n;
-        init_gouraud_bufs();
-    } else if (kernel == "matmul") {
-        matmul_rows = (MM_N < lanes) ? MM_N : lanes;
-        if (params.empty()) params = { MM_A, MM_B, MM_C, MM_N, MM_N, MM_N };
-        init_matmul_bufs();
-    } else if (kernel == "clear") {
-        // clear 是 memset: N 是**总像素数**, stride 是并行度(每 lane 隔 stride 个写一个)。
-        // 所以 N 要按画面大小给, 不是按 lane 数给 —— 否则 --w/--h 放大后只有一行被填。
-        clear_color = (params.size() > 1) ? params[1] : 0x0000'ff00u;
-        clear_n = disp_w * disp_h;
-        if (params.empty()) params = { clear_n, clear_color, lanes };
-        clear_n = params.size() > 0 ? params[0] : clear_n;
-        clear_color = params.size() > 1 ? params[1] : clear_color;
-        // 驱动契约: stride 必须等于并发 lane 数, 且 N 是 stride 的整数倍(尾部单独处理)
-        if (params.size() >= 3) params[2] = lanes;
-        else if (params.size() == 2) params.push_back(lanes);
+    // ---- 3. 常量区参数 + 输入缓冲: 表在 sw/kernels + sw/verify, 这里只做查表 ----
+    if (const kernels::Spec* spec = kernels::find(kernel)) {
+        kernels::Env env;
+        env.fb_w  = disp_w;
+        env.fb_h  = disp_h;
+        env.warps = warps;
+        kernels::fill(*spec, env, vctx.params);
     }
-
-    // ---- 4. 命令环: LOAD_KERNEL 先跑完, 之后的每一帧再追加 PARAMS/LAUNCH/WAIT ----
-    Queue q{0x0100'0000};
-    submit_load_kernel(q, IMG_BASE, uint32_t(sz), 0x3);
-    if (int rc = flush_and_wait(q, max_cycles, "LOAD_KERNEL")) return rc;
+    gpu::verify::init(kernel.c_str(), vctx);
+    if (!params.empty()) {                            // --params a,b,c 是字下标, 显式覆盖表值
+        for (size_t i = 0; i < params.size(); ++i) vctx.params[uint32_t(i) * 4] = params[i];
+    }
+    // ---- 4. 命令环: LOAD_KERNEL 先跑完, 之后的每一帧再追加 PARAMS/LAUNCH/WAIT ----    // ---- 4. 命令环: LOAD_KERNEL 先跑完, 之后的每一帧再追加 PARAMS/LAUNCH/WAIT ----
+    gpu::api::Gpu gpu(g_port);
+    if (!gpu.load_kernel(image, IMG_BASE, 0x3, max_cycles)) {
+        std::fprintf(stderr, "LOAD_KERNEL 失败: %s\n", gpu.error().c_str());
+        gpu.dump(stderr);
+        return 3;
+    }
     std::printf("LOAD_KERNEL 完成\n");
 
 #if defined(RUNSIM_HAVE_SDL)
@@ -930,40 +709,30 @@ int main(int argc, char** argv)
     bool quit = false;
 
     for (uint32_t frame = 0; !quit; ++frame) {
-        std::vector<uint32_t> P = params;
-        if (kernel == "anim") P = anim_params(disp_w, disp_h, warps, fb_base, frame, box);
+        // 每帧的常量区参数: 表值 + 用例表按帧号改的项(anim 的 frame/配色)
+        vctx.frame = frame;
+        gpu::verify::frame_params(kernel.c_str(), vctx);
+        uint32_t maxoff = 0;
+        for (const auto& kv : vctx.params) maxoff = std::max(maxoff, kv.first);
+        std::vector<uint32_t> P(maxoff / 4 + 1, 0);
+        for (const auto& kv : vctx.params) P[kv.first / 4] = kv.second;
 
         // 每帧都把环回卷到基址再写: 否则环绕满后 CP 会重放上一轮的旧命令
-        q.rewind();
-        if (!P.empty()) submit_params(q, 0, P);
-        submit_launch(q, entry, warps, img_flags, 0, 0xFFFF);
-        submit_wait(q, SEM_BASE, frame + 1);
-        if (int rc = flush_and_wait(q, max_cycles, kernel == "anim" ? "anim 帧" : "内核")) return rc;
+        gpu.rewind();
+        gpu.launch(P, /*signal_id=*/0, /*wait_id=*/gpu::cmd::SEM_NONE, warps, img_flags);
+        gpu.wait_sem(SEM_BASE, frame + 1);
+        if (int rc = flush_and_wait(gpu, max_cycles, kernel == "anim" ? "anim 帧" : "内核")) return rc;
 
         for (uint32_t i = 0; i < disp_w * disp_h; ++i) fb[i] = ram_read(fb_base + 4 * i);
         ++n_frames;
 
-        // 校验: anim / clear 每帧都校, gouraud / matmul 只在第 0 帧校(结果与帧号无关)
+        // 校验: 参考模型同样来自 sw/verify 的用例表(没有用例的内核只跑不校验)
         if (verify) {
-            uint32_t bad = 0, first = 0;
-            if (kernel == "anim") {
-                bad = anim_bad_pixels(fb, P, disp_w, disp_h, frame, &first);
-            } else if (kernel == "clear") {
-                bad = bad_pixels_constant(fb, clear_n, clear_color, &first);
-                if (bad && bad_frames == 0)
-                    std::fprintf(stderr, "  首个不符像素 %u: got=0x%08x exp=0x%08x\n",
-                                 first, fb[first], clear_color);
-            } else if (kernel == "gouraud" && frame == 0) {
-                if (int rc = check_gouraud(P)) return rc;
-            } else if (kernel == "matmul" && frame == 0) {
-                if (int rc = check_matmul(matmul_rows)) return rc;
-            }
-            if (bad) {
-                if (!bad_frames) bad_first = first;
+            if (gpu::verify::verify(kernel.c_str(), vctx)) {
+                if (!bad_frames) bad_first = frame;
                 ++bad_frames;
                 if (bad_frames <= 3)
-                    std::fprintf(stderr, "帧 %u 与参考模型不符: %u/%u 个像素, 首个 %u\n",
-                                 frame, bad, disp_w * disp_h, first);
+                    std::fprintf(stderr, "帧 %u 与参考模型不符(内核 %s)\n", frame, kernel.c_str());
             }
         }
 

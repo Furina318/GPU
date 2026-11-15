@@ -2,9 +2,18 @@
 #include "debugger.hpp"
 #include "log.hpp"
 #include "machine.hpp"
+#include "sim_port.hpp"
 #if defined(SIMU_HAVE_SDL)
 #include "sdl_show.hpp"
 #endif
+
+#include "driver/cmd_builder.h"   
+#include "driver/cp_port.h"       
+#include "driver/doorbell.h"      
+#include "driver/mem_loader.h"    
+#include "driver/ring.h"          
+#include "kernels/kernel_specs.h" 
+#include "verify/cases_builtin.h" 
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +27,10 @@
 #include <vector>
 
 using namespace simu;
+
+namespace drv     = gpu::driver;
+namespace kernels = gpu::kernels;
+namespace cmd     = gpu::cmd;
 
 struct Options {
     std::string img = "build/clear.bin";
@@ -157,7 +170,6 @@ static bool parse_args(int argc, char** argv, Options& o) {
     return true;
 }
 
-static uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 static float    as_fp(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 
 struct Profile {
@@ -166,309 +178,46 @@ struct Profile {
 };
 
 // 常量区设置
+// 常量区参数表全在 sw/kernels/kernel_specs.h(数据), 这里只做"查表 + 求值"。
+// 加一个内核 = 在那边加一张表, 不再改 main.cpp。
 static Profile profile_for(const std::string& k, int warps_override, int fb_w, int fb_h) {
     Profile p;
-    p.warps = 4;
-    if (k == "clear") {
-        p.params[0] = fb_w * fb_h;              // N = 像素数
-        p.params[4] = 0xFF00FF00u;             // color = ARGB8888(不透明绿)
-        p.params[8] = 0;                       // stride_elems, 下面按 warps*8 填(驱动契约)
-    } else if (k == "gouraud") {
-        p.params[0]  = 0x1000'0000u;           // in_base(顶点输入缓冲)
-        p.params[4]  = 0x1000'1000u;           // out_base(顶点输出缓冲)
-        p.params[8]  = 32;                     // N ≤ num_warps*8
-        p.params[12] = fbits(1.5f);            // m00
-        p.params[16] = fbits(0.25f);           // m01
-        p.params[20] = fbits(-0.5f);           // m10
-        p.params[24] = fbits(2.0f);            // m11
-        p.params[28] = fbits(3.0f);            // tx
-        p.params[32] = fbits(-1.0f);           // ty
-        p.params[36] = 24;                     // stride_bytes
-    } else if (k == "abs") {                   // §7.4: y[i] = |x[i]|, 32 个元素(≤ num_warps*8)
-        p.warps = 4;
-        p.params[0] = 0x1000'0000u;             // base(输入缓冲, 结果原地写回)
-        p.params[4] = 32;                       // N
-    } else if (k == "anim") {                  // 动画内核: 单帧渲染时的参数(帧号 0)
-        const uint32_t W = uint32_t(fb_w);
-        p.params[0]  = W * uint32_t(fb_h);          // N
-        p.params[8]  = 0x1000'0000u;                // fb_base
-        p.params[12] = 0;                           // frame(host 驱动每帧改这一个字)
-        p.params[16] = W - 1;                       // W_mask
-        p.params[20] = uint32_t(std::log2(double(W)));   // H_shift
-        p.params[24] = 12;                          // box_size(菱形半径)
-        p.params[28] = 0xFF102040u;                 // bg0
-        p.params[32] = 0xFF2060A0u;                 // bg1
-        p.params[36] = 0xFFFFC040u;                 // box_color
-    } else if (k == "car_vtx") {               // 小车 demo 的顶点内核: 6 个顶点 = 2 个三角形
-        p.warps = 1;                           // 只有 6 个 lane 有活干
-        p.params[0]  = 0x1000'0000u;           // vtx_base
-        p.params[4]  = fbits(24.0f);           // car_x
-        p.params[8]  = fbits(12.0f);           // car_y
-        p.params[12] = fbits(40.0f);           // body_w
-        p.params[16] = fbits(18.0f);           // body_h
-        p.params[20] = fbits(0.25f);           // shear(高光随手绘轮廓倾斜)
-        p.params[24] = fbits(0.75f); p.params[28] = fbits(0.90f);   // 顶边 rgba
-        p.params[32] = fbits(1.00f); p.params[36] = fbits(0.35f);
-        p.params[40] = fbits(0.30f); p.params[44] = fbits(0.55f);   // 底边 rgba
-        p.params[48] = fbits(0.95f); p.params[52] = fbits(0.15f);
-    } else if (k == "car") {                   // 逐像素版(sw/kernels/car.S): 128x64 画布上的小场景
-        p.warps = 4;
-        p.params[0]  = 128u * 64u;             // N
-        p.params[4]  = uint32_t(p.warps * WARP_SIZE);   // stride_elems(驱动契约)
-        p.params[8]  = 0x1000'0000u;           // fb_base
-        p.params[12] = 16;                     // car_x
-        p.params[16] = 26;                     // car_y
-        p.params[20] = 127;                    // W_mask
-        p.params[24] = 7;                      // H_shift = log2(128)
-        p.params[28] = 0x8000'0000u;           // sprite_base
-        p.params[32] = 24; p.params[36] = 12;  // sprite_w/h
-        p.params[40] = 0xFF1E4A1Eu;            // grass
-        p.params[44] = 0xFF4A4A4Au;            // road
-        p.params[48] = 0xFFD8D8D8u;            // dash
-        p.params[52] = 20; p.params[56] = 24;  // road_top/h
-        p.params[60] = 31; p.params[64] = 2;   // dash_y/h
-    } else if (k == "matmul") {
-        p.params[0]  = 0x1000'0000u;           // a_base(A 列主序, M×K)
-        p.params[4]  = 0x1000'1000u;           // b_base(B 行主序, K×N)
-        p.params[8]  = 0x1000'2000u;           // c_base(C 行主序, M×N)
-        p.params[12] = 32;                     // M
-        p.params[16] = 32;                     // N(本内核要求 32)
-        p.params[20] = 32;                     // K
-    }
-    if (warps_override > 0) p.warps = warps_override;
-    if (k == "clear") p.params[8] = uint32_t(p.warps * WARP_SIZE);
-    if (k == "anim")  p.params[4] = uint32_t(p.warps * WARP_SIZE);   // stride_elems(驱动契约)
+    // --warps 对任何内核都生效(包括表里没有的测试内核), 所以先按"默认 4 + 覆盖"定 warps
+    p.warps = uint32_t(warps_override > 0 ? warps_override : 4);
+    const kernels::Spec* spec = kernels::find(k);
+    if (!spec) return p;                     // 未知内核: 只有 warps, 参数由内核自己处理
+    if (warps_override <= 0) p.warps = uint32_t(spec->warps);
+    kernels::Env env;
+    env.fb_w  = uint32_t(fb_w);
+    env.fb_h  = uint32_t(fb_h);
+    env.warps = p.warps;
+    kernels::fill(*spec, env, p.params);
     return p;
 }
 
-static const uint32_t MM_N = 32;      // matmul 内核要求的方阵边长
-
-// 数据初始化
-static void init_buffers(Machine& m, const std::string& k, const std::map<uint32_t, uint32_t>& P) {
-    auto gp = [&](uint32_t off, uint32_t def) { auto it = P.find(off); return it == P.end() ? def : it->second; };
-    // 初始化顶点输入缓冲(A/B/顶点缓冲)与矩阵 A/B
-    if (k == "gouraud") {
-        const uint32_t in = gp(0, 0x1000'0000u);
-        for (uint32_t i = 0; i < 32; ++i) {
-            const uint32_t v[6] = {fbits(float(i) * 0.5f), fbits(float(i) * 0.25f), fbits(float(i)),
-                                   fbits(float(255 - i)), fbits(float(i * 2)), fbits(255.0f)};
-            for (uint32_t j = 0; j < 6; ++j) m.mem.st_global(in + (i * 6 + j) * 4, v[j]);
-        }
-        LogI("初始化顶点输入缓冲 0x%08x: 32 个顶点 {x=0.5i, y=0.25i, r=i, g=255-i, b=2i, a=255}", in);
-    }
-    if (k == "abs") {                          // §7.4: 输入含 -0.0/+0.0/NaN 与正负交替 ⇒ 必然发散
-        const uint32_t base = gp(0, 0x1000'0000u);
-        for (uint32_t i = 0; i < 32; ++i) {
-            float x;
-            if (i == 0)      x = -0.0f;
-            else if (i == 1) x = 0.0f;
-            else if (i == 2) x = std::numeric_limits<float>::quiet_NaN();
-            else             x = float(int(i % 7) - 3) * (i & 1 ? -1.0f : 1.0f) + 0.25f;
-            m.mem.st_global(base + i * 4, fbits(x));
-        }
-        LogI("初始化 abs 输入缓冲 0x%08x: 32 个 FP32(含 -0.0/+0.0/NaN/正负交替 ⇒ 必然发散)", base);
-    }
-    // matmul 内核要求 A 列主序, B 行主序, 且输入是小整数 
-    else if (k == "matmul") {
-        const uint32_t A = gp(0, 0x1000'0000u), B = gp(4, 0x1000'1000u);
-        for (uint32_t kk = 0; kk < MM_N; ++kk) {
-            for (uint32_t i = 0; i < MM_N; ++i) {          // A[k][i], 列主序 ⇒ 偏移 (k*M + i)
-                const float a = float((i * 7 + kk * 3) % 5) - 2.0f;
-                m.mem.st_global(A + (kk * MM_N + i) * 4, fbits(a));
-            }
-            for (uint32_t j = 0; j < MM_N; ++j) {          // B[k][j], 行主序 ⇒ 偏移 (k*N + j)
-                const float b = float((j * 5 + kk * 2) % 7) - 3.0f;
-                m.mem.st_global(B + (kk * MM_N + j) * 4, fbits(b));
-            }
-        }
-        LogI("初始化 A(列主序 0x%08x)与 B(行主序 0x%08x): 输入是小整数 ⇒ 参考结果可按位比较", A, B);
-    }
-}
-
 static uint32_t rd(Machine& m, uint32_t addr) { return m.mem.ld_global(addr); }
-static float    rdf(Machine& m, uint32_t addr) { return as_fp(rd(m, addr)); }
 
-static std::string fmt_bits(uint32_t u) {
-    char b[64];
-    std::snprintf(b, sizeof(b), "0x%08x(%.6g)", u, double(as_fp(u)));
-    return b;
-}
+// ---------------------------------------------------------------------------
+//  sw/verify 的两个适配器: 内核用例层只需要"读内存/写内存"和"打日志"
+// ---------------------------------------------------------------------------
+namespace {
 
-// 校验
-static int check_result(Machine& m, const std::string& k, const std::map<uint32_t, uint32_t>& P) {
-    auto gp = [&](uint32_t off, uint32_t def) { auto it = P.find(off); return it == P.end() ? def : it->second; };
+struct SimMem final : gpu::verify::Mem {
+    explicit SimMem(Machine& m) : m_(m) {}
+    uint32_t read(uint32_t addr) override { return m_.mem.ld_global(addr); }
+    void write(uint32_t addr, uint32_t v) override { m_.mem.st_global(addr, v); }
+    Machine& m_;
+};
 
-    if (k == "clear") {
-        const uint32_t N = gp(0, 4096), color = gp(4, 0xFF00FF00u);
-        uint32_t bad = 0, first = 0;
-        for (uint32_t i = 0; i < N; ++i)
-            if (rd(m, m.fb_base + i * 4) != color) { if (!bad) first = i; ++bad; }
-        if (bad) {
-            LogE("clear 校验失败: %u/%u 个像素不符; 首个 @ 像素 %u(地址 0x%08x) = 0x%08x, 期望 0x%08x",
-                 bad, N, first, m.fb_base + first * 4, rd(m, m.fb_base + first * 4), color);
-            return 3;
-        }
-        LogI("clear 校验通过: 帧缓冲 %u 个像素全部 = 0x%08x", N, color);
-        return 0;
-    }
+struct SimLog final : gpu::verify::LogSink {
+    void info(const std::string& s) override { LogI("%s", s.c_str()); }
+    void error(const std::string& s) override { LogE("%s", s.c_str()); }
+};
 
-    if (k == "gouraud") {
-        const uint32_t in = gp(0, 0x1000'0000u), out = gp(4, 0x1000'1000u), N = gp(8, 32);
-        const float m00 = as_fp(gp(12, 0)), m01 = as_fp(gp(16, 0)), m10 = as_fp(gp(20, 0));
-        const float m11 = as_fp(gp(24, 0)), tx = as_fp(gp(28, 0)), ty = as_fp(gp(32, 0));
-        uint32_t bad = 0, first = 0;
-        for (uint32_t i = 0; i < N; ++i) {
-            const float x = rdf(m, in + i * 24), y = rdf(m, in + i * 24 + 4);
-            // 与内核完全相同的运算顺序(含单次舍入的 fma), 否则尾位对不上
-            const float xe = std::fma(x, m00, y * m01) + tx;
-            const float ye = std::fma(y, m11, x * m10) + ty;
-            bool ok = rd(m, out + i * 24) == fbits(xe) && rd(m, out + i * 24 + 4) == fbits(ye);
-            for (int c = 2; c < 6 && ok; ++c)                     // 颜色 4 个分量透传
-                ok = rd(m, out + i * 24 + c * 4) == rd(m, in + i * 24 + c * 4);
-            if (!ok) { if (!bad) first = i; ++bad; }
-        }
-        if (bad) {
-            const uint32_t i = first;
-            const float x = rdf(m, in + i * 24), y = rdf(m, in + i * 24 + 4);
-            LogE("gouraud 校验失败: %u/%u 个顶点不符; 首个顶点 %u:", bad, N, i);
-            LogE("  输入 (%.6g, %.6g) 期望 (%.6g, %.6g), 得到 (x'=%s, y'=%s)", double(x), double(y),
-                 double(std::fma(x, m00, y * m01) + tx), double(std::fma(y, m11, x * m10) + ty),
-                 fmt_bits(rd(m, out + i * 24)).c_str(), fmt_bits(rd(m, out + i * 24 + 4)).c_str());
-            return 3;
-        }
-        LogI("gouraud 校验通过: %u 个顶点的仿射变换与颜色透传全部按位一致", N);
-        return 0;
-    }
+}  // namespace
 
-    if (k == "car_vtx") {
-        const uint32_t base = gp(0, 0x1000'0000u);
-        const float cx = as_fp(gp(4, 0)), cy = as_fp(gp(8, 0));
-        const float bw = as_fp(gp(12, 0)), bh = as_fp(gp(16, 0)), sh = as_fp(gp(20, 0));
-        const float top[4] = {as_fp(gp(24, 0)), as_fp(gp(28, 0)), as_fp(gp(32, 0)), as_fp(gp(36, 0))};
-        const float bot[4] = {as_fp(gp(40, 0)), as_fp(gp(44, 0)), as_fp(gp(48, 0)), as_fp(gp(52, 0))};
-        // 三角形列表顺序, 与 car_vtx.S 的 dx/dy 选取规则一一对应
-        const int DX[6] = {0, 1, 0, 1, 1, 0}, DY[6] = {0, 0, 1, 0, 1, 1};
-        uint32_t bad = 0, first = 0;
-        for (int i = 0; i < 6; ++i) {
-            const float dx = DX[i] ? bw : 0.0f, dy = DY[i] ? bh : 0.0f;
-            // 与内核相同的运算顺序: fma(shear, dy, dx) 再 + car_x(单次舍入的 fma)
-            const float xe = std::fma(sh, dy, dx) + cx;
-            const float ye = dy + cy;
-            const float* c = DY[i] ? bot : top;
-            bool ok = rd(m, base + uint32_t(i) * 24) == fbits(xe) &&
-                      rd(m, base + uint32_t(i) * 24 + 4) == fbits(ye);
-            for (int j = 0; j < 4 && ok; ++j)
-                ok = rd(m, base + uint32_t(i) * 24 + 8 + uint32_t(j) * 4) == fbits(c[j]);
-            if (!ok) { if (!bad) first = i; ++bad; }
-        }
-        if (bad) {
-            LogE("car_vtx 校验失败: %u/6 个顶点不符; 首个顶点 %d", bad, int(first));
-            return 3;
-        }
-        LogI("car_vtx 校验通过: 6 个顶点(x'=fma(shear,dy,dx)+car_x)与颜色选择全部按位一致");
-        return 0;
-    }
-
-    if (k == "car") {                          // 逐像素版: 背景公式 + 精灵颜色键合成
-        const uint32_t N = gp(0, 128u * 64u), fb = gp(8, 0x1000'0000u);
-        const uint32_t carx = gp(12, 16), cary = gp(16, 26);
-        const uint32_t wmask = gp(20, 127), hshift = gp(24, 7);
-        const uint32_t spr = gp(28, 0x8000'0000u), sw = gp(32, 24), sh = gp(36, 12);
-        const uint32_t grass = gp(40, 0xFF1E4A1Eu), road = gp(44, 0xFF4A4A4Au), dash = gp(48, 0xFFD8D8D8u);
-        const uint32_t rtop = gp(52, 20), rh = gp(56, 24), dtop = gp(60, 31), dh = gp(64, 2);
-        uint32_t bad = 0, first = 0;
-        // 与内核相同的逐像素公式(注意: 判断用无符号减法, 与 ISA 的 setp.ltu 一致)
-        for (uint32_t i = 0; i < N; ++i) {
-            const uint32_t x = i & wmask, y = i >> hshift;
-            uint32_t want = grass;
-            if ((y - rtop) < rh) want = road;
-            if (((y - dtop) < dh) && (((x >> 3) & 1u) != 0)) want = dash;
-            const uint32_t dx = x - carx, dy = y - cary;
-            if (dy < sh && dx < sw) {
-                const uint32_t pix = rd(m, spr + (dy * sw + dx) * 4);
-                if (pix != 0) want = pix;      // 0 = 透明键 ⇒ 保留背景
-            }
-            if (rd(m, fb + i * 4) != want) { if (!bad) first = i; ++bad; }
-        }
-        if (bad) {
-            LogE("car 校验失败: %u/%u 个像素不符; 首个 idx=%u (x=%u y=%u) 期望 0x%08x 得到 0x%08x",
-                 bad, N, first, first & wmask, first >> hshift, 0u, rd(m, fb + first * 4));
-            return 3;
-        }
-        LogI("car 校验通过: %u 个像素与逐像素参考公式一致(背景 + 精灵颜色键; stride_elems=%u)",
-             N, gp(4, 32));
-        return 0;
-    }
-
-    if (k == "abs") {
-        const uint32_t base = gp(0, 0x1000'0000u), N = gp(4, 32);
-        uint32_t bad = 0, first = 0;
-        for (uint32_t i = 0; i < N; ++i) {
-            const float x = as_fp(rd(m, base + i * 4));
-            const float e = (x < 0.0f) ? -x : x;      // 与内核的 setp.flt(x, +0.0f) 语义一致
-            if (rd(m, base + i * 4) != fbits(e)) { if (!bad) first = i; ++bad; }
-        }
-        if (bad) {
-            LogE("abs 校验失败: %u/%u 个元素不符; 首个 i=%u 得到 %s", bad, N, first,
-                 fmt_bits(rd(m, base + first * 4)).c_str());
-            return 3;
-        }
-        LogI("abs 校验通过: %u 个元素与逐 lane 条件一致(-0.0 不算负、NaN 不被取负;"
-             " 发散块只以完整 mask 写回一次)", N);
-        return 0;
-    }
-
-    if (k == "anim") {
-        const uint32_t N = gp(0, 4096), fb = gp(8, m.fb_base), frame = gp(12, 0);
-        const uint32_t mask = gp(16, 63), shift = gp(20, 6), box = gp(24, 12);
-        const uint32_t bg0 = gp(28, 0), bg1 = gp(32, 0), boxc = gp(36, 0);
-        const uint32_t bx = (frame * 3) & mask, by = (frame * 2) & mask;
-        uint32_t bad = 0, first = 0;
-        for (uint32_t i = 0; i < N; ++i) {
-            const uint32_t x = i & mask, y = i >> shift;
-            uint32_t e = ((((x + y + frame * 4) >> 5) & 1) ? bg1 : bg0);
-            if (((x - bx) & mask) + ((y - by) & mask) < box) e = boxc;
-            if (rd(m, fb + i * 4) != e) { if (!bad) first = i; ++bad; }
-        }
-        if (bad) {
-            LogE("anim 校验失败: %u/%u 个像素不符; 首个 像素 %u (x=%u y=%u) = 0x%08x, 期望 0x%08x",
-                 bad, N, first, first & mask, first >> shift, rd(m, fb + first * 4),
-                 [&] { const uint32_t x = first & mask, y = first >> shift;
-                       uint32_t e = ((((x + y + frame * 4) >> 5) & 1) ? bg1 : bg0);
-                       if (((x - bx) & mask) + ((y - by) & mask) < box) e = boxc; return e; }());
-            return 3;
-        }
-        LogI("anim 校验通过: %u 个像素与参考模型一致(帧 %u;条纹 32 像素 + 半径 %u 的菱形块)",
-             N, frame, box);
-        return 0;
-    }
-
-    if (k == "matmul") {
-        const uint32_t A = gp(0, 0x1000'0000u), B = gp(4, 0x1000'1000u), C = gp(8, 0x1000'2000u);
-        uint32_t bad = 0, first = 0;
-        for (uint32_t i = 0; i < MM_N; ++i) {
-            for (uint32_t j = 0; j < MM_N; ++j) {
-                float acc = 0.0f;
-                for (uint32_t kk = 0; kk < MM_N; ++kk)
-                    acc = std::fma(rdf(m, A + (kk * MM_N + i) * 4), rdf(m, B + (kk * MM_N + j) * 4), acc);
-                if (rd(m, C + (i * MM_N + j) * 4) != fbits(acc)) { if (!bad) first = i * MM_N + j; ++bad; }
-            }
-        }
-        if (bad) {
-            const uint32_t i = first / MM_N, j = first % MM_N;
-            LogE("matmul 校验失败: %u/%u 个元素不符; 首个 C[%u][%u] 得到 %s",
-                 bad, MM_N * MM_N, i, j, fmt_bits(rd(m, C + first * 4)).c_str());
-            return 3;
-        }
-        LogI("matmul 校验通过: C=A×B 的 %u 个元素全部按位一致(%u×%u×%u = %u 次 MAC)",
-             MM_N * MM_N, MM_N, MM_N, MM_N, MM_N * MM_N * MM_N);
-        return 0;
-    }
-
-    LogW("内核 '%s' 没有内置参考模型: 只跑了内核, **结果未被校验**(可用 --param 传参数, "
-         "再用调试器 x 命令或 --fb-out 看内存)", k.c_str());
-    return 0;
-}
+// 每个内核的输入初始化 / 每帧参数 / 结果校验都在 sw/verify/cases_builtin.h:
+// 加一个内核 = 在那边加一张表项, 本文件不用改(以前要在这里和 tb_main 各写一遍)。
 
 // 打印启动信息
 static void print_banner(const Options& o, Machine& m, CommandProcessor& cp,
@@ -769,55 +518,83 @@ int main(int argc, char** argv) {
     }
     LogI("SimpleGPU started: %s", argv[0]);
 
-    // 读镜像
+    // 读镜像 + 校验镜像头:走 sw/driver/mem_loader,判据与 CP 的 ST_LOADK_ND 一致
+    // (magic=SGK1 / entry 4B 对齐且 >=32 / size 与文件等长 / payload==size-entry /
+    //  reserved 为 0 / CRC32 覆盖 [entry,size))。
+    if (o.img.find('/') == std::string::npos && o.img.find('.') == std::string::npos) {
+        const std::string cand = "build/" + o.img + ".bin";
+        std::vector<uint8_t> probe;
+        if (drv::read_file(cand, &probe)) o.img = cand;       // 存在就用它
+    }
     std::vector<uint8_t> img;
+    if (!drv::read_file(o.img, &img)) {
+        std::fprintf(stderr, "Can't read image %s(只给内核名时会找 build/<名字>.bin; "
+                             "先 cd sim/simulator && make images)\n", o.img.c_str());
+        return 1;
+    }
+    const drv::ImageHeader hdr = drv::parse_header(img);
     {
-        FILE* f = std::fopen(o.img.c_str(), "rb");
-        if (!f) { std::fprintf(stderr, "Can't open image %s\n", o.img.c_str()); return 1; }
-        std::fseek(f, 0, SEEK_END);
-        const long n = std::ftell(f);
-        std::fseek(f, 0, SEEK_SET);
-        if (n <= 0) { std::fclose(f); std::fprintf(stderr, "Image is empty\n"); return 1; }
-        img.resize(size_t(n));
-        if (std::fread(img.data(), 1, img.size(), f) != img.size()) {
-            std::fclose(f);
-            std::fprintf(stderr, "Image read incomplete\n");
-            return 1;
+        // 驱动侧先按同一套判据看一眼:只报警告,不作判定 —— 权威是 CP 自己的
+        // ST_LOADK_ND(真实硬件上驱动也不查 CRC,坏镜像由 CP 报 CMD_ERROR)。
+        const drv::ImageError ie = drv::check_image(img, hdr);
+        if (ie == drv::ImageError::kOk) {
+            LogI("镜像 %s: %u 字节, entry=0x%x, flags=0x%x, crc=0x%08x(头校验通过)",
+                 o.img.c_str(), hdr.size_bytes, hdr.entry_off, hdr.flags, hdr.crc32);
+        } else {
+            LogW("镜像 %s 头校验未通过: %s —— 照常交给 CP,由它报 CMD_ERROR",
+                 o.img.c_str(), drv::image_error_name(ie));
         }
-        std::fclose(f);
     }
 
     Machine gpu;
     CommandProcessor cp(gpu);
+    SimPort port(gpu, cp);                             // sw/driver 的端口抽象(参考模型版)
     cp.set_timeout_cycles(uint32_t(o.max_cycles));     // --max-cycles 同时作为 CP 的 TIMEOUT_CYCLES(§6.7/§7)
     gpu.model.div_cost = o.div_cost;
     gpu.strict_mem = o.strict_mem;
 
-    if (o.kernel == "anim") {
-        auto pow2 = [](int v) { return v > 0 && (v & (v - 1)) == 0; };
-        if (o.fb_w != o.fb_h || !pow2(o.fb_w)) {
-            LogI("anim 内核要求方形、边长为 2 的幂的画布(用 and/srl 从像素号取 x/y);"
-                 "把画布从 %dx%d 调整为 64x64(需要别的尺寸用 --fb 128x128 这类)", o.fb_w, o.fb_h);
-            o.fb_w = o.fb_h = 64;
-        }
+    // 内核自己的画布约束(如 anim 要方形 2 的幂)由用例表给, 这里不认内核名
+    {
+        SimLog vlog;
+        uint32_t vw = uint32_t(o.fb_w > 0 ? o.fb_w : 0), vh = uint32_t(o.fb_h > 0 ? o.fb_h : 0);
+        gpu::verify::canvas(o.kernel.c_str(), &vw, &vh, vlog);
+        o.fb_w = int(vw ? vw : 1);
+        o.fb_h = int(vh ? vh : 1);
     }
     const Profile prof = profile_for(o.kernel, o.warps, o.fb_w, o.fb_h);
     std::map<uint32_t, uint32_t> P = prof.params;
-    for (const auto& kv : o.params) P[kv.first] = kv.second;
 
     print_banner(o, gpu, cp, img, o.img);
     cp.set_launch_hook([&] { print_launch_summary(gpu); });
-    if (o.do_init) init_buffers(gpu, o.kernel, P);
 
-    const uint32_t img_flags = uint32_t(img[12]) | uint32_t(img[13]) << 8 |
-                               uint32_t(img[14]) << 16 | uint32_t(img[15]) << 24;
+    // 内核用例上下文: 输入初始化 / 每帧参数 / 结果校验都走 sw/verify 的注册表
+    SimMem vmem(gpu);
+    SimLog vlog;
+    gpu::verify::Ctx vctx{vmem, vlog};
+    vctx.fb_base       = gpu.fb_base;
+    vctx.fb_base_given = true;                 // 显示口径由 --fb/--fb-out 决定, 不让用例覆盖
+    vctx.fb_w          = uint32_t(o.fb_w);
+    vctx.fb_h          = uint32_t(o.fb_h);
+    vctx.lanes         = uint32_t(prof.warps) * 8;
+    vctx.params        = P;
+    gpu::verify::view(o.kernel.c_str(), vctx);  // 只补 w/h 的默认值
+    if (o.do_init) gpu::verify::init(o.kernel.c_str(), vctx);
+    vctx.frame = 0;                             // 模拟器一次跑一帧(逐帧 demo 见 sw/demo)
+    gpu::verify::frame_params(o.kernel.c_str(), vctx);
+    // --param 显式给的最后覆盖(用例表只补"内核自己会变"的项, 不抢用户的显式设置)
+    for (const auto& kv : o.params) vctx.params[kv.first] = kv.second;
+    P = vctx.params;                            // 命令流与校验看到同一份参数
+
+    const uint32_t img_flags = hdr.flags;              // 镜像头里的 flags(CP 会与 LAUNCH 逐位比对)
     std::string err;
     bool cp_script_mode = false;
 
     for (const auto& kv : o.write_words) gpu.mem.st_global(kv.first, kv.second);   // host 预置内存
     for (const auto& e : o.extra_imgs) {
-        if (gpu.mem.load_file_to_global(e.first.c_str(), e.second, &err) < 0) {
-            std::fprintf(stderr, "Can't load %s @0x%08x: %s\n", e.first.c_str(), e.second, err.c_str());
+        // 多镜像测试:这些是要被 CP/内核当数据读的原始文件,不套镜像头校验
+        const uint32_t n = drv::upload_file(port, e.second, e.first);
+        if (n == 0) {
+            std::fprintf(stderr, "Can't load %s @0x%08x\n", e.first.c_str(), e.second);
             return 1;
         }
         LogI("已把 %s 写入全局内存 0x%08x(用于多镜像测试)", e.first.c_str(), e.second);
@@ -825,8 +602,8 @@ int main(int argc, char** argv) {
 
     if (!o.direct) {
         // ① 驱动把镜像落到全局内存的镜像区(CMDS §7.2)
-        if (gpu.mem.load_file_to_global(o.img.c_str(), KERNEL_IMG_BASE, &err) < 0) {
-            std::fprintf(stderr, "镜像写入全局内存失败: %s\n", err.c_str());
+        if (drv::upload_bytes(port, KERNEL_IMG_BASE, img) != img.size()) {
+            std::fprintf(stderr, "镜像写入全局内存失败(0x%08x)\n", KERNEL_IMG_BASE);
             return 1;
         }
         if (!o.cp_script.empty()) {                 // 脚本自己定义命令流(替掉内置的三条)
@@ -860,7 +637,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         const uint16_t launch_sig = o.cp_demo ? 3 : SEM_NONE;   // demo: 让 LAUNCH 完成时给 SEM[3] 打信号
-        if (!cp.submit_launch(0x20, uint32_t(prof.warps), img_flags, launch_sig, SEM_NONE, &err)) {
+        if (!cp.submit_launch(hdr.entry_off, uint32_t(prof.warps), img_flags, launch_sig, SEM_NONE, &err)) {
             std::fprintf(stderr, "提交 LAUNCH 失败: %s\n", err.c_str());
             return 1;
         }
@@ -917,8 +694,11 @@ int main(int argc, char** argv) {
 
     if (o.do_check) {
         if (gpu.finished() && !gpu.active()) {
-            const int c = check_result(gpu, o.kernel, P);
-            if (c) rc = c;
+            if (!gpu::verify::has_case(o.kernel.c_str()))
+                LogW("内核 '%s' 没有内置参考模型: 只跑了内核, **结果未被校验**(可用 --param 传参数, "
+                     "再用调试器 x 命令或 --fb-out 看内存)", o.kernel.c_str());
+            vctx.params = P;
+            if (gpu::verify::verify(o.kernel.c_str(), vctx)) rc = 3;
         } else {
             LogW("内核没有跑完(结束原因: %s), 跳过结果校验", gpu.stop().name());
         }

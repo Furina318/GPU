@@ -617,7 +617,10 @@ async def test_bus_error_on_queue_read(dut):
     await tb.bring_up()
 
     await tb.q.submit(E.make_cmd(E.CMD_NOP, []))
-    tb.mem.bus_err_next = True
+    # 用"保持报错"而不是一次性报错:发布事件会踢一脚预取,一次性错误会被那次
+    # 投机填充吃掉(错误行不回填),随后的按需读又会重新读一次并"自愈"。
+    # 真实的总线错误(DECERR/SLVERR)对同一地址是确定性的,所以这里保持到清掉为止。
+    tb.mem.bus_err_hold = True
     await tb.q.doorbell()
     for _ in range(400):
         await FallingEdge(dut.clk)

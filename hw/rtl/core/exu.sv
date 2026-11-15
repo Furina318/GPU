@@ -146,15 +146,18 @@ module exu import core_pkg::*; #(
     logic mdu_started;               // 已把一条 op 送进 MDU, 正在等结果
     logic fpu_started;               // 已把一条 op 送进 FPU, 正在等结果
     logic [LANES-1:0][31:0] rs3_q;
+    logic [LANES-1:0] lane_todo;
 
     // FPU 是标量单元 ⇒ 逐 lane 串行, 和 MDU 一样
-    assign fpu_req  = (st == E_FPU) && mask_q[lane_q] && !wb_acc_done[lane_q] && !fpu_started;
+    assign fpu_req  = (st == E_FPU) && lane_todo[lane_q] && !fpu_started;
     assign fpu_op   = dec_q.fpu_op;
     assign fpu_rm   = dec_q.frm;
     assign fpu_src1 = rs1_q[lane_q];
     assign fpu_src2 = rs2_q[lane_q];
     assign fpu_src3 = rs3_q[lane_q];
     assign mem_en = (st == E_LSU) && !lsu_started;
+
+    assign lane_todo = mask_q & ~wb_acc_done;
 
     // ---------------- MDU 串行 ----------------
     logic        mdu_en, mdu_ack;
@@ -192,8 +195,7 @@ module exu import core_pkg::*; #(
     assign mdu_src2 = rs2_q[lane_q];
     // mdu 是流水单元(ready 高位常有效): 同一 lane 只能发起一次, 用 mdu_started 记住,
     // 否则每个周期都会重复发同一条 op, 拍完的结果按"当前 lane_q"错位回填。
-    assign mdu_en   = (st == E_MDU) && mask_q[lane_q] && !wb_acc_done[lane_q] &&
-                      !mdu_started;
+    assign mdu_en   = (st == E_MDU) && lane_todo[lane_q] && !mdu_started;
     assign mdu_ack  = (st == E_MDU) && mdu_started && mdu_done;
 
     // 下一个要处理的 lane(只在需要写的 lane 上走)
@@ -339,8 +341,11 @@ module exu import core_pkg::*; #(
                     // 逐个 lane 算: mdu 是单 lane 单元(但内部流水, 可背靠背发起)。
                     // 做完最后一个 lane 还要再等一拍, 因为 wb_acc 是非阻塞赋值 ——
                     // 当拍取不到刚算完的那个 lane 的结果。
-                    if (!mdu_started) begin
-                        if (mdu_en && mdu_ready) mdu_started <= 1'b1;
+                    if (!mdu_started && (lane_todo == '0)) begin
+                        st <= E_WB;                     // 没有要写的 lane
+                    end else if (!mdu_started) begin
+                        if (!lane_todo[lane_q]) lane_q <= next_lane(lane_q, lane_todo);
+                        else if (mdu_en && mdu_ready) mdu_started <= 1'b1;
                     end else if (mdu_done) begin
                         mdu_started <= 1'b0;
                         wb_acc[lane_q]      <= dec_q.imad_en ? (mdu_result + rs3_q[lane_q])
@@ -356,8 +361,11 @@ module exu import core_pkg::*; #(
 
                 E_FPU: begin
                     // 逐 lane 串行; 一个 lane 的 op 送进 FPU 后要等它回来
-                    if (!fpu_started) begin
-                        if (fpu_req && fpu_ready) fpu_started <= 1'b1;
+                    if (!fpu_started && (lane_todo == '0)) begin
+                        st <= E_WB;                     // 没有要写的 lane
+                    end else if (!fpu_started) begin
+                        if (!lane_todo[lane_q]) lane_q <= next_lane(lane_q, lane_todo);
+                        else if (fpu_req && fpu_ready) fpu_started <= 1'b1;
                     end else if (fpu_rsp_valid) begin
                         fpu_started         <= 1'b0;
                         wb_acc[lane_q]      <= fpu_result;

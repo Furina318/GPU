@@ -1,0 +1,199 @@
+// sw/driver/cmd_builder.h —— CP 命令的**唯一编码点**(host 侧)
+//
+// 只做一件事: 把"想做什么"打包成命令环里的一串 32bit 字。
+// 纯函数、零依赖(只要 <cstdint>/<vector>), 因此可以被三个前端共用:
+//   · sim/simulator/src/cp.cpp     ISA 模拟器的 CP 参考模型(经 CommandProcessor::submit 写进命令环)
+//   · sim/run-sim/tb_main.cpp      RTL 协同仿真(Verilator)的命令装载器(经 Queue::push 写进 DDR 模型)
+//   · sw/demo/*.cpp、sw/api/*      上层驱动
+// 第四个消费者是 RTL 自己(hw/rtl/cp/cmd_decode.sv)与 cocotb(tb/tests/cp/cp_env.py 的 make_cmd)——
+// 那两边是别的语言, 靠 tb/tests 里的一致性测试对齐, 不靠共享头文件。
+//
+// 格式(CMDS §2.2 / cp.md §2):
+//   word0 = {length_words[31:16], cmd_flags[15:8], opcode[7:0]}
+//   word1 = {signal_id[31:16], wait_id[15:0]}          0xFFFF = 无
+//   word2.. = 各命令的操作数
+//
+// 约定: **words.size() 就是 length_words**, 不另外存一份 len —— 两份数据迟早对不上。
+// `Cmd::length()` 从 word0 读回来, 保证"打包出去的"和"CP 看到的"是同一个数。
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace gpu {
+namespace cmd {
+
+// CP 语义常量(与 hw/rtl/cp/cp_pkg.sv、sim/simulator/include/cp.hpp 的取值一致)
+inline constexpr uint16_t SEM_NONE      = 0xFFFF;   // signal_id / wait_id 的"无"
+inline constexpr uint32_t QUEUE_BASE    = 0x0100'0000u;
+inline constexpr uint32_t QUEUE_SIZE    = 4096u;
+inline constexpr uint32_t SEM_BASE      = 0x0300'0000u;
+inline constexpr uint32_t CONST_BASE    = 0x0200'0000u;   // 常量区(参数)基址
+inline constexpr uint32_t IMG_BASE      = 0x0200'1000u;   // 内核镜像落地地址(LOAD_KERNEL 的 src)
+inline constexpr uint32_t IMG_HDR_BYTES = 32u;
+inline constexpr uint32_t QUEUE_PAD     = 64u;            // 驱动契约: 每条命令补到 64B 边界
+inline constexpr uint32_t IMG_MAGIC     = 0x5347'4B31u;    // 镜像头 w0 = "SGK1"
+
+// opcode(CMDS §3)
+enum Op : uint8_t {
+    kOpNop        = 0x00,
+    kOpWriteReg   = 0x01,
+    kOpReadReg    = 0x02,
+    kOpLoadKernel = 0x03,
+    kOpLaunch     = 0x04,
+    kOpFence      = 0x05,
+    kOpSignal     = 0x06,
+    kOpWait       = 0x07,
+    kOpIrq        = 0x08,
+    kOpParams     = 0x09,
+    kOp2dFill     = 0x10,
+    kOp2dBlit     = 0x11,
+    kOp2dDraw     = 0x12,
+    kOp2dSetReg   = 0x13,
+    kOp2dFlush    = 0x14,
+    kOpGemm       = 0x18,
+};
+
+// cmd_flags 位(cp_pkg.sv / CMDS §2.3)
+enum Flags : uint8_t {
+    kFlagSync       = 1u << 0,   // CFLAG_SYNC
+    kFlagIrqOnDone  = 1u << 1,   // CFLAG_IRQ_ON_DONE: 完成时自动置 IRQ_STATUS[CMD_DONE]
+};
+
+// 一条命令 = 它的字。构造后即可直接交给环序列化器。
+struct Cmd {
+    std::vector<uint32_t> words;
+
+    uint8_t  opcode()    const { return uint8_t(words[0] & 0xFFu); }
+    uint8_t  flags()     const { return uint8_t((words[0] >> 8) & 0xFFu); }
+    uint16_t length()    const { return uint16_t(words[0] >> 16); }       // 单位: 32bit 字
+    uint16_t signal_id() const { return uint16_t(words[1] >> 16); }
+    uint16_t wait_id()   const { return uint16_t(words[1] & 0xFFFFu); }
+    uint32_t bytes()     const { return uint32_t(words.size() * 4); }
+};
+
+// 通用头: 所有 build_* 都从这里出发, 保证 word0/word1 的位域只有一处定义。
+inline Cmd make(uint8_t op, uint16_t len, uint8_t flags = 0,
+                uint16_t signal_id = SEM_NONE, uint16_t wait_id = SEM_NONE)
+{
+    Cmd c;
+    c.words.assign(len, 0u);
+    c.words[0] = (uint32_t(len) << 16) | (uint32_t(flags) << 8) | op;
+    c.words[1] = (uint32_t(signal_id) << 16) | wait_id;
+    return c;
+}
+
+// ── 逐命令构造(参数顺序与 CMDS §6 的 word 编号一致) ─────────────────────────
+
+inline Cmd nop(uint16_t len = 2) { return make(kOpNop, len < 2 ? 2 : len); }
+
+// word2 = MMIO 偏移, word3 = 值。目标必须是 cmd_decode.sv 白名单里的寄存器。
+inline Cmd write_reg(uint32_t off, uint32_t value, uint8_t flags = 0, uint16_t sig = SEM_NONE)
+{
+    Cmd c = make(kOpWriteReg, 4, flags, sig);
+    c.words[2] = off;
+    c.words[3] = value;
+    return c;
+}
+
+// word2 = MMIO 偏移, word3 = 落盘地址(必须在 MMIO 之外)。
+inline Cmd read_reg(uint32_t off, uint32_t dst_addr, uint8_t flags = 0, uint16_t sig = SEM_NONE)
+{
+    Cmd c = make(kOpReadReg, 4, flags, sig);
+    c.words[2] = off;
+    c.words[3] = dst_addr;
+    return c;
+}
+
+// word2 = 镜像在全局内存的地址, word3 = 字节数, word4[1:0] = SM 掩码。
+inline Cmd load_kernel(uint32_t src_addr, uint32_t size_bytes, uint8_t sm_mask,
+                       uint8_t flags = 0, uint16_t sig = SEM_NONE, uint16_t wait = SEM_NONE)
+{
+    Cmd c = make(kOpLoadKernel, 5, flags, sig, wait);
+    c.words[2] = src_addr;
+    c.words[3] = size_bytes;
+    c.words[4] = sm_mask;
+    return c;
+}
+
+// word2 = 指令 SRAM 内的字节 PC, word3[7:0] = warp 数(1..8), word4[3:0] = 镜像头里的 launch_flags。
+inline Cmd launch(uint32_t pc, uint32_t num_warps, uint32_t launch_flags,
+                  uint16_t sig = SEM_NONE, uint16_t wait = SEM_NONE, uint8_t flags = 0)
+{
+    Cmd c = make(kOpLaunch, 5, flags, sig, wait);
+    c.words[2] = pc;
+    c.words[3] = num_warps & 0xFFu;
+    c.words[4] = launch_flags;
+    return c;
+}
+
+inline Cmd fence(uint8_t flags = 0, uint16_t sig = SEM_NONE, uint16_t wait = SEM_NONE)
+{
+    return make(kOpFence, 2, flags, sig, wait);
+}
+
+// word2 = 全局内存地址(必须 >= MMIO_END), word3 = 写入值。
+inline Cmd signal(uint32_t addr, uint32_t value, uint8_t flags = 0, uint16_t sig = SEM_NONE)
+{
+    Cmd c = make(kOpSignal, 4, flags, sig);
+    c.words[2] = addr;
+    c.words[3] = value;
+    return c;
+}
+
+// word2 = 地址, word3 = 达标值(判据 *addr >= value)。
+inline Cmd wait_mem(uint32_t addr, uint32_t value, uint16_t wait = SEM_NONE, uint8_t flags = 0)
+{
+    Cmd c = make(kOpWait, 4, flags, SEM_NONE, wait);
+    c.words[2] = addr;
+    c.words[3] = value;
+    return c;
+}
+
+// word2[7:0] = IRQ 位号(0..7), 置 IRQ_STATUS[bit]。
+inline Cmd irq(uint8_t irq_id, uint8_t flags = 0, uint16_t sig = SEM_NONE)
+{
+    Cmd c = make(kOpIrq, 3, flags, sig);
+    c.words[2] = irq_id;
+    return c;
+}
+
+// word2[15:0] = 常量区字节偏移, word3[15:0] = N, 随后 N 个数据字。长度 = 4+N。
+inline Cmd params(uint32_t dst_off, const std::vector<uint32_t>& data,
+                  uint16_t sig = SEM_NONE, uint16_t wait = SEM_NONE, uint8_t flags = 0)
+{
+    Cmd c = make(kOpParams, uint16_t(4 + data.size()), flags, sig, wait);
+    c.words[2] = dst_off;
+    c.words[3] = uint32_t(data.size());
+    for (size_t i = 0; i < data.size(); ++i) c.words[4 + i] = data[i];
+    return c;
+}
+
+// 描述符按 CMDS §6.9 排: 16 字。注意 word0/word1 是**通用头**而不是描述符字段——
+// RTL 侧 cmd_w[1] 一律当 {signal_id, wait_id} 解释(cp.sv 的 sig_q/wait_q),
+// 所以 desc[0] 只保留 flags 字节、desc[1] 被 sig/wait 覆盖, 真正的描述符从 desc[2] 开始。
+inline Cmd gemm(const uint32_t desc[16], uint16_t sig = SEM_NONE, uint16_t wait = SEM_NONE)
+{
+    Cmd c;
+    c.words.assign(desc, desc + 16);
+    c.words[0] = (16u << 16) | (c.words[0] & 0xFF00u) | kOpGemm;
+    c.words[1] = (uint32_t(sig) << 16) | wait;
+    return c;
+}
+
+// 2D 命令(GFX.md §4): 0x10..0x14 长度固定, 0x15..0x17 由参数个数决定。
+inline Cmd two_d(uint8_t op, const std::vector<uint32_t>& args,
+                 uint16_t sig = SEM_NONE, uint16_t wait = SEM_NONE, uint8_t flags = 0)
+{
+    static const int kFixedLen[5] = {6, 9, 8, 4, 2};      // FILL / BLIT / DRAW / SET_REG / FLUSH
+    const size_t len = (op >= kOp2dFill && op <= kOp2dFlush) ? size_t(kFixedLen[op - kOp2dFill])
+                                                             : 2 + args.size();
+    Cmd c = make(op, uint16_t(len), flags, sig, wait);
+    for (size_t i = 0; i < args.size() && 2 + i < len; ++i) c.words[2 + i] = args[i];
+    return c;
+}
+
+}  // namespace cmd
+}  // namespace gpu

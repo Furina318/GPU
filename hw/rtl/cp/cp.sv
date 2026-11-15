@@ -527,7 +527,11 @@ module cp import cp_pkg::*; #(
     wire tail_adv = tail_wr & (ext_wdata > tail_pub_b) & (ext_wdata <= (queue_base + queue_size));
     wire tail_bad = tail_wr & ~tail_adv & (ext_wdata != tail_pub_b);
     // 没写 TAIL 就敲门:host 就地重发布,活跃区 [head, tail) 都可能变
-    wire door_repub = doorbell_evt & ~tail_seen & (tail[31:6] != head[31:6]);
+    wire door_repub = doorbell_evt & ~tail_seen & (tail != head);
+
+    // 发布范围的上界必须是"最后一个被改写的字节所在行 + 1"(开区间)
+    wire [31:6] tail_adv_end = 26'(((ext_wdata - 32'd1) >> 6) + 32'd1);   // 行号, 开区间
+    wire [31:6] repub_end    = 26'(((tail      - 32'd1) >> 6) + 32'd1);   // 行号, 开区间
 
     assign cc_inval_all = cp_reset_evt | head_wr | base_wr | size_wr | tail_bad;
 
@@ -538,12 +542,12 @@ module cp import cp_pkg::*; #(
         if (tail_adv) begin
             cc_pub   = 1'b1;
             cc_pub_s = tail_pub;
-            cc_pub_e = ext_wdata[31:6];
+            cc_pub_e = tail_adv_end;
         end
         else if (door_repub) begin
             cc_pub   = 1'b1;
             cc_pub_s = head[31:6];
-            cc_pub_e = tail[31:6];
+            cc_pub_e = repub_end;
         end
         else if (cc_inval_all) begin
             // HEAD / QUEUE_BASE / QUEUE_SIZE / CP_RESET 只做全片失效,不当发布事件:
@@ -553,8 +557,8 @@ module cp import cp_pkg::*; #(
             // 再失效一遍,白做一趟。tail 反向/越界写没有后续发布,按活跃区预热。
             if (tail_bad) begin
                 cc_pub_s = head[31:6];
-                cc_pub_e = tail[31:6];
-                cc_pub   = (head[31:6] != tail[31:6]);
+                cc_pub_e = repub_end;
+                cc_pub   = (head != tail);
             end
         end
     end

@@ -549,6 +549,8 @@ module core import core_pkg::*; #(
             );
 
             // ---------------- lsu ----------------
+            logic [LANES-1:0] mem_eff_mask;
+            assign mem_eff_mask = dec_lat.pred_used ? (mask_lat & pred_d) : mask_lat;
             logic [31:0] mem_done_pc_unused, mem_done_inst_unused;
             logic lsu_busy_unused;
             logic [3:0] lsu_conf_unused;
@@ -561,7 +563,7 @@ module core import core_pkg::*; #(
                 .mem_pc          (x_mem_pc),
                 .mem_inst        (x_mem_inst),
                 .mem_rd          (x_mem_rd),
-                .eff_mask        (mask_lat),
+                .eff_mask        (mem_eff_mask),
                 .lane_addr       (x_mem_addr),
                 .lane_wdata      (x_mem_wdata),
                 .mem_ready       (x_mem_ready),

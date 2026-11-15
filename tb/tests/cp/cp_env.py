@@ -70,7 +70,8 @@ class MemModel:
         self.mem: dict[int, int] = {}
         self.rd_log: list[tuple[int, int]] = []      # (addr, line?)
         self.wr_log: list[tuple[int, int]] = []      # (addr, data)
-        self.bus_err_next = False
+        self.bus_err_next = False                    # 下一次访问报错(一次性)
+        self.bus_err_hold = False                    # 保持报错(模拟确定性总线故障)
         self.rd_delay = 0                            # 额外的响应延迟(拍)
         self._task = None
 
@@ -110,7 +111,7 @@ class MemModel:
                 addr = int(d.mem_rd_addr.value)
                 line = int(d.mem_rd_line.value)
                 self.rd_log.append((addr, line))
-                err = self.bus_err_next
+                err = self.bus_err_next or self.bus_err_hold
                 self.bus_err_next = False
                 d.mem_rd_ack.value = 1
                 await RisingEdge(d.clk)               # ack 被采
@@ -134,7 +135,7 @@ class MemModel:
                 data = int(d.mem_wr_data.value)
                 self.wr_log.append((addr, data))
                 self.poke(addr, data)
-                err = self.bus_err_next
+                err = self.bus_err_next or self.bus_err_hold
                 self.bus_err_next = False
                 d.mem_wr_ack.value = 1
                 await RisingEdge(d.clk)

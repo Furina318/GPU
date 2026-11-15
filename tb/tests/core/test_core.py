@@ -323,8 +323,6 @@ async def test_divu(dut):
     sb.report()
 
 
-
-
 def _fbits(x: float) -> int:
     import struct
 
@@ -575,4 +573,162 @@ async def test_relaunch(dut):
     sb.check_int(err, 0, "第二个内核不该报错")
     sb.check_int(gb.peek(0x1000_0010), 100, "第二个内核真的执行了")
 
+    sb.report()
+
+
+# ---------------------------------------------------------------------------
+#  多 warp 同时发散的归一化(abs 的形态)
+# ---------------------------------------------------------------------------
+DIVERGE_ABS_SRC = """
+        lui   r10, 0x10000
+        tmov  r11, tid
+        wmov  r12, wid
+        slli  r12, r12, 3
+        add   r11, r11, r12        # idx = tid + wid*8
+        addi  r14, r0, 3
+        sub   r13, r11, r14        # x = idx - 3(前 3 个 lane 为负 ⇒ 必然发散)
+        slli  r15, r11, 2
+        add   r10, r10, r15        # 输出地址
+        setp.lt p2, r13, r0        # p2 = (x < 0)
+        ipdom join
+        @p2   br.simt neg, join
+        j     join
+neg:
+        sub   r13, r0, r13
+join:
+        st.g  0(r10), r13
+        exit
+"""
+
+
+@cocotb.test()
+async def test_divergent_abs_warps(dut):
+    """N 个 warp 同时走 ipdom/br.simt: 每个 warp 都有 lane 为真、lane 为假。
+
+    回归: 发散后的 taken 子集若不包含 lane0(如 |x| 里只有负 lane 取负),
+    exu 的 FPU/MDU 逐 lane 扫描会跳过它而死等(见 test_masked_lane0_fpu_mdu)。
+    """
+    sb = Scoreboard("core-divergence")
+    for num_warps in (1, 2, 3, 4):
+        fresh(dut)
+        await tick(dut, 3)
+        dut.rst.value = 0
+        g = GMem()
+        done, err, pc = await run_kernel(dut, DIVERGE_ABS_SRC, num_warps=num_warps,
+                                         max_cycles=20000, gmem=g)
+        sb.check_int(err, 0, f"{num_warps} warp: sm_error")
+        sb.check_int(done, 1, f"{num_warps} warp: sm_done")
+        for i in range(num_warps * 8):
+            sb.check_int(g.peek(0x1000_0000 + 4 * i), abs(i - 3),
+                         f"{num_warps} warp: lane{i} = |{i - 3}|")
+    sb.report()
+
+
+ABS_LIKE_SRC = """
+        lui   r10, 0x10000
+        addi  r11, r0, 32
+        tmov  r12, tid
+        wmov  r13, wid
+        slli  r13, r13, 3
+        add   r12, r12, r13
+        setp.ltu p1, r12, r11
+        slli  r13, r12, 2
+        add   r13, r13, r10
+        @p1   ld.g  r14, 0(r13)
+        setp.flt p2, r14, r0
+        ipdom join
+        @p2   br.simt neg, join
+        j     join
+neg:
+        fsub  r14, r0, r14
+join:
+        @p1   st.g 0(r13), r14
+        exit
+"""
+
+
+def abs_data(i):
+    """与 sim/simulator 的 init_buffers 同一套数据: 含 -0.0/+0.0/NaN 与正负交替。"""
+    import struct
+    if i == 0:
+        v = -0.0
+    elif i == 1:
+        v = 0.0
+    elif i == 2:
+        v = float("nan")
+    else:
+        v = float(int(i % 7) - 3) * (-1.0 if (i & 1) else 1.0) + 0.25
+    return struct.unpack("<I", struct.pack("<f", v))[0]
+
+
+@cocotb.test()
+async def test_abs_like_four_warps(dut):
+    """abs 内核的形态(fb 载入 + FP 比较 + fsub)在 4 个 warp 下能否收敛。"""
+    sb = Scoreboard("core-abs-like")
+    for num_warps in (1, 2, 3, 4):
+        fresh(dut)
+        await tick(dut, 3)
+        dut.rst.value = 0
+        g = GMem()
+        for i in range(32):
+            g.poke(0x1000_0000 + 4 * i, abs_data(i))
+        done, err, pc = await run_kernel(dut, ABS_LIKE_SRC, num_warps=num_warps,
+                                         max_cycles=20000, gmem=g)
+        sb.check_int(err, 0, f"{num_warps} warp: sm_error")
+        sb.check_int(done, 1, f"{num_warps} warp: sm_done")
+        for i in range(num_warps * 8):
+            want = abs_data(i) & 0x7FFF_FFFF if (abs_data(i) >> 31) else abs_data(i)
+            # NaN 取负仍是 NaN(符号位翻转), 与 fsub r0, x 一致
+            sb.check_int(g.peek(0x1000_0000 + 4 * i), want, f"{num_warps} warp: lane{i}")
+    sb.report()
+
+
+
+MASK_LANE0_SRC = """
+        lui   r10, 0x10001
+        tmov  r12, tid
+        wmov  r13, wid
+        slli  r13, r13, 3
+        add   r12, r12, r13
+        tmov  r13, tid
+        setp.lt p1, r0, r13
+        slli  r13, r12, 2
+        add   r13, r13, r10
+        @p1   mul  r14, r12, r12
+        @p1   fadd r15, r14, r14
+        @p1   st.g 0(r13), r14
+        exit
+"""
+
+
+@cocotb.test()
+async def test_masked_lane0_fpu_mdu(dut):
+    """掩码不含 lane0 时 FPU / MDU 的逐 lane 扫描必须跳过它。
+
+    回归: exu 的 lane_q 从 0 开始, 只在"某 lane 完成后"才前进; 若进入 E_FPU /
+    E_MDU 时 mask[0]==0, 就永远发不出一条 op ⇒ warp 卡在 W_EXEC, 不打任何
+    错误标志(CP 侧表现为 TIMEOUT)。abs 内核在 4 warp 时 taken 子集恰好
+    不含 lane0, 才把这个潜伏缺陷暴露出来。
+    """
+    sb = Scoreboard("core-masked-lane0")
+    # 用一块别的用例不碰的地址(0x1000_1000 起): 仿真内存是同一个 RAM 模型,
+    # 前面用例写过的行会被别的路径带出来, 用私有窗口才能稳定断言"没被写"。
+    base = 0x1000_1000
+    for num_warps in (1, 2, 4):
+        fresh(dut)
+        await tick(dut, 3)
+        dut.rst.value = 0
+        g = GMem()
+        # 用哨兵而不是 0: 内存在用例之间不清零, 前一个用例可能已经写过这些地址
+        sentinel = 0xDEAD_BEEF
+        for i in range(num_warps * 8):
+            g.poke(base + 4 * i, sentinel)
+        done, err, pc = await run_kernel(dut, MASK_LANE0_SRC, num_warps=num_warps,
+                                         max_cycles=20000, gmem=g)
+        sb.check_int(err, 0, f"{num_warps} warp: sm_error")
+        sb.check_int(done, 1, f"{num_warps} warp: sm_done")
+        for i in range(num_warps * 8):
+            want = i * i if (i % 8) != 0 else sentinel
+            sb.check_int(g.peek(base + 4 * i), want,
+                         f"{num_warps} warp: lane{i}")
     sb.report()

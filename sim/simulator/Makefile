@@ -1,5 +1,5 @@
 CXX      ?= g++
-CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude
+CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude -I../../sw   
 # 头文件依赖跟踪(-MMD 生成 .d, 末尾 -include 进来): **没有它, 改了头文件只会重编对应的 .cpp**,
 # 于是"新 cp.o + 旧 main.o"这种 ABI 不一致的可执行文件会被悄悄链出来(表现为随机段错误)。
 DEPFLAGS := -MMD -MP

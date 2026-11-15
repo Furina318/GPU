@@ -86,7 +86,7 @@ $(BIN): rtl/gpu_system.sv tb_main.cpp $(SRCS)
 	    --top-module gpu_system $(RTL_INC) \
 	    --Mdir $(OBJ_DIR) -o $(abspath $(BIN)) \
 	    $(SRCS) tb_main.cpp \
-	    -CFLAGS "$(CXXFLAGS) $(DEFS)" -LDFLAGS "$(LDFLAGS)"
+	    -CFLAGS "$(CXXFLAGS) $(DEFS) -I$(ROOT)/sw" -LDFLAGS "$(LDFLAGS)"
 
 lint:
 	$(VERILATOR) --lint-only -Wall --top-module gpu_system $(RTL_INC) $(SRCS)

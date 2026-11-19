@@ -40,6 +40,7 @@ enum : uint32_t {
     MMIO_SM0_FAULT_PC = 0x4C, MMIO_SM1_FAULT_PC = 0x50,
     MMIO_GEMM_STATUS = 0x60,  MMIO_GEMM_ERROR = 0x64, 
     MMIO_2D_STATUS = 0x68, MMIO_2D_ERROR = 0x6c,
+    MMIO_3D_STATUS = 0x70, MMIO_3D_ERROR = 0x74,   // 3D 引擎(GFX.md §10.7)
 };
 
 struct SmState {

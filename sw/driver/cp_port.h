@@ -47,6 +47,8 @@ enum : uint32_t {
     kRegReset         = 0x40,
     kRegTimeoutCycles = 0x44,
     kRegSmKernelMask  = 0x48,
+    kReg3dStatus      = 0x70,   // GFX.md §10.7: 与 2D_STATUS 同编码
+    kReg3dError       = 0x74,
 };
 
 }  // namespace driver

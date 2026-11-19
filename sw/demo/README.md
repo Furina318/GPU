@@ -8,6 +8,11 @@
 | `sw/demo/anim.cpp` + `sw/kernels/anim.S` | demo 1: 画面**由 shader 逐像素算出来** |
 | `sw/demo/car.cpp` + `sw/kernels/car_vtx.S` | demo 2(默认): **2D 引擎**画 —— shader 只算 6 个顶点, 填充/搬移/光栅化交给固定功能单元 |
 | `sw/demo/car.cpp --shader` + `sw/kernels/car.S` | demo 2(另一条路): 逐像素 shader 版, 与上面**同一幅画** |
+| `sw/demo/d3d.hpp` | 3D demo 的**公共框架**(header-only): 向量/矩阵/相机/网格/`Frame`(寄存器+上传+清屏+draw)/`View` |
+| `sw/demo/cube.cpp` | demo 3: **3D 引擎**画 —— 旋转立方体, Y/X 双轴翻滚 |
+| `sw/demo/pyramid.cpp` | demo 4: N 棱锥(RGB565 像素格式) |
+| `sw/demo/blocks.cpp` | demo 5: 半透明方块场(alpha 混合 + 深度) |
+| `sw/demo/split.cpp` | demo 6: 左右分屏对比**深度测试开/关**(一帧两次 draw + 裁剪框) |
 
 驱动直接链接模拟器静态库 `sim/simulator/build/libsimu.a`,用与真实驱动相同的命令路径
 (`LOAD_KERNEL` → 逐帧 `PARAMS/LAUNCH/WAIT` → 读回帧缓冲)
@@ -71,10 +76,16 @@
 
 ```bash
 cd sim/simulator
-make demo                                  # 编译全部 demo(anim、car)
+make demo                                  # 编译全部 demo(anim、car、cube、pyramid、blocks、split)
 make anim DEMO_ARGS="--ascii --fps 20"     # 终端真彩色动画(SSH 里也能看)
 make car  DEMO_ARGS="--view"               # 2D 引擎路径;按 ESC/关窗退出
 make car-shader DEMO_ARGS="--ascii"        # 同一幅画, 但由逐像素 shader 算
+make cube                                  # 3D 引擎: SDL 窗口里旋转的立方体(默认一直转)
+make cube DEMO_ARGS="--ascii --frames 60"  # 没有图形环境时: 终端真彩色
+make cube DEMO_ARGS="--rot 4 --rotx 3"     # 绕 Y 与绕 X **同时**转(Y/X 双轴翻滚)
+make pyramid                               # RGB565 的 5 棱锥
+make blocks                                # 半透明方块场(alpha 混合的顺序依赖)
+make split                                 # 左右分屏: 左边深度测试正确, 右边 ALWAYS
 ffmpeg -framerate 30 -i /tmp/frames/frame_%04d.ppm out.mp4    # PPM 序列合成视频
 ```
 
@@ -101,3 +112,56 @@ ffmpeg -framerate 30 -i /tmp/frames/frame_%04d.ppm out.mp4    # PPM 序列合成
 虚线相位(8px 实/8px 虚)、精灵位图与配色都来自同一个 `Scene` 结构, 参考模型也是同一份。
 
 ---
+
+## cube demo: 3D 引擎(没有内核参与)
+
+`make cube` 跑 `sw/demo/cube.cpp`:它**完全不启动 SM** —— host 自己做模型变换(Ry·Rx)、
+相机平移和透视投影,把 36 个顶点(12 个三角形)的**齐次坐标**写进帧缓冲基址,
+然后一条 `3D_DRAW` 交给 3D 引擎:透视除法、视口映射、背面剔除、深度测试/写入、
+透视校正插值全在引擎里完成(GFX.md §10.5)。
+
+```bash
+make cube                                  # SDL 窗口,30 fps 一直转(ESC/关窗退出)
+make cube DEMO_ARGS="--ascii --frames 60"  # 终端真彩色动画
+make cube DEMO_ARGS="--frames 1 --dump /tmp/fb.txt --script /tmp/c.txt"   # 单帧 + 落盘 + 等价脚本
+python3 sim/simulator/tests/gfx3d_ref.py --script /tmp/c.txt \
+        --fb-base 0x10000000 --fb-words 3072 --out /tmp/ref.txt            # 参考模型
+```
+
+`--script` 写出的脚本可直接喂 `tests/gfx3d_ref.py` 对拍 —— 这正是 `run_tests.py` 第 ⑭ 节
+"3D cube(32°/0°)" 两条用例做的事(每帧 3072 像素逐位一致)。
+
+**剔除方向容易写反**:屏幕 Y 向下,所以"外向逆时针"的三角形在屏幕空间的有符号面积 `> 0`;
+要用 `CULL_MODE=2`(丢 `area>0`)才剔掉背面。`--cull 0` 不剔除、`--cull 1` 会剔掉正面(能看见立方体的内壁)。
+
+---
+
+## 其它 3D demo: d3d.hpp + pyramid / blocks / split
+
+`sw/demo/d3d.hpp` 把 3D demo 里与场景无关的部分收拢起来(与 `demo.hpp` 对 2D/内核 demo 的角色相同):
+
+| 组件 | 作用 |
+|---|---|
+| `V3` / `Mat` / `rot_x/y/z` | 向量与 4×4 行主序矩阵(只做模型变换, 没有四元数) |
+| `Cam{fov,near,far,dist}` + `project()` | 相机在 +z 轴上, 输出**裁剪空间齐次顶点**(`w = −z_view`) |
+| `Tri` / `Mesh::box/quad` | 三角形与网格(顶点顺序必须外向逆时针) |
+| `Frame` | 一个 3D 引擎的"画布": `configure()` 写 17 条寄存器、`upload/clear/draw_verts/flush`、`read_back`/`read_back_raw`、`write_script` |
+| `View` / `report` | `--view/--ascii/--ppm-dir/--fps/--scale` 与统计行 |
+| `emit_tri` / `build` | 双面法线光照(系数 0.45..1.0)后写入顶点缓冲 |
+
+三个 demo 各演示引擎的一条特性:
+
+| demo | 演示什么 | 关键寄存器/参数 |
+|---|---|---|
+| `pyramid` | **RGB565** 目标格式 + 棱锥面数可调(`--sides 3..12`) | `fmt=1`(帧缓冲按 2B/像素, `--fb-words` 要写一半) |
+| `blocks` | **alpha 混合 + 深度**: 半透明方块透视叠加 | `blend=1`、`depth_test=LESS`、host 侧按 z 远→近排序 |
+| `split` | **深度测试 A/B**: 左半 `LEQUAL`、右半 `ALWAYS`, 同一几何 | 一帧两次 `3D_DRAW` + `SCISSOR_*` + `clip_en=1` |
+
+`split` 的两次 draw 走的是同一条队列 —— 每遍之前用 `3D_SET_REG` 改 `0x14`(深度函数)与
+`0x34/0x3c`(裁剪框), 这要求 `3D_DRAW` 的 `flags` bit0 打开(**`clip_en`**): 不开的话裁剪框会被
+忽略, 右半那遍(ALWAYS)会画到左半屏上。中缝那条 2 像素竖线是 **2D 引擎的 `2D_FILL`** ——
+2D 与 3D 共用帧缓冲, 但 2D 引擎需要自己的 `FB_WIDTH/HEIGHT/STRIDE/FORMAT` 先写好。
+
+三个 demo 的 `--dump/--script` 都能与 `tests/gfx3d_ref.py` 逐位对拍, `tests/run_tests.py`
+的第 ⑦b 组用例(共 3 条)就是跑这个: `pyramid` 3456 字、`blocks` 3072 字、`split` 5376 字
+(中缝两列由 2D 引擎画, 参考模型不画 ⇒ 跳过这两列比较)。

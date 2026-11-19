@@ -5,6 +5,7 @@
 
 #include "config.hpp"
 #include "gfx2d.hpp"
+#include "gfx3d.hpp"
 #include "machine.hpp"
 
 #include <cstdint>
@@ -39,6 +40,9 @@ enum : uint8_t {
     CMD_NOP = 0x00, CMD_WRITE_REG = 0x01, CMD_READ_REG = 0x02, CMD_LOAD_KERNEL = 0x03,
     CMD_LAUNCH = 0x04, CMD_FENCE = 0x05, CMD_SIGNAL = 0x06, CMD_WAIT = 0x07,
     CMD_IRQ = 0x08, CMD_PARAMS = 0x09, CMD_GEMM = 0x18,
+    // 3D 引擎(GFX.md §10): 0x1A..0x1C 在 CMDS §3 里原为"矩阵引擎未来扩展"保留,
+    // 本版把它们划给 3D 引擎(文档同步改), 0x19/0x1D..0x1F 仍保留。
+    CMD_3D_SET_REG = 0x1A, CMD_3D_CLEAR = 0x1B, CMD_3D_DRAW = 0x1C,
 };
 
 // 一条命令的摘要(启动时打印 / 日志)
@@ -55,7 +59,8 @@ struct CmdInfo {
 class CommandProcessor {
 public:
     explicit CommandProcessor(Machine& m)
-        : machine_(m), gfx_(m.mem, &m.fb_base, &m.fb_size) { machine_.attach_cp(this); }
+        : machine_(m), gfx_(m.mem, &m.fb_base, &m.fb_size),
+          gfx3_(m.mem, &m.fb_base, &m.fb_size) { machine_.attach_cp(this); }
 
     // ── 驱动侧: 往环形队列里追加命令 ──
     bool submit(const std::vector<uint32_t>& words, std::string* err);
@@ -73,6 +78,9 @@ public:
     bool submit_gemm(const uint32_t desc[16], std::string* err);
     // 2D 命令(GFX.md §4): params 是 word2 起的参数,长度由 opcode 决定
     bool submit_2d(uint8_t opcode, const std::vector<uint32_t>& params,
+                   uint16_t signal_id, uint16_t wait_id, std::string* err);
+    // 3D 命令(GFX.md §10.4): 长度 4/6/8
+    bool submit_3d(uint8_t opcode, const std::vector<uint32_t>& params,
                    uint16_t signal_id, uint16_t wait_id, std::string* err);
 
     // 驱动写完 tail 后写 DOORBELL(CMDS §2.1);这里等价于直接触发处理
@@ -129,6 +137,9 @@ public:
     // 2D 引擎(GFX.md): 状态/错误经 MMIO 0x68/0x6C 暴露, 这里给参考模型与测试直接访问
     Gfx2D&       gfx() { return gfx_; }
     const Gfx2D& gfx() const { return gfx_; }
+    // 3D 引擎(GFX.md §10): 状态/错误经 MMIO 0x70/0x74 暴露
+    Gfx3D&       gfx3() { return gfx3_; }
+    const Gfx3D& gfx3() const { return gfx3_; }
 
     // 矩阵引擎
     uint32_t gemm_status() const;
@@ -150,6 +161,7 @@ private:
     bool     exec_launch(const uint32_t* w, CmdInfo& ci);
     bool     exec_gemm(const uint32_t* w, CmdInfo& ci);
     bool     exec_2d(uint8_t opcode, CmdInfo& ci, const uint32_t* w);
+    bool     exec_3d(uint8_t opcode, CmdInfo& ci, const uint32_t* w);
     bool     queue_full_for(uint32_t bytes);
     bool     complete_launch(std::string* err);
     void     set_irq(uint32_t bit);
@@ -176,6 +188,7 @@ private:
 
     std::function<void()> launch_hook_;
     Gfx2D      gfx_;                 // 2D 引擎(GFX.md): 与 machine_.fb_base/fb_size 共享帧缓冲几何
+    Gfx3D      gfx3_;                // 3D 引擎(GFX.md §10): 同一块帧缓冲 + 独立深度缓冲
     bool       gemm_busy_ = false, gemm_done_ = false;
     uint32_t   gemm_error_ = 0;
     uint64_t   gemm_ops_ = 0;

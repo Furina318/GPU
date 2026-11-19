@@ -114,7 +114,8 @@ g++ -std=c++17 -Wall -Wextra -I sw sw/driver/test_driver.cpp -o build/test_drive
 // cmd_builder.h —— 每条命令一个纯函数, 返回 Cmd{words}
 gpu::cmd::nop(len) · write_reg(dst, val) · read_reg(src, dst) · load_kernel(src, bytes, sm_mask)
 gpu::cmd::launch(pc, num_warps, flags, signal_id, wait_id) · fence() · signal(addr, val)
-gpu::cmd::wait_mem(addr, val) · irq(id) · params(off, words) · gemm(desc[16]) · two_d(op, args)
+gpu::cmd::wait_mem(addr, val) · irq(id) · params(off, words) · gemm(desc[16]) · two_d(op, args) ·
+  three_d_set_reg(off, val) · three_d_clear(color, depth_bits) · three_d_draw(addr, count, fmt, prim, clip_en)
 // Cmd::words.size() 就是 length_words; Cmd::bytes() = words.size()*4
 
 // ring.h

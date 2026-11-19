@@ -54,7 +54,7 @@ struct Options {
     int         cp_fill = 0;          // --cp-fill N: 先塞 N 条 NOP, 用来测 §2.1 的队列回绕填充         // --view: 用 SDL2 窗口显示帧缓冲      // 在命令流尾部追加 SIGNAL/WAIT/READ_REG/FENCE/NOP/IRQ 各一条
     bool        dump_regs = false;
     std::string fb_out;
-    std::string dump_spec;      // --dump ADDR,LEN[,FILE]
+    std::vector<std::string> dump_specs;   // --dump ADDR,LEN[,FILE], 可重复
     int         fb_w = 640, fb_h = 480;
     bool        help = false;
 };
@@ -150,7 +150,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
         else if (a == "--strict-mem") o.strict_mem = true;
         else if (a == "--dump-regs" ) o.dump_regs = true;
         else if (a == "--fb-out"    ) { if (!need(i, "--fb-out")) return false; o.fb_out = argv[++i]; }
-        else if (a == "--dump"      ) { if (!need(i, "--dump")) return false; o.dump_spec = argv[++i]; }
+        else if (a == "--dump"      ) { if (!need(i, "--dump")) return false; o.dump_specs.push_back(argv[++i]); }
         else if (a == "--fb"        ) {
             if (!need(i, "--fb")) return false;
             const std::string s = argv[++i];
@@ -353,6 +353,16 @@ static void print_report(Machine& m, CommandProcessor& cp) {
                 gfx_err_name(cp.gfx().error_code()), cp.gfx().status(),
                 gfx_err_name(cp.gfx().error_code()), cp.gfx().rop_pending(),
                 cp.gfx().fb_w(), cp.gfx().fb_h(), cp.gfx().fb_fmt(), 0u);
+    {
+        const G3Stats& g3 = cp.gfx3().stats();
+        std::printf("   3D 引擎  : %s(状态 0x%x, 错误 %s) FB %ux%u 三角形 %llu(剔除 %llu, 丢弃 %llu) "
+                    "像素 %llu(深度失败 %llu) 深度访问 %llu\n",
+                    gfx_err_name(cp.gfx3().error_code()), cp.gfx3().status(),
+                    gfx_err_name(cp.gfx3().error_code()), cp.gfx3().fb_w(), cp.gfx3().fb_h(),
+                    (unsigned long long)g3.tris, (unsigned long long)g3.tris_culled,
+                    (unsigned long long)g3.tris_rejected, (unsigned long long)g3.px_draw,
+                    (unsigned long long)g3.px_zfail, (unsigned long long)g3.depth_ops);
+    }
     std::printf("   状态     : SM_DONE=0x%x SM_KERNEL_MASK=0x%x SM0_ERROR=%s SM1_ERROR=%s CP_ERROR=%s IRQ=0x%x\n",
                 m.mmio_read(MMIO_SM_DONE), m.mmio_read(MMIO_SM_KERNEL_MASK), sm_err_name(m.sm[0].error),
                 sm_err_name(m.sm[1].error), cp_err_name(cp.error()), cp.irq_status());
@@ -485,6 +495,11 @@ static bool run_cp_script(CommandProcessor& cp, Machine& gpu, const std::string&
         else if (c == "draw" && tok.size() >= 4)
             r = cp.submit_2d(GFX_CMD_DRAW, {num(1), num(2), 0, num(3), 0, 0},
                              sig_of(4), wait_of(5), err);
+        // ── 3D 引擎(GFX.md §10): 顶点缓冲用 `mem` 命令塞, 三条命令就够了 ──
+        else if (c == "3dsetreg" && tok.size() >= 3)                         r = cp.submit_3d(CMD_3D_SET_REG, {num(1), num(2)}, sig_of(3), wait_of(4), err);
+        else if (c == "3dclear" && tok.size() >= 3)                          r = cp.submit_3d(CMD_3D_CLEAR, {num(1), num(2), 0, 0}, sig_of(3), wait_of(4), err);
+        // 3ddraw <vtx_addr> <vtx_count> <flags> [signal_id] [wait_id]  (vtx_fmt=0, prim=0)
+        else if (c == "3ddraw" && tok.size() >= 4)                           r = cp.submit_3d(CMD_3D_DRAW, {num(1), num(2), 0, num(3), 0, 0}, sig_of(4), wait_of(5), err);
         else if (c == "mmio" && tok.size() >= 3) {   // host 直接写 MMIO(与 WRITE_REG 等价, CMDS §6.2/§7)
             const uint32_t a2 = num(1);
             if (a2 >= MMIO_END) { *err = "MMIO 偏移越界"; r = false; }
@@ -708,8 +723,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < MAX_WARPS; ++i)
             if (gpu.warps[i].alive || gpu.stats.retired[i]) std::printf("%s", gpu.dump_regs(i).c_str());
 
-    if (!o.dump_spec.empty()) {
-        const int d = dump_region(gpu, o.dump_spec);
+    for (const std::string& spec : o.dump_specs) {    // 可多次 --dump(如帧缓冲 + 深度缓冲)
+        const int d = dump_region(gpu, spec);
         if (d) rc = d;
     }
 

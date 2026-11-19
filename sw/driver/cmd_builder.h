@@ -54,6 +54,9 @@ enum Op : uint8_t {
     kOp2dSetReg   = 0x13,
     kOp2dFlush    = 0x14,
     kOpGemm       = 0x18,
+    kOp3dSetReg   = 0x1A,   // GFX.md §10.4.1
+    kOp3dClear    = 0x1B,   // GFX.md §10.4.2
+    kOp3dDraw     = 0x1C,   // GFX.md §10.4.3
 };
 
 // cmd_flags 位(cp_pkg.sv / CMDS §2.3)
@@ -193,6 +196,43 @@ inline Cmd two_d(uint8_t op, const std::vector<uint32_t>& args,
     Cmd c = make(op, uint16_t(len), flags, sig, wait);
     for (size_t i = 0; i < args.size() && 2 + i < len; ++i) c.words[2 + i] = args[i];
     return c;
+}
+
+// 3D 命令(GFX.md §10.4): 长度固定 4/6/8, 与 two_d 共用 word0/word1 头。
+// vtx 布局是 8×f32 = 32B {x,y,z,w,r,g,b,a}, 格式/图元选择放在 word4 的低/高字节。
+inline Cmd three_d(uint8_t op, const std::vector<uint32_t>& args,
+                   uint16_t sig = SEM_NONE, uint16_t wait = SEM_NONE, uint8_t flags = 0)
+{
+    static const int kFixedLen[3] = {4, 6, 8};           // SET_REG / CLEAR / DRAW
+    const size_t len = (op >= kOp3dSetReg && op <= kOp3dDraw) ? size_t(kFixedLen[op - kOp3dSetReg])
+                                                              : 2 + args.size();
+    Cmd c = make(op, uint16_t(len), flags, sig, wait);
+    for (size_t i = 0; i < args.size() && 2 + i < len; ++i) c.words[2 + i] = args[i];
+    return c;
+}
+
+// 3D_SET_REG: 引擎寄存器(偏移见 GFX.md §10.3)
+inline Cmd three_d_set_reg(uint32_t off, uint32_t value, uint16_t sig = SEM_NONE, uint16_t wait = SEM_NONE)
+{
+    return three_d(kOp3dSetReg, {off, value}, sig, wait);
+}
+
+// 3D_CLEAR: 清颜色 + 深度(DEPTH_BASE=0 时只清颜色)
+inline Cmd three_d_clear(uint32_t color, uint32_t depth_bits = 0, uint16_t sig = SEM_NONE,
+                         uint16_t wait = SEM_NONE)
+{
+    return three_d(kOp3dClear, {color, depth_bits, 0, 0}, sig, wait);
+}
+
+// 3D_DRAW: 顶点缓冲是裁剪空间齐次顶点(GFX.md §10.2); flags bit0 = 裁剪框使能
+inline Cmd three_d_draw(uint32_t vtx_addr, uint32_t vtx_count, uint8_t vtx_fmt = 0,
+                        uint8_t prim = 0, bool clip_en = false, uint16_t sig = SEM_NONE,
+                        uint16_t wait = SEM_NONE)
+{
+    return three_d(kOp3dDraw,
+                   {vtx_addr, vtx_count, uint32_t(vtx_fmt) | (uint32_t(prim) << 8),
+                    clip_en ? 1u : 0u, 0, 0},
+                   sig, wait);
 }
 
 }  // namespace cmd

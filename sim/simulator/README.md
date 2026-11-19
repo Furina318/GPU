@@ -79,7 +79,7 @@ trace on|off     q 退出
 > 这一条是踩坑加上的: 没有它时改 `include/cp.hpp` 只重编 `src/cp.cpp`, 链出来的可执行文件是
 > "新 cp.o + 旧 main.o"的**结构体布局不一致**版本, 表现为随机段错误(`make clean` 才能恢复)。
 
-源码按**模块**分目录: `shader/`(SIMT 核) · `2D-engine/`(固定功能 2D 引擎) · `src/`(CP、内存、前端、工具)。
+源码按**模块**分目录: `shader/`(SIMT 核) · `2D-engine/`(固定功能 2D 引擎) · `3D-engine/`(3D 引擎: 透视/深度/校正插值) · `src/`(CP、内存、前端、工具)。
 头文件统一在 `include/`(编译期一个 `-Iinclude`,模块之间不互相包含私有头)。
 
 | 文件 | 职责 |
@@ -90,14 +90,16 @@ trace on|off     q 退出
 | `shader/regfie.cpp` | 寄存器堆(每 lane 一份, 启动清零语义见 ISA §3.1) |
 | `shader/trace.cpp` | 指令轨迹(调试器与 `--trace` 共用; `stack_model_check.py` 依赖它的格式) |
 | `2D-engine/gfx2d.cpp` | **2D 引擎**(GFX.md): 寄存器、四条命令、定点边方程光栅化、混合、ROP 写缓冲、引擎错误码 |
-| `src/cp.cpp` | 命令环、§2.4 校验表、LAUNCH 前置条件交叉核对、信号量、2D 命令分发、矩阵引擎 v1(INT8→INT32) |
+| `3D-engine/gfx3d.cpp` | **3D 引擎**(GFX.md §10): 齐次顶点 → 透视除法/视口、背面剔除、深度测试、透视校正插值、三条命令 |
+| `include/gfx3d.hpp` | 3D 引擎的对外契约(寄存器 0x00–0x40、`0x1A–0x1C`、错误码、状态、统计) |
+| `src/cp.cpp` | 命令环、§2.4 校验表、LAUNCH 前置条件交叉核对、信号量、2D/3D 命令分发、矩阵引擎 v1(INT8→INT32) |
 | `src/memory.cpp` | 稀疏全局内存、每 SM 共享内存/指令 SRAM、镜像头校验(CRC)、MMIO 边界 |
 | `src/debugger.cpp` | 交互式调试器 |
 | `src/log.cpp` | 分级日志(控制台/文件/环形缓冲) |
 | `src/main.cpp` | 命令行、启动信息、结果校验(clear/gouraud/matmul/anim/abs 的参考模型)、PPM/内存导出、命令脚本 |
 | `include/gfx2d.hpp` | 2D 引擎的对外契约(寄存器偏移、命令 opcode、错误码、状态), CP 只经它接触引擎 |
 
-### 4.1 2D 引擎怎么用(参考模型与测试)
+### 4.1 2D / 3D 引擎怎么用(参考模型与测试)
 
 `--cp-script` 可以直接写 2D 命令(与 GFX.md §4 的参数顺序一致), 因而**同一条命令流可以同时喂给
 C++ 引擎和 Python 参考模型**, 逐像素比较:
@@ -111,10 +113,18 @@ mem   0x80000000 <顶点字...>                # host 写全局内存(顶点缓�
 blit  0x80000000 0x10002004 0 20 20 4 4 0x6 0xff00ff00   # §4.2
 draw  0x80000000 3 1 2 1                    # vtx count flags signal wait(§4.3)
 flush
+
+# 3D(GFX.md §10): 顶点是 8×f32 的齐次坐标 {x,y,z,w,r,g,b,a}
+3dsetreg 0x00 64                            # §10.3 的寄存器(深度/视口/剔除/混合)
+3dsetreg 0x10 0x20000000                    # DEPTH_BASE: 打开深度测试
+3dsetreg 0x14 2                             # DEPTH_TEST = LEQUAL
+3dclear 0xff000000 0x3f800000               # 清屏 + 深度清 1.0
+3ddraw 0x80000000 3 0                       # vtx_addr count flags(§10.4.3)
 ```
 
 `tests/gfx2d_ref.py` 是 GFX.md §5/§6 的**独立 Python 实现**(定点边方程、top-left 规则、重心插值、
-混合与格式转换的舍入逐条重写), `tests/run_tests.py` 的第 ⑪ 节把两边的帧缓冲逐位对比 —— 这比
+混合与格式转换的舍入逐条重写), `tests/gfx3d_ref.py` 是 §10 的独立实现(透视除法、视口、背面剔除、
+深度测试、透视校正插值), `tests/run_tests.py` 的第 ⑪/⑭ 节把两边的帧缓冲(3D 还有深度缓冲)逐位对比 —— 这比
 "看起来画对了"强得多: 舍入错一位就会红。
 
 ## 5. 已知的规范缝隙(实现按"报错"处理)—— 均已写进 CMDS §8.1/§8.2
@@ -151,13 +161,13 @@ flush
   加占用拍数,这条语义由 `tests/sh_conflict.S` / `sh_twobank.S` / `sh_noconflict.S` 三个用例守着
   (v0.3 修过一个 bug:空 bank 也减 1,把单个 bank 的冲突抵消成 0)。
   它回答"指令数/占用槽/是否被 barrier 卡住",不回答"综合出来多少 MHz"。
-- **没有建模**: cache/写缓冲/延迟、2D 引擎(命令按 `length_words` 跳过)、FP16 与重量化 GEMM。
+- **没有建模**: cache/写缓冲/延迟、2D/3D 引擎(命令按 `length_words` 跳过;3D 只在模拟器里)、FP16 与重量化 GEMM。
 - **架构错误一律硬停**(ISA §2.6): 非法指令、未对齐访存、发散下的 `bar.sync`、缺 `ipdom` 的发散、
   队列/镜像校验失败 —— 全部报错并给出 `FAULT_PC` + 出错指令 + 现场寄存器,不静默继续。
 
 ## 8. 测试
 
-`make test` 会跑 `tests/doc_consistency_check.py` + `tests/isa_ref_check.py` + `tests/stack_model_check.py` + `tests/run_tests.py`(**78 项**, 其中第 ⑪ 节是 2D 引擎与参考模型的逐像素对拍):
+`make test` 会跑 `tests/doc_consistency_check.py` + `tests/isa_ref_check.py` + `tests/stack_model_check.py` + `tests/run_tests.py`(**115 项**, 其中第 ⑪/⑭ 节是 2D/3D 引擎与参考模型的逐像素对拍):
 
 - **文档一致性**: `tests/isa_ref_check.py` —— ISA.md §5 的指令表 ↔ 汇编器 ↔ 译码器三方对照 + 位域往返
 - **正例**: clear/gouraud/matmul/abs/anim 结果校验 + 与独立参考模型逐元素比对(abs 是 §7.4 的逐 lane 条件内核,实测 4 次压栈/8 次收敛);

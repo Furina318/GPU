@@ -51,16 +51,24 @@ const char* cmd_opcode_name(uint8_t op) {
     case GFX_CMD_DRAW:    return "2D_DRAW";
     case GFX_CMD_SET_REG: return "2D_SET_REG";
     case GFX_CMD_FLUSH:   return "2D_FLUSH";
+    case G3_CMD_SET_REG:  return "3D_SET_REG";
+    case G3_CMD_CLEAR:    return "3D_CLEAR";
+    case G3_CMD_DRAW:     return "3D_DRAW";
     default: break;
     }
     if (op >= 0x10 && op <= 0x17) return "2D_保留";
+    if (op == 0x19 || (op >= 0x1D && op <= 0x1F)) return "矩阵引擎保留";
     return "保留";
 }
 
 // IRQ 位(CMDS §7.4)
 static const uint32_t IRQ_CP_ERROR = 1u << 0, IRQ_CMD_DONE = 1u << 1,
                       IRQ_LAUNCH_DONE = 1u << 2, IRQ_2D_DONE = 1u << 3,
-                      IRQ_GEMM_DONE = 1u << 4;
+                      IRQ_GEMM_DONE = 1u << 4,
+                      IRQ_3D_DONE = 1u << 5;   // GFX.md §10.7: 某个 3D 命令完成(模拟器新增)
+
+// ── 3D 命令的长度表(GFX.md §10.4) ──
+static const int kLen3D[3] = {4, 6, 8};   // 0x1A SET_REG, 0x1B CLEAR, 0x1C DRAW
 
 bool CommandProcessor::set_err(CpErr e, const std::string& why) {
     if (err_ == CpErr::NO_ERROR) {        // 首个错误保留(§8.3)
@@ -231,6 +239,44 @@ bool CommandProcessor::exec_2d(uint8_t opcode, CmdInfo& ci, const uint32_t* w) {
     std::snprintf(b, sizeof(b), "%s(%u 字): 完成(2D_STATUS=0x%x)", cmd_opcode_name(opcode), ci.len, gfx_.status());
     ci.summary = b;
     set_irq(IRQ_2D_DONE);                 // §7.4: 某个 2D 命令完成
+    return true;
+}
+
+bool CommandProcessor::submit_3d(uint8_t opcode, const std::vector<uint32_t>& params,
+                                 uint16_t signal_id, uint16_t wait_id, std::string* err) {
+    if (opcode < CMD_3D_SET_REG || opcode > CMD_3D_DRAW) {
+        if (err) *err = "不是 3D opcode(0x1a..0x1c)";
+        return false;
+    }
+    const size_t plen = size_t(kLen3D[opcode - CMD_3D_SET_REG]);
+    if (params.size() != plen - 2) {
+        if (err) *err = std::string(cmd_opcode_name(opcode)) + " 需要 " + std::to_string(plen) +
+                        " 个字(现有 " + std::to_string(params.size() + 2) + ", GFX.md §10.4)";
+        return false;
+    }
+    // 3D 命令与 2D 共用同一套 word0/word1 头(cmd::two_d 只拼头, 不关心引擎)
+    return submit(cmd::two_d(opcode, params, signal_id, wait_id).words, err);
+}
+
+bool CommandProcessor::exec_3d(uint8_t opcode, CmdInfo& ci, const uint32_t* w) {
+    // CP 侧只校验长度(CMDS §6.12);参数/几何问题由引擎报 3D_ERROR, 再转成 ENGINE_FAULT。
+    const int want = kLen3D[opcode - CMD_3D_SET_REG];
+    if (ci.len != uint16_t(want)) {
+        char e[128];
+        std::snprintf(e, sizeof(e), "%s 的 length_words 必须是 %d(§6.12/GFX.md §10.4)",
+                      cmd_opcode_name(opcode), want);
+        return set_err(CpErr::CMD_ERROR, e);
+    }
+    char b[160];
+    std::string why;
+    if (!gfx3_.exec(opcode, w + 2, ci.len, &why)) {
+        std::snprintf(b, sizeof(b), "%s: %s", cmd_opcode_name(opcode), why.c_str());
+        ci.summary = b;
+        return set_err(CpErr::ENGINE_FAULT, std::string(gfx_err_name(gfx3_.error_code())) + " —— " + b);
+    }
+    std::snprintf(b, sizeof(b), "%s(%u 字): 完成(3D_STATUS=0x%x)", cmd_opcode_name(opcode), ci.len, gfx3_.status());
+    ci.summary = b;
+    set_irq(IRQ_3D_DONE);
     return true;
 }
 
@@ -466,6 +512,7 @@ bool CommandProcessor::exec_cmd(CmdInfo& ci, const uint32_t* w) {
 
     default:
         if (ci.opcode >= 0x10 && ci.opcode <= 0x17) return exec_2d(ci.opcode, ci, w);
+        if (ci.opcode >= CMD_3D_SET_REG && ci.opcode <= CMD_3D_DRAW) return exec_3d(ci.opcode, ci, w);
         if (ci.opcode >= 0x80) {
             ci.summary = "厂商自定义 opcode 0x" + std::to_string(ci.opcode) + "(" +
                          std::to_string(ci.len) + " 字): 按长度跳过(§3)";
@@ -669,7 +716,7 @@ bool CommandProcessor::writable_reg(uint32_t off) const {
     case MMIO_CP_ERROR: case MMIO_CMD_TAIL: case MMIO_DOORBELL: case MMIO_IRQ_STATUS:
     case MMIO_IRQ_ENABLE: case MMIO_SEM_BASE: case MMIO_CMD_QUEUE_BASE: case MMIO_CMD_QUEUE_SIZE:
     case MMIO_FB_BASE: case MMIO_CP_RESET: case MMIO_TIMEOUT_CYCLES: case MMIO_GEMM_ERROR:
-    case MMIO_2D_ERROR:
+    case MMIO_2D_ERROR: case MMIO_3D_ERROR:
     // SM*_ERROR 是 "R / 写任意值清零"(CMDS §7)
     case MMIO_SM0_ERROR: case MMIO_SM1_ERROR:
         return true;
@@ -696,6 +743,8 @@ uint32_t CommandProcessor::read_reg(uint32_t off) {
     case MMIO_GEMM_STATUS:     return gemm_status();     // §6.11: BUSY/DONE/ERROR
     case MMIO_2D_STATUS:       return gfx_.status();     // GFX.md §7.2: BUSY/DONE/ERROR
     case MMIO_2D_ERROR:        return gfx_.error();
+    case MMIO_3D_STATUS:       return gfx3_.status();   // GFX.md §10.7
+    case MMIO_3D_ERROR:        return gfx3_.error();
     default:
         LogW("MMIO 读 0x%02x: 未定义的寄存器(§7 的保留区), 返回 0", off);
         return 0;
@@ -768,6 +817,11 @@ void CommandProcessor::write_reg(uint32_t off, uint32_t v, bool from_cmd) {
         timeout_cycles_ = v ? v : 0x100000;
         LogI("TIMEOUT_CYCLES ← %u", timeout_cycles_);
         return;
+    case MMIO_3D_ERROR:
+        if (v) LogI("host 清除 3D_ERROR(原值 %s: %s)",
+                    gfx_err_name(gfx3_.error_code()), gfx3_.error_detail().c_str());
+        gfx3_.clear_error();
+        break;
     case MMIO_2D_ERROR:
         if (v) LogI("host 清除 2D_ERROR(原值 %s: %s)",
                     gfx_err_name(gfx_.error_code()), gfx_.error_detail().c_str());
@@ -798,6 +852,7 @@ void CommandProcessor::reset() {
     gemm_done_ = false;
     gemm_error_ = 0;
     gfx_.reset();                        // §7.3 第 5 条: 复位引擎(丢弃未完成的 2D 命令)
+    gfx3_.reset();                       // GFX.md §10.7: 复位 3D 引擎(含深度/视口/剔除配置)
     machine_.reset();                    // 清 SM 错误/FAULT_PC/共享/指令 SRAM, KERNEL_MASK 归零
 }
 

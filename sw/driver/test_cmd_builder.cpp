@@ -57,6 +57,14 @@ int main() {
     auto u = two_d(0x15, {9, 8});                      // 0x15 长度 = 2 + 参数个数
     CHECK(u.length() == 4 && u.words[2] == 9 && u.words[3] == 8);
 
+    auto t1 = three_d_set_reg(0x00, 64);                // 3D_SET_REG 固定 4 字(GFX.md §10.4.1)
+    CHECK(t1.length() == 4 && t1.opcode() == kOp3dSetReg && t1.words[2] == 0 && t1.words[3] == 64);
+    auto t2 = three_d_clear(0xff000000);                // 3D_CLEAR 固定 6 字(§10.4.2)
+    CHECK(t2.length() == 6 && t2.opcode() == kOp3dClear && t2.words[2] == 0xff000000);
+    auto t3 = three_d_draw(0x80000000, 36, 0, 0, true);  // 3D_DRAW 固定 8 字(§10.4.3)
+    CHECK(t3.length() == 8 && t3.opcode() == kOp3dDraw && t3.words[2] == 0x80000000 &&
+          t3.words[3] == 36 && t3.words[5] == 1);
+
     auto fl = fence(kFlagSync);
     CHECK(fl.length() == 2 && fl.flags() == kFlagSync);
 

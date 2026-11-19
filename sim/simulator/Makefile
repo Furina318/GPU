@@ -1,9 +1,9 @@
 CXX      ?= g++
-CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude -I../../sw   
+CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude -Isrc -I../../sw   
 # 头文件依赖跟踪(-MMD 生成 .d, 末尾 -include 进来): **没有它, 改了头文件只会重编对应的 .cpp**,
 # 于是"新 cp.o + 旧 main.o"这种 ABI 不一致的可执行文件会被悄悄链出来(表现为随机段错误)。
 DEPFLAGS := -MMD -MP
-SRCDIRS  := src shader 2D-engine
+SRCDIRS  := src shader 2D-engine 3D-engine
 BUILD    := build
 OBJDIR   := $(BUILD)/obj
 
@@ -30,10 +30,10 @@ LDLIBS   += $(SDL_LIBS)
 # 这样 sw/demo/ 里的 host 驱动可以直接链接同一套 Machine/CP API。
 LIB_SRCS := $(filter-out src/main.cpp,$(SRCS))
 LIB_OBJS := $(patsubst %.cpp,$(OBJDIR)/%.o,$(LIB_SRCS))
-DEMOS     := anim car
+DEMOS     := anim car cube pyramid blocks split
 DEMO_BINS := $(addprefix $(BUILD)/,$(DEMOS))
 
-.PHONY: all run run-all debug dbg-all check test images sg demo anim car car-shader clean help
+.PHONY: all run run-all debug dbg-all check test images sg demo anim car car-shader cube clean help
 
 all: $(BUILD)/simulator $(DEMO_BINS)
 
@@ -44,6 +44,7 @@ help:
 	@echo "make test                                               回归测试(正例 + 错误路径 + 运行模式)"
 	@echo "make anim [DEMO_ARGS=...]                               动画 demo(单帧渲染)"
 	@echo "make car [DEMO_ARGS=...]                                小汽车 demo(精灵搬移)"
+	@echo "make cube [DEMO_ARGS=...]                               3D demo(旋转立方体: 透视/深度/剔除)"
 	@echo "make demo                                               只编译 demo(不运行)"
 	@echo "make images                                             只汇编出镜像"
 	@echo "make sg                                                 sw/sg/*.sg → build/sg/*.bin(compiler.py)"
@@ -68,6 +69,18 @@ car: $(BUILD)/car $(BUILD)/car.bin $(BUILD)/car_vtx.bin
 
 car-shader: $(BUILD)/car $(BUILD)/car.bin
 	$(BUILD)/car --shader $(DEMO_ARGS)
+
+cube: $(BUILD)/cube
+	$(BUILD)/cube $(DEMO_ARGS)
+
+pyramid: $(BUILD)/pyramid
+	$(BUILD)/pyramid $(DEMO_ARGS)
+
+blocks: $(BUILD)/blocks
+	$(BUILD)/blocks $(DEMO_ARGS)
+
+split: $(BUILD)/split
+	$(BUILD)/split $(DEMO_ARGS)
 
 ## make demo → 只编译(不运行), 便于单独调
 demo: $(DEMO_BINS)

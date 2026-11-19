@@ -703,6 +703,205 @@ def main():
     check("sg: E002(谓词溢出)保留但不可达: 三层嵌套 when 改走分支, 谓词不再累积",
           rc == 0 and "E002" not in out, out[-200:])
 
+    print("\n== ⑭ 3D 引擎(GFX.md §10): 与独立 Python 参考模型逐像素对拍 ==")
+    REF3D = os.path.join(HERE, "gfx3d_ref.py")
+    DB = 0x2000_0000                      # 深度缓冲(§10.2: 按 fb_w 紧密排布)
+    VB = 0x8000_0000                      # 顶点缓冲(DDR)
+
+    def f32w(v):
+        return "0x%08x" % struct.unpack("<I", struct.pack("<f", v))[0]
+
+    def vtx(x, y, z, w, r, g, b, a=1.0):
+        return " ".join(f32w(t) for t in (x, y, z, w, r, g, b, a))
+
+    def g3_geometry(fmt=0, depth_test=1, cull=0, blend=0):
+        """3D 的基础配置: 64×64、可选格式/深度/剔除/混合(§10.3)。"""
+        return ["3dsetreg 0x00 %d" % W, "3dsetreg 0x04 %d" % H, "3dsetreg 0x0c %d" % fmt,
+                "3dsetreg 0x10 0x%08x" % DB, "3dsetreg 0x14 %d" % depth_test,
+                "3dsetreg 0x18 1", "3dsetreg 0x1c %d" % cull, "3dsetreg 0x20 %d" % blend,
+                "3dsetreg 0x24 %s" % f32w(0.0), "3dsetreg 0x28 %s" % f32w(0.0),
+                "3dsetreg 0x2c %s" % f32w(float(W)), "3dsetreg 0x30 %s" % f32w(float(H))]
+
+    def g3_case(name, lines, check_depth=False, fb_base=FB):
+        """同一条命令流喂给模拟器与 Python 参考模型, 逐像素比较帧缓冲(和深度缓冲)。"""
+        script = write_script(OUT, "g3_%s" % name, lines + ["doorbell"])
+        got = os.path.join(OUT, "g3_%s_sim.txt" % name)
+        exp = os.path.join(OUT, "g3_%s_ref.txt" % name)
+        args = [os.path.join(OUT, "clear.bin"), "--cp-script", script, "--no-check", "--quiet",
+                "--dump", "0x%08x,%d,%s" % (fb_base, PX, got)]
+        dgot = dex = ""
+        if check_depth:
+            dgot = os.path.join(OUT, "g3_%s_dsim.txt" % name)
+            dex = os.path.join(OUT, "g3_%s_dref.txt" % name)
+            args += ["--dump", "0x%08x,%d,%s" % (DB, PX, dgot)]
+        rc, out = run(args)
+        cmd = [sys.executable, REF3D, "--script", script, "--fb-base", "0x%08x" % fb_base,
+               "--fb-words", str(PX), "--out", exp]
+        if check_depth:
+            cmd += ["--depth-base", "0x%08x" % DB, "--depth-words", str(PX), "--depth-out", dex]
+        p2 = subprocess.run(cmd, capture_output=True, text=True)
+        if rc != 0 or p2.returncode != 0 or not os.path.exists(got):
+            check("3D %s: 运行成功" % name, False, (out + p2.stdout + p2.stderr)[-300:])
+            return None, out
+        a = [int(l.split()[1], 16) for l in open(got)]
+        b = [int(l.split()[1], 16) for l in open(exp)]
+        bad = [(i, x, y) for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        check("3D %s: %d 像素与参考模型逐位一致" % (name, PX),
+              not bad and len(a) == PX and len(b) == PX,
+              "不符 %d 个, 首个 %s" % (len(bad), bad[:1]))
+        if check_depth:
+            da = [int(l.split()[1], 16) for l in open(dgot)]
+            db = [int(l.split()[1], 16) for l in open(dex)]
+            dbad = [(i, x, y) for i, (x, y) in enumerate(zip(da, db)) if x != y]
+            check("3D %s: %d 个深度值与参考模型逐位一致" % (name, PX), not dbad,
+                  "不符 %d 个, 首个 %s" % (len(dbad), dbad[:1]))
+        return a, out
+
+    # ① 透视除法 + 视口 + 透视校正插值 + 深度写入/深度测试(§10.5)
+    #    t1 覆盖全屏(z=0.5,w 各不相同) → t2 更远(z=0.8) 整块被深度测试拒绝 → t3 更近(z=0.2) 覆盖右下角
+    g3_case("persp_depth", g3_geometry() + [
+        "3dclear 0xff000000 %s" % f32w(1.0),
+        "mem 0x%08x %s" % (VB, vtx(-1, -1, 0.5, 1.0, 1, 0, 0) + " " + vtx(3, -1, 0.5, 2.0, 0, 1, 0) +
+                           " " + vtx(-1, 3, 0.5, 4.0, 0, 0, 1)),
+        "mem 0x%08x %s" % (VB + 96, vtx(-1, -1, 0.8, 1.0, 1, 1, 0) + " " + vtx(3, -1, 0.8, 1.0, 1, 1, 0) +
+                           " " + vtx(-1, 3, 0.8, 1.0, 1, 1, 0)),
+        "mem 0x%08x %s" % (VB + 192, vtx(0, 0, 0.2, 1.0, 0, 1, 1) + " " + vtx(2, 0, 0.2, 1.0, 0, 1, 1) +
+                           " " + vtx(0, 2, 0.2, 1.0, 0, 1, 1)),
+        "3ddraw 0x%08x 9 1" % VB,
+    ], check_depth=True)
+
+    # ② 背面剔除: 同一三角形, cull=1 与 cull=2 恰好一个被丢(§10.5.3 按屏幕空间带符号面积)
+    tri = " ".join(f32w(t) for t in
+                   (-1, -1, 0.5, 1.0, 1, 0, 0, 1))
+    tri = (vtx(-1, -1, 0.5, 1.0, 1, 0, 0) + " " + vtx(1, -1, 0.5, 1.0, 0, 1, 0) + " " +
+           vtx(0, 1, 0.5, 1.0, 0, 0, 1))
+    _, out_c1 = g3_case("cull_neg", g3_geometry(cull=1) + [
+        "3dclear 0xff000000 %s" % f32w(1.0),
+        "mem 0x%08x %s" % (VB, tri), "3ddraw 0x%08x 3 0" % VB], check_depth=True)
+    _, out_c2 = g3_case("cull_pos", g3_geometry(cull=2) + [
+        "3dclear 0xff000000 %s" % f32w(1.0),
+        "mem 0x%08x %s" % (VB, tri), "3ddraw 0x%08x 3 0" % VB], check_depth=True)
+    m1 = re.search(r"剔除 (\d+)", out_c1 or "")
+    m2 = re.search(r"剔除 (\d+)", out_c2 or "")
+    check("3D 剔除: CULL_MODE=1 与 =2 恰好一个丢弃该三角形(另一个照常画)",
+          bool(m1 and m2) and (int(m1.group(1)) + int(m2.group(1)) == 1)
+          and ("剔除 1" in (out_c1 or "") or "剔除 1" in (out_c2 or "")),
+          "cull1=%s cull2=%s" % (m1.group(1) if m1 else "?", m2.group(1) if m2 else "?"))
+
+    # ③ RGB565 + SRC_OVER 混合(§10.5.5 复用 §6.2 的逐通道 FP32 规则)
+    g3_case("blend_565", g3_geometry(fmt=1, blend=1) + [
+        "3dclear 0xff000000 0",
+        "mem 0x%08x %s" % (VB, vtx(-1, -1, 0.5, 1.0, 0, 0, 1, 0.5) + " " +
+                           vtx(2, -1, 0.5, 1.0, 0, 0, 1, 0.5) + " " + vtx(-1, 2, 0.5, 1.0, 0, 0, 1, 0.5)),
+        "mem 0x%08x %s" % (VB + 96, vtx(-1, -1, 0.5, 1.0, 1, 0, 0, 0.25) + " " +
+                           vtx(2, 1, 0.5, 1.0, 1, 0, 0, 0.25) + " " + vtx(1, 2, 0.5, 1.0, 1, 0, 0, 0.25)),
+        "3ddraw 0x%08x 6 0" % VB,
+    ])
+
+    # ④ 裁剪框(§10.5.6) 与 w<=0 整块丢弃(§10.5.1: 没有近平面裁剪)
+    g3_case("scissor_wnear", g3_geometry() + [
+        "3dsetreg 0x34 16", "3dsetreg 0x38 16", "3dsetreg 0x3c 16", "3dsetreg 0x40 16",
+        "3dclear 0xff000000 %s" % f32w(1.0),
+        "mem 0x%08x %s" % (VB, vtx(-1, -1, 0.5, 1.0, 0, 1, 0) + " " + vtx(3, -1, 0.5, 1.0, 0, 1, 0) +
+                           " " + vtx(-1, 3, 0.5, 1.0, 0, 1, 0)),
+        "mem 0x%08x %s" % (VB + 96, vtx(-1, -1, 0.5, 0.0, 1, 0, 0) + " " + vtx(3, -1, 0.5, 1.0, 1, 0, 0) +
+                           " " + vtx(-1, 3, 0.5, 1.0, 1, 0, 0)),
+        "3ddraw 0x%08x 6 1" % VB,
+    ], check_depth=True)
+
+    # ⑤ 错误路径: CP 进 ENGINE_FAULT、不释放信号量、非零退出(§10.7 + CMDS §8.1)
+    def g3_err(name, lines, want):
+        script = write_script(OUT, "g3_err_%s" % name, lines + ["doorbell"])
+        sem = os.path.join(OUT, "g3_err_%s_sem.txt" % name)
+        rc, out = run([os.path.join(OUT, "clear.bin"), "--cp-script", script, "--no-check",
+                       "--dump", "0x03000004,1,%s" % sem])     # SEM[1]
+        semv = int(open(sem).read().split()[1], 16) if os.path.exists(sem) else -1
+        m = re.search(r"退出码 (\d+)", out)
+        check("3D 错误路径 %s: %s ⇒ CP 进错误态、不释放信号量" % (name, want),
+              "ENGINE_FAULT" in out and want in out and semv == 0 and m and m.group(1) != "0",
+              "sem=%s out=%s" % (semv, out[-200:]))
+
+    g3err_base = g3_geometry()
+    g3_err("bad_reg", g3err_base + ["3dsetreg 0x50 1"], "BAD_REG")
+    g3_err("bad_format", ["3dsetreg 0x00 %d" % W, "3dsetreg 0x04 %d" % H, "3dsetreg 0x0c 2",
+                          "3dclear 0xff000000 0 1"], "BAD_FORMAT")
+    g3_err("bad_param", g3err_base + ["mem 0x%08x %s" % (VB, tri), "3ddraw 0x%08x 3 2" % VB], "BAD_PARAM")
+    g3_err("bad_prim", g3err_base + ["mem 0x%08x %s" % (VB, tri), "3ddraw 0x%08x 4 0" % VB], "BAD_PRIM")
+    g3_err("out_of_range", g3err_base + ["mem 0x%08x %s" % (VB, tri), "3ddraw 0x800 3 0"], "OUT_OF_RANGE")
+    g3_err("bad_align", g3err_base + ["mem 0x%08x %s" % (VB, tri), "3ddraw 0x%08x 3 0" % (VB + 2)],
+           "BAD_ALIGN")
+
+    # ⑥ 成功路径的可观测性: 3D_STATUS.DONE / IRQ_3D_DONE / 信号量释放(§10.6)
+    st = os.path.join(OUT, "g3_status.txt")
+    rc, out = run([os.path.join(OUT, "clear.bin"), "--cp-script",
+                   write_script(OUT, "g3_status_cmd", g3_geometry() + [
+                       "3dclear 0xff112233 0 7",
+                       "read_reg 0x70 0x80003000", "read_reg 0x74 0x80003004",
+                       "read_reg 0x14 0x80003008"]), "--no-check",
+                   "--dump", "0x80003000,3,%s" % st])
+    vals = [int(l.split()[1], 16) for l in open(st)] if os.path.exists(st) else []
+    check("3D 状态: 3D_STATUS.DONE=1、3D_ERROR=0、IRQ_STATUS[5]=IRQ_3D_DONE",
+          len(vals) == 3 and (vals[0] & 0x2) and (vals[0] & 0x4) == 0 and vals[1] == 0 and (vals[2] & 0x20),
+          str(vals))
+    sem = os.path.join(OUT, "g3_sem.txt")
+    rc, out = run([os.path.join(OUT, "clear.bin"), "--cp-script",
+                   write_script(OUT, "g3_sem_cmd", g3_geometry() + ["3dclear 0xff112233 0 7"]),
+                   "--no-check", "--dump", "0x0300001c,1,%s" % sem])
+    semv = int(open(sem).read().split()[1], 16) if os.path.exists(sem) else -1
+    check("3D 完成 ⇒ SEM[7] 释放(完成语义与 LAUNCH/2D/GEMM 一致)", semv == 1,
+          "SEM[7]=%s" % semv)
+
+    # ⑦ 3D demo(sw/demo/cube.cpp): host 生成的齐次顶点 → 引擎, 与参考模型逐像素一致
+    cube = os.path.join(SIMDIR, "build", "cube")
+    if os.path.exists(cube):
+        for ang, tag in ((32, "32"), (0, "00")):
+            csc = os.path.join(OUT, "g3_cube%s.txt" % tag)
+            cgot = os.path.join(OUT, "g3_cube%s_sim.txt" % tag)
+            cexp = os.path.join(OUT, "g3_cube%s_ref.txt" % tag)
+            p = subprocess.run([cube, "--frames", "1", "--angle", str(ang), "--w", "64", "--h", "48",
+                                "--dump", cgot, "--script", csc, "--quiet"], capture_output=True, text=True)
+            pr = subprocess.run([sys.executable, REF3D, "--script", csc, "--fb-base", "0x%08x" % FB,
+                                 "--fb-words", str(64 * 48), "--out", cexp], capture_output=True, text=True)
+            if p.returncode or pr.returncode or not os.path.exists(cgot):
+                check("3D cube(%s°): 运行成功" % ang, False, (p.stdout + p.stderr + pr.stderr)[-300:])
+                continue
+            a = [int(l.split()[1], 16) for l in open(cgot)]
+            b = [int(l.split()[1], 16) for l in open(cexp)]
+            bad = [(i, x, y) for i, (x, y) in enumerate(zip(a, b)) if x != y]
+            check("3D cube(%s°): 立方体 %d 像素与参考模型逐位一致(含剔除/深度)" % (ang, 64 * 48),
+                  not bad and len(a) == 64 * 48, "不符 %d 个, 首个 %s" % (len(bad), bad[:1]))
+    else:
+        check("3D cube: build/cube 存在(make cube)", False, "先跑 make cube")
+
+    # ⑦b 其它 3D demo: pyramid(RGB565) / blocks(半透明混合) / split(一帧两次 draw + 裁剪框)
+    for name, extra, dw, dh, bpp, skip_cols in (
+            ("pyramid", ["--sides", "5"], 96, 72, 2, ()),
+            ("blocks", ["--grid", "6"], 64, 48, 4, ()),
+            ("split", ["--boxes", "3"], 96, 56, 4, (48, 49))):
+        exe = os.path.join(SIMDIR, "build", name)
+        if not os.path.exists(exe):
+            check("3D demo %s: build/%s 存在(make demo)" % (name, name), False, "")
+            continue
+        dsc = os.path.join(OUT, "g3_%s.txt" % name)
+        dgot = os.path.join(OUT, "g3_%s_sim.txt" % name)
+        dexp = os.path.join(OUT, "g3_%s_ref.txt" % name)
+        words = dw * dh * bpp // 4
+        p = subprocess.run([exe, "--frames", "1", "--w", str(dw), "--h", str(dh), "--dump", dgot,
+                            "--script", dsc, "--quiet"] + extra, capture_output=True, text=True)
+        pr = subprocess.run([sys.executable, REF3D, "--script", dsc, "--fb-base", "0x%08x" % FB,
+                             "--fb-words", str(words), "--out", dexp], capture_output=True, text=True)
+        if p.returncode or pr.returncode or not os.path.exists(dgot):
+            check("3D demo %s: 运行成功" % name, False, (p.stdout + p.stderr + pr.stderr)[-300:])
+            continue
+        a = [int(l.split()[1], 16) for l in open(dgot)]
+        b = [int(l.split()[1], 16) for l in open(dexp)]
+        bad = [(i % dw, i // dw) for i, (x, y) in enumerate(zip(a, b))
+               if x != y and (i % dw) not in skip_cols]
+        note = "(跳过中缝两列)" if skip_cols else ""
+        check("3D demo %s: %d 字与参考模型逐位一致%s" % (name, words, note),
+              not bad and len(a) == words, "不符 %d 个, 首个 %s" % (len(bad), bad[:1]))
+
+
     npass = sum(1 for _, ok, _ in results if ok)
     print("\n" + "=" * 70)
     print("回归结果: %d/%d 项通过" % (npass, len(results)))

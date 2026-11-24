@@ -1,5 +1,8 @@
 CXX      ?= g++
-CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude -Isrc -I../../sw   
+# -ffp-contract=off: 3D 插值是 FP32 确定性算法(GFX §10.10)，禁止编译器把 a*b+c
+# 融合成 FMA；否则 C++ 模型会与逐操作舍入的 Python 参考模型在末位上分叉。
+CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude -Isrc -I../../sw
+CXXFLAGS += -ffp-contract=off
 # 头文件依赖跟踪(-MMD 生成 .d, 末尾 -include 进来): **没有它, 改了头文件只会重编对应的 .cpp**,
 # 于是"新 cp.o + 旧 main.o"这种 ABI 不一致的可执行文件会被悄悄链出来(表现为随机段错误)。
 DEPFLAGS := -MMD -MP

@@ -3,9 +3,11 @@
 // 设计原则(与 2D 引擎同一套, 也是"能与 Python 参考模型逐像素对拍"的前提):
 //   · 参数/几何校验在引擎里, 失败必须**报错而不是静默跳过**(GFX §10.7);
 //   · 覆盖判定用 s32.16 定点 + top-left 规则(GFX §5.2/§5.3, 与 2D 共用);
-//   · 颜色用**透视校正**的重心插值: 插的是 c/w 与 1/w, 再相除(GFX §10.5.3);
+//   · 颜色用**透视校正**的重心插值: 插的是 c/w 与 1/w, 再相除(GFX §10.5.5);
 //   · 深度用 z/w 的线性插值(它在屏幕空间是仿射的), 存成 f32(GFX §10.5.4);
-//   · 只舍入一次: 插值用 double, 颜色落到 f32, 最后 clamp 到目标格式(GFX §6.3)。
+//   · 插值全部是 **FP32 确定性算法**(GFX §10.10): 每个乘/加/除都按 IEEE-754 单精度
+//     舍入，运算顺序写死；不再用 double 中间量。参考模型(gfx3d_ref.py)用同一套顺序，
+//     所以两边仍可逐位对拍，而 RTL 也能按同样的 FP32 数据通路实现。
 
 #include "gfx3d.hpp"
 
@@ -285,30 +287,36 @@ bool Gfx3D::exec_draw(const uint32_t* w) {
     const bool clip_en = (flags & 1u) != 0;
     for (uint32_t t = 0; t + 2 < vtx_count; t += 3) {
         // ① 取顶点(GFX §10.2: {x, y, z, w, r, g, b, a}, 每个 f32)
-        double p[3][4];
+        float p[3][4];
         SVert v[3];
         bool w_ok = true;
         for (int k = 0; k < 3; ++k) {
             const uint32_t a = vtx_addr + (t + uint32_t(k)) * G3_VTX_BYTES;
-            for (int c = 0; c < 4; ++c) p[k][c] = double(bits_to_f32(mem_.ld_global(a + uint32_t(c) * 4u)));
-            v[k].r = double(bits_to_f32(mem_.ld_global(a + 16)));
-            v[k].g = double(bits_to_f32(mem_.ld_global(a + 20)));
-            v[k].b = double(bits_to_f32(mem_.ld_global(a + 24)));
-            v[k].a = double(bits_to_f32(mem_.ld_global(a + 28)));
-            if (!(p[k][3] > 0.0)) w_ok = false;          // w<=0: 没有近平面裁剪, 整块丢弃(§10.5.1)
+            for (int c = 0; c < 4; ++c) p[k][c] = bits_to_f32(mem_.ld_global(a + uint32_t(c) * 4u));
+            v[k].r = bits_to_f32(mem_.ld_global(a + 16));
+            v[k].g = bits_to_f32(mem_.ld_global(a + 20));
+            v[k].b = bits_to_f32(mem_.ld_global(a + 24));
+            v[k].a = bits_to_f32(mem_.ld_global(a + 28));
+            if (!(p[k][3] > 0.0f)) w_ok = false;         // w<=0: 没有近平面裁剪, 整块丢弃(§10.5.1)
         }
         ++st_.tris;
         if (!w_ok) { ++st_.tris_rejected; continue; }
 
-        // ② 透视除法 + 视口变换(GFX §10.5.2)
+        // ② 透视除法 + 视口变换(GFX §10.5.2)。每个运算后都按 FP32 舍入；
+        //    先乘后加、不加括号合并，顺序与 gfx3d_ref.py 一一对应(§10.10)。
         for (int k = 0; k < 3; ++k) {
-            const double iw = 1.0 / p[k][3];
-            const double ndc_x = p[k][0] * iw, ndc_y = p[k][1] * iw, ndc_z = p[k][2] * iw;
-            v[k].x = double(vp_x_) + (ndc_x * 0.5 + 0.5) * double(vp_w_);
-            v[k].y = double(vp_y_) + (0.5 - ndc_y * 0.5) * double(vp_h_);   // 屏幕 Y 向下
+            const float iw = 1.0f / p[k][3];
+            const float ndc_x = p[k][0] * iw;
+            const float ndc_y = p[k][1] * iw;
+            const float ndc_z = p[k][2] * iw;
+            const float tx = ndc_x * 0.5f + 0.5f;
+            const float ty = 0.5f - ndc_y * 0.5f;
+            v[k].x = vp_x_ + tx * vp_w_;
+            v[k].y = vp_y_ + ty * vp_h_;                                    // 屏幕 Y 向下
             v[k].iw = iw;
-            double z01 = ndc_z * 0.5 + 0.5;                                 // [-1,1] → [0,1]
-            v[k].z = double(float(z01 < 0.0 ? 0.0 : (z01 > 1.0 ? 1.0 : z01)));
+            float z01 = ndc_z * 0.5f + 0.5f;                                // [-1,1] → [0,1]
+            z01 = z01 < 0.0f ? 0.0f : (z01 > 1.0f ? 1.0f : z01);
+            v[k].z = z01;
         }
 
         // ③ 光栅化(定点边方程 + top-left, 与 2D 同一套)
@@ -323,7 +331,7 @@ bool Gfx3D::exec_draw(const uint32_t* w) {
 // ──────────────── 光栅化: s32.16 边方程 + top-left + 透视校正(§10.5) ────────────────
 
 void Gfx3D::raster_triangle(const SVert& v0, const SVert& v1, const SVert& v2, bool clip_en) {
-    auto to_fx = [](double v) { return int64_t(std::llround(v * 65536.0)); };
+    auto to_fx = [](float v) { return int64_t(std::llround(double(v) * 65536.0)); };
     const int64_t X0 = to_fx(v0.x), Y0 = to_fx(v0.y);
     const int64_t X1 = to_fx(v1.x), Y1 = to_fx(v1.y);
     const int64_t X2 = to_fx(v2.x), Y2 = to_fx(v2.y);
@@ -355,6 +363,13 @@ void Gfx3D::raster_triangle(const SVert& v0, const SVert& v1, const SVert& v2, b
     const int64_t by1 = std::min<int64_t>(int64_t(fb_h_) - 1, int64_t(std::ceil(maxy)));
     const uint32_t stride = stride_of();
 
+    // §10.10 FP32 EXACT: setup 一次 1/A；颜色在顶点上预乘 1/w（cw）。
+    // 逐像素只做乘加，不再做 e/A 或逐通道 /iw。
+    const float invA = 1.0f / float(A);
+    const float cw0[4] = {v0.r * v0.iw, v0.g * v0.iw, v0.b * v0.iw, v0.a * v0.iw};
+    const float cw1[4] = {v1.r * v1.iw, v1.g * v1.iw, v1.b * v1.iw, v1.a * v1.iw};
+    const float cw2[4] = {v2.r * v2.iw, v2.g * v2.iw, v2.b * v2.iw, v2.a * v2.iw};
+
     for (int64_t py = by0; py <= by1; ++py)
         for (int64_t px = bx0; px <= bx1; ++px) {
             const int64_t CX = px * 65536 + 32768, CY = py * 65536 + 32768;   // 像素中心(§5.1)
@@ -365,12 +380,13 @@ void Gfx3D::raster_triangle(const SVert& v0, const SVert& v1, const SVert& v2, b
             if (!(e1 > 0 || (e1 == 0 && tl[1]))) continue;
             if (!(e2 > 0 || (e2 == 0 && tl[2]))) continue;
             if (clip_en && clipped(uint32_t(px), uint32_t(py))) { ++st_.px_clipped; continue; }
-            const double l0 = double(e1) / double(A), l1 = double(e2) / double(A),
-                         l2 = double(e0) / double(A);
+            const float l0 = float(e1) * invA;
+            const float l1 = float(e2) * invA;
+            const float l2 = float(e0) * invA;
 
             // 深度: z/w 在屏幕空间是仿射的 ⇒ 线性插值即可(§10.5.4)
-            const double zsum = l0 * v0.z + l1 * v1.z + l2 * v2.z;
-            const float depth = float(zsum);
+            const float zsum = (l0 * v0.z + l1 * v1.z) + l2 * v2.z;
+            const float depth = zsum;
             const uint32_t paddr = *fb_base_ + uint32_t(py) * stride + uint32_t(px) * bpp();
             if (depth_base_ && depth_test_ != G3_DEPTH_ALWAYS) {
                 const float old = load_depth(depth_base_ + (uint32_t(py) * fb_w_ + uint32_t(px)) * 4u);
@@ -378,13 +394,14 @@ void Gfx3D::raster_triangle(const SVert& v0, const SVert& v1, const SVert& v2, b
                 if (!pass) { ++st_.px_zfail; continue; }
             }
 
-            // 透视校正插值: 插 c/w 与 1/w, 再相除(§10.5.3)
-            const double iw = l0 * v0.iw + l1 * v1.iw + l2 * v2.iw;
+            // 透视校正插值: 插 c/w 与 1/w，再乘一次 1/iw(§10.5.5/§10.10)
+            const float iw_px = (l0 * v0.iw + l1 * v1.iw) + l2 * v2.iw;
+            const float invIw = 1.0f / iw_px;
             Rgba c;
-            c.r = float((l0 * v0.r * v0.iw + l1 * v1.r * v1.iw + l2 * v2.r * v2.iw) / iw);
-            c.g = float((l0 * v0.g * v0.iw + l1 * v1.g * v1.iw + l2 * v2.g * v2.iw) / iw);
-            c.b = float((l0 * v0.b * v0.iw + l1 * v1.b * v1.iw + l2 * v2.b * v2.iw) / iw);
-            c.a = float((l0 * v0.a * v0.iw + l1 * v1.a * v1.iw + l2 * v2.a * v2.iw) / iw);
+            c.r = ((l0 * cw0[0] + l1 * cw1[0]) + l2 * cw2[0]) * invIw;
+            c.g = ((l0 * cw0[1] + l1 * cw1[1]) + l2 * cw2[1]) * invIw;
+            c.b = ((l0 * cw0[2] + l1 * cw1[2]) + l2 * cw2[2]) * invIw;
+            c.a = ((l0 * cw0[3] + l1 * cw1[3]) + l2 * cw2[3]) * invIw;
 
             if (depth_base_ && depth_write_)
                 store_depth(depth_base_ + (uint32_t(py) * fb_w_ + uint32_t(px)) * 4u, depth);

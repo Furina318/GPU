@@ -32,6 +32,7 @@
 | D18 | warp 启动时寄存器与谓词清零 | 让"屏蔽 lane 参与运算"的垃圾值确定化,参考模型才能逐位对齐。代价:launch 时清寄存器堆(或每 lane 一位 valid) |
 | D19 | `ipdom` 独占 opcode `1010111`(RV custom-0 槽),不再与 `bar.sync`/`exit`/`tmov`/`wmov` 共用 `0101011` | 共用时 funct3 既要选指令、又落在 `ipdom` 立即数的 `[14:12]` 里 —— **两者互斥**:按 funct3 译码则 imm20 低 3 位必须为 0,收敛点只能落在 32B 对齐地址,文档里 6 处 `ipdom` 全部不可译码。`ipdom` 写的是 warp 级的 recov 寄存器,和写 `rd` 的 `tmov`/`wmov` 本就不是同类。代价:多占 1 个 opcode(还有 118 个空位),换来 U 型格式统一为 imm20 |
 | D20 | **GEMM 不进 shader ISA,走独立矩阵引擎** | 设计点不匹配:SIMT 核实测 3.10 个发射槽/MAC ⇒ 2 SM 峰值约 1.0 GMAC/s(FP32);而矩阵引擎按 16×16 INT8 脉动阵列估算可达 51.2 GMAC/s,差 ~50×,而且引擎自包含(不改 ISA、验证方式是"与 numpy 全对")。反观"往核内加矩阵指令":同样的峰值要同时动寄存器堆、共享内存读口数、调度、分歧语义四样东西,还要新增"warp 协作指令必须均匀执行"的语义约束,集成与验证成本高一个量级。目标内核 clear/gouraud/relu 与 2D 引擎都不需要矩阵运算 —— matmul 的定位是 **ISA 验收**,不是性能目标。**何时重新考虑**:若 INT8 量化推理成为主负载,按扩展路线先做多字访存,再点积/mma,而不是一步上 warp mma |
+| D21 | **3D 插值改为 FP32 确定性算法** | 原实现用 `double` 中间量、最后截 FP32；好处是参考模型/C++ 容易逐位一致，代价是 **RTL 不可复现**（不会用 double，逐像素除法在 RTL 上不现实）。GFX v0.5 起把 3D 的顶点变换、重心权重、深度、透视校正颜色全部改为 FP32：每个乘/加/除后立即舍入，运算顺序写死，C++ 用 `-ffp-contract=off`，Python 用 `fadd/fmul/fdiv` 逐操作舍入。收益：两个模型仍逐位对拍，RTL 可以用 FP32 数据通路实现；代价：3D 输出与旧 golden 有末位差异，2D 的 `e/A` 不受影响。**已否决的备选**：保留 double + RTL 容差（会让“逐位”只对模型成立，等于放弃 RTL 的可复现性）；把 3D 权重改成定点（改动面更大，且与“FP32 顶点”不一致） |
 
 ---
 
@@ -77,6 +78,7 @@
 | v0.7 | SM 微架构优化(P0-1):`exu` 的 FPU/MDU 从"逐 lane 发一条、等一条结果"改为"8 lane 连续发射 + `{warp,lane}` tag 回填"。`fpu_id` 由 warp 号扩展为 `{warp,lane}`,结果按 tag 路由;`mdu` 的乘/除/完成队列透传 lane tag,避免除法早结束时完成顺序与发射顺序不一致。实测 4 warp:`clear` 1254→1226、`gouraud` 6112→5706、`matmul` 156248→115480 拍(FP 单条边际 78→38 拍)。新增 cocotb 用例 `test_mdu_per_lane_tags` 与`test_fp_issue_cycle_budget`(只保留关键/通用项) |
 | v0.8 | CP 加载/测试结构优化:①`LOAD_KERNEL` 行双缓冲——两个 16 字 buffer + prod/cons toggle,读引擎在写当前行时预读下一行,每行从"16 拍读 + 16 拍写"串行降到约 18 拍/行(重叠);②测试目录按 `core/`、`mem/`、`cp/`、`fpu/` 重整,默认 `make test` 收敛到 11 个关键 DUT / 105 个用例,叶子模块用例走 `make test-all`(23 个 DUT)。CP 仍是 in-order/阻塞式执行;曾试 1 级命令 lookahead,但驱动按 §2.1 把命令补齐到 64B 后,HEAD 的下一条是 padding NOP 而不是真实命令,depth-1 预取只能命中 NOP,故回退(避免死代码);完整的异步 LAUNCH + 双 I-SRAM bank 需要独立的完成监视器和 bank 元数据,留作下一步 |
 | v0.9 | CP 异步 LAUNCH + 双 I-SRAM bank:①`instr_mem` 扩成 2×16KB,CP 维护 `active_bank`/`loaded_bank`,`LOAD_KERNEL` 写非活跃 bank;②新增 `cmd_flags[2]=ASYNC_LAUNCH`,LAUNCH 只分发不阻塞,完成监视器在 `SM_DONE` 时补信号量/IRQ、SM 报错/超时置 `CP_ERROR`;`WAIT`/`PARAMS`/下一次 `LAUNCH`/`FENCE` 在 kernel 运行时会等完成,`LOAD_KERNEL` 可并发预加载;③镜像元数据改为 per-bank。新增 CP 用例 `test_async_launch_preloads_next_bank`、`test_async_launch_sm_fault`、`test_async_launch_timeout`;默认集 108 个用例 |
+| v0.10 | 3D 插值改为 FP32 确定性算法（D21）：C++ `gfx3d.cpp` 与 Python `gfx3d_ref.py` 逐操作同步，`-ffp-contract=off`；GFX/SPEC 同步补 §5.6/§8.1/§10.10/§10.11、SPEC §1.1 状态矩阵与 §3.6 3D 接口，修正 §1 排除表、§9.3 car 计量、ARGB8888 与 2D 状态表述 |
 ---
 
 ## 5. 文档约定(给维护者)

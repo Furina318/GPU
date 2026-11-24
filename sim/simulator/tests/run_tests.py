@@ -531,7 +531,7 @@ def main():
         return int(m.group(1)) if m else -1
 
     c_2d, c_sh = car_cycles([]), car_cycles(["--shader"])
-    check("car: 2D 引擎把像素工作从 SM 手里拿走(%d 周期/帧 vs 逐像素 %d 周期/帧)" % (c_2d, c_sh),
+    check("car: 2D 引擎把像素工作从 SM 手里拿走(launch %d vs 逐像素 %d；引擎像素另计)" % (c_2d, c_sh),
           0 < c_2d < c_sh // 50, "2D=%d shader=%d" % (c_2d, c_sh))
 
     print("\n== ⑬ sg 编译器(sw/compiler.py + sw/grammer.md): 编译产物 ≡ 手写内核 ==")

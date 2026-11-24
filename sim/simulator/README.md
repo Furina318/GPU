@@ -124,7 +124,7 @@ flush
 
 `tests/gfx2d_ref.py` 是 GFX.md §5/§6 的**独立 Python 实现**(定点边方程、top-left 规则、重心插值、
 混合与格式转换的舍入逐条重写), `tests/gfx3d_ref.py` 是 §10 的独立实现(透视除法、视口、背面剔除、
-深度测试、透视校正插值), `tests/run_tests.py` 的第 ⑪/⑭ 节把两边的帧缓冲(3D 还有深度缓冲)逐位对比 —— 这比
+深度测试、透视校正插值;与 C++ 模型一样按 FP32 逐运算舍入,GFX §10.10), `tests/run_tests.py` 的第 ⑪/⑭ 节把两边的帧缓冲(3D 还有深度缓冲)逐位对比 —— 这比
 "看起来画对了"强得多: 舍入错一位就会红。
 
 ## 5. 已知的规范缝隙(实现按"报错"处理)—— 均已写进 CMDS §8.1/§8.2
@@ -167,7 +167,7 @@ flush
 
 ## 8. 测试
 
-`make test` 会跑 `tests/doc_consistency_check.py` + `tests/isa_ref_check.py` + `tests/stack_model_check.py` + `tests/run_tests.py`(**115 项**, 其中第 ⑪/⑭ 节是 2D/3D 引擎与参考模型的逐像素对拍):
+`make test` 会跑 `tests/doc_consistency_check.py` + `tests/isa_ref_check.py` + `tests/stack_model_check.py` + `tests/run_tests.py`(**118 项**, 其中第 ⑪/⑭ 节是 2D/3D 引擎与参考模型的逐像素对拍):
 
 - **文档一致性**: `tests/isa_ref_check.py` —— ISA.md §5 的指令表 ↔ 汇编器 ↔ 译码器三方对照 + 位域往返
 - **正例**: clear/gouraud/matmul/abs/anim 结果校验 + 与独立参考模型逐元素比对(abs 是 §7.4 的逐 lane 条件内核,实测 4 次压栈/8 次收敛);

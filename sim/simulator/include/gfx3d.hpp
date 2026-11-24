@@ -85,8 +85,10 @@ public:
     uint8_t  fb_fmt() const { return fb_fmt_; }
 
 private:
-    // 光栅化用的屏幕空间顶点: 位置 + 1/w + 颜色(GFX.md §10.5)
-    struct SVert { double x, y, iw, r, g, b, a, z; };
+    // 光栅化用的屏幕空间顶点: 位置 + 1/w + 颜色(GFX.md §10.5)。
+    // 全部是 FP32：§10.10 的 EXACT 级别要求模型与 RTL 用同一套 FP32 运算顺序，
+    // 不再用 double 中间量（那会把"可逐位对拍"绑死在参考实现上，RTL 无法复现）。
+    struct SVert { float x, y, iw, r, g, b, a, z; };
     struct Rgba { float r = 0, g = 0, b = 0, a = 1; };
 
     bool fail(GfxErr e, const std::string& why);

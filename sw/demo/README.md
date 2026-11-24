@@ -95,16 +95,17 @@ ffmpeg -framerate 30 -i /tmp/frames/frame_%04d.ppm out.mp4    # PPM 序列合成
 
 | | 默认(2D 引擎) | `--shader`(逐像素) |
 |---|---|---|
-| 内核 | `car_vtx.S`: 每个 lane 算**一个顶点**(6 个) | `car.S`: 每个线程算一批像素 |
-| 每帧命令 | `PARAMS → LAUNCH → 6×SET_REG → 11×2D_FILL → 2D_BLIT → 2D_DRAW → WAIT` | `PARAMS → LAUNCH → WAIT` |
+| 内核 | `car_vtx.S`: 每个 lane 算一个顶点 | `car.S`: 每个线程算一批像素 |
+| 每帧命令 | `PARAMS → LAUNCH → SET_REG → FILL → BLIT → DRAW → WAIT` | `PARAMS → LAUNCH → WAIT` |
 | 背景(草地/公路/虚线) | `2D_FILL`(固定功能, 不占发射槽) | 每像素用 `setp` 拼条件 |
 | 小车精灵 | `2D_BLIT` + 颜色键(`COLKEY_EN`) | 每像素 `ld.g` 精灵位图 + 透明键判断 |
 | 车顶高光 | `2D_DRAW`(shader 算顶点 + 重心插值 + `SRC_OVER` 混合) | 无 |
 | 参考模型 | 背景公式 + 精灵合成 + 高光几何(面积 = `body_w×body_h`) | 背景公式 + 精灵合成(全图逐像素) |
-| 实测(128×64, 4 warp 的机器上) | **53 周期/帧** | **33834 周期/帧** |
+| 成本口径 | launch/顶点与引擎像素**分开计** | SM 发射槽（含像素计算） |
 
-最后一行的对比就是 GFX.md §1 里"顶点由 shader 算、像素由 2D 引擎算"的量化理由: 2D 引擎的
-53 周期只是"启动内核算 6 个顶点"的成本 —— 像素工作(114 条 2D 命令)完全不占 SM 的发射槽。
+这就是 GFX.md §1 里"顶点由 shader 算、像素由 2D 引擎算"的分工示例。**不要把 demo 打印的周期
+当作整帧成本**：它只覆盖 `PARAMS → LAUNCH` 的顶点阶段；2D 引擎的像素工作在同一份命令流里另计，
+且占主口带宽。把两者直接相比会得到数量级上的错误结论（GFX §9.3）。
 注意高光是**平色**的: 同色顶点经重心插值后逐像素为常量, demo 的参考模型才能精确对拍;
 渐变的插值由 `make test` 的 `draw_blend` 用例守(GFX.md §5.4)。
 

@@ -1,5 +1,5 @@
 ; clear.s — 用单一颜色填充整个帧缓冲
-; 常量: [0]=N(像素数) [4]=color(RGBA8888) [8]=stride_elems
+; 常量: [0]=N(像素数) [4]=color(ARGB8888) [8]=stride_elems
 ; 驱动契约: stride_elems == num_warps*8(必须严格相等!各 warp 的 idx = tid + wid*8
 ;   恰好覆盖 0..num_warps*8-1 且无重叠无空洞,前提就是这个步长;写成 ≥8 会漏元素)
 ; divu 除零会给出全 1,所以 stride_elems 不能为 0;N = 0 由下面的 T==0 判定挡住

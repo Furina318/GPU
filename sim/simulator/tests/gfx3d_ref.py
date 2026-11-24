@@ -23,7 +23,7 @@ FB_REG_OFF = 0x38          # CMDS §7: FB_BASE(与 2D 参考模型同一套口�
 
 
 def f32(x):
-    """把 double 结果截成 FP32 —— C++ 的颜色/深度插值中间结果都是 float(§10.5.4)。"""
+    """把结果截成 FP32 —— §10.10 的 EXACT 级别要求每个 FP32 运算后立即舍入。"""
     return struct.unpack("<f", struct.pack("<f", x))[0]
 
 
@@ -55,6 +55,26 @@ def to_fx(v):
     """§5.2: s32.16 定点, 与 C++ 的 llround 一致(半值远离 0)。"""
     x = v * 65536.0
     return int(math.floor(x + 0.5)) if x >= 0 else int(math.ceil(x - 0.5))
+
+
+# ── GFX §10.10: FP32 确定性运算 ──────────────────────────────────────────
+# Python 的 float 是 double。为了与 C++ 的 float 逐位一致，每个乘/加/减/除之后都
+# 立刻截成 FP32。加/减/乘的 double 中间结果是精确的（float32 的 24 位有效数字在
+# double 的 53 位里放得下），所以这里不会引入双重舍入；除法由 f32 统一到最近偶数。
+def fadd(a, b):
+    return f32(a + b)
+
+
+def fsub(a, b):
+    return f32(a - b)
+
+
+def fmul(a, b):
+    return f32(a * b)
+
+
+def fdiv(a, b):
+    return f32(a / b)
 
 
 class Ref3D:
@@ -187,8 +207,8 @@ class Ref3D:
             for k in range(3):
                 a = vtx_addr + (t + k) * 32
                 vals = [bits_f32(self.ld(a + j * 4)) for j in range(8)]
-                v = dict(x=float(vals[0]), y=float(vals[1]), z=float(vals[2]), w=float(vals[3]),
-                         r=float(vals[4]), g=float(vals[5]), b=float(vals[6]), a=float(vals[7]))
+                v = dict(x=vals[0], y=vals[1], z=vals[2], w=vals[3],
+                         r=vals[4], g=vals[5], b=vals[6], a=vals[7])
                 if not (v["w"] > 0.0):
                     w_ok = False
                 vs.append(v)
@@ -196,14 +216,21 @@ class Ref3D:
             if not w_ok:
                 self.stats["rejected"] += 1
                 continue
-            # §10.5.2 透视除法 + 视口变换
+            # §10.5.2 透视除法 + 视口变换（FP32，每个运算后舍入；§10.10）
             for v in vs:
-                iw = 1.0 / v["w"]
-                ndc_x, ndc_y, ndc_z = v["x"] * iw, v["y"] * iw, v["z"] * iw
-                v["sx"] = self.vp_x + (ndc_x * 0.5 + 0.5) * self.vp_w
-                v["sy"] = self.vp_y + (0.5 - ndc_y * 0.5) * self.vp_h
+                iw = fdiv(1.0, v["w"])
+                ndc_x = fmul(v["x"], iw)
+                ndc_y = fmul(v["y"], iw)
+                ndc_z = fmul(v["z"], iw)
+                tx = fadd(fmul(ndc_x, 0.5), 0.5)
+                ty = fsub(0.5, fmul(ndc_y, 0.5))
+                v["sx"] = fadd(self.vp_x, fmul(tx, self.vp_w))
+                v["sy"] = fadd(self.vp_y, fmul(ty, self.vp_h))
                 v["iw"] = iw
-                z01 = ndc_z * 0.5 + 0.5
+                # c/w 在顶点上预乘，逐像素只插值 cw 与 iw（§10.5.5）
+                v["cw"] = (fmul(v["r"], iw), fmul(v["g"], iw),
+                           fmul(v["b"], iw), fmul(v["a"], iw))
+                z01 = fadd(fmul(ndc_z, 0.5), 0.5)
                 v["z01"] = f32(min(max(z01, 0.0), 1.0))
             self.triangle(vs[0], vs[1], vs[2], clip_en)
 
@@ -224,6 +251,7 @@ class Ref3D:
             return
         sgn = -1 if area < 0 else 1
         A = sgn * area
+        invA = fdiv(1.0, f32(float(A)))          # §10.10: setup 一次 1/A
 
         ea = [(X0, Y0, X1, Y1), (X1, Y1, X2, Y2), (X2, Y2, X0, Y0)]
         tl = []
@@ -256,10 +284,14 @@ class Ref3D:
                 if clip_en and self.clipped(px, py):
                     self.stats["clipped"] += 1
                     continue
-                l0, l1, l2 = e1 / A, e2 / A, e0 / A
+                # §10.10: 重心权重也是 FP32；每步都舍入
+                l0 = fmul(f32(float(e1)), invA)
+                l1 = fmul(f32(float(e2)), invA)
+                l2 = fmul(f32(float(e0)), invA)
 
                 # §10.5.4 深度: z/w 在屏幕空间仿射
-                depth = f32(l0 * v0["z01"] + l1 * v1["z01"] + l2 * v2["z01"])
+                depth = fadd(fadd(fmul(l0, v0["z01"]), fmul(l1, v1["z01"])),
+                             fmul(l2, v2["z01"]))
                 paddr = self.fb_base + py * stride + px * bpp
                 if self.depth_base and self.depth_test != 0:
                     old = self.load_depth(self.depth_base + (py * self.fb_w + px) * 4)
@@ -268,10 +300,11 @@ class Ref3D:
                         self.stats["zfail"] += 1
                         continue
 
-                # §10.5.3 透视校正: 插 c/w 与 1/w, 再相除
-                iw = l0 * v0["iw"] + l1 * v1["iw"] + l2 * v2["iw"]
-                c = tuple(f32((l0 * v0[k] * v0["iw"] + l1 * v1[k] * v1["iw"] +
-                               l2 * v2[k] * v2["iw"]) / iw) for k in ("r", "g", "b", "a"))
+                # §10.5.5 透视校正: 插 c/w 与 1/w，再乘一次 1/iw
+                iw = fadd(fadd(fmul(l0, v0["iw"]), fmul(l1, v1["iw"])), fmul(l2, v2["iw"]))
+                invIw = fdiv(1.0, iw)
+                c = tuple(fmul(fadd(fadd(fmul(l0, v0["cw"][i]), fmul(l1, v1["cw"][i])),
+                                    fmul(l2, v2["cw"][i])), invIw) for i in range(4))
 
                 if self.depth_base and self.depth_write:
                     self.store_depth(self.depth_base + (py * self.fb_w + px) * 4, depth)

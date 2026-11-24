@@ -1,8 +1,8 @@
 # SimpleGPU
 
-一个自顶向下、文档驱动的简单级 GPU:从指令集、命令处理器、着色器核,一路到 2D 引擎、矩阵引擎与共享 AXI4 内存子系统;带两套可运行的参考模型(RTL 仿真 + C++ 全系统模拟器)、一套自定义着色语言的编译器,以及覆盖"正例 + 错误路径"的回归测试。
+一个自顶向下、文档驱动的简单级 GPU:从指令集、命令处理器、着色器核,一路到 2D 引擎、3D 引擎、矩阵引擎与共享 AXI4 内存子系统;带两套可运行的参考模型(RTL 仿真 + C++ 全系统模拟器)、一套自定义着色语言的编译器,以及覆盖"正例 + 错误路径"的回归测试。
 
-**从这里开始读**:想写内核 → [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D 图形 → [2D 引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
+**从这里开始读**:想写内核 → [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D/3D 图形 → [图形引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
 
 ## 1. 系统一览
 
@@ -11,7 +11,8 @@
                           │  AXI4-Lite(MMIO)
                     ┌─────▼──────┐
    命令环 / 信号量  │     CP      │──engine_cmd──► 2D 引擎(填充/位块/三角形/混合)
-   常量区 / 镜像    │ 命令处理器  │──engine_cmd──► 矩阵引擎(16×16 INT8 脉动阵列)
+   常量区 / 镜像    │ 命令处理器  │──engine_cmd──► 3D 引擎(透视/深度/透视校正, 模型)
+                    │             │──engine_cmd──► 矩阵引擎(16×16 INT8 脉动阵列)
                     └──┬──────┬──┘
                 sm_launch│      │dma
                     ┌───▼─┐  ┌─▼───┐        ┌──────────────┐
@@ -28,7 +29,8 @@
 | SIMT 栈 | 每 warp 8 级,帧含 fall_pc / mask_pending |
 | 存储 | 每 SM:指令 SRAM **2×16KB 双 bank**(每 bank 4096 条,由 CP 预加载/可预加载下一个 kernel)+ 共享 SRAM 16KB(8 bank) |
 | 命令处理器 | 环形命令队列、256 个信号量、内建 MMIO 从口;21 态 FSM,阻塞式顺序执行 |
-| 2D 引擎 | 5 条命令(填充 / 位块传送 / 三角形光栅化 / 设寄存器 / 冲刷);填充 1 像素/拍 |
+| 2D 引擎 | 5 条命令(填充 / 位块传送 / 三角形光栅化 / 设寄存器 / 冲刷);C++/Python 模型已实现,RTL 未实现 |
+| 3D 引擎(模型) | 3 条命令(设寄存器 / 清屏 / 绘制);齐次顶点、透视除法、深度、透视校正;FP32 确定性插值;仅模拟器 |
 | 矩阵引擎 | 16×16 INT8 GEMM;命令 `0x18`,完成与错误状态在 CP MMIO |
 
 ## 2. 快速开始
@@ -82,7 +84,7 @@ make -C sim/run-sim check     # 依次跑 clear / gouraud / matmul / anim 并与
 | `hw/rtl/cp/` | CP:命令译码、寄存器、AXI4-Lite 从口、CRC、21 态 FSM;`cp.md` 是设计说明 |
 | `hw/rtl/mem/` | 指令/共享 SRAM、行读写 + 写合并、区域解码、AXI 仲裁、CP 访存适配、性能计数 |
 | `hw/rtl/fpu/` | FPU(译码、FMA、除法、格式转换、仲裁) |
-| `sim/simulator/` | C++ 全系统模拟器:参考模型(`src/`、`shader/`、`2D-engine/`)、内核校验、demo、调试器 |
+| `sim/simulator/` | C++ 全系统模拟器:参考模型(`src/`、`shader/`、`2D-engine/`、`3D-engine/`)、内核校验、demo、调试器 |
 | `sim/run-sim/` | RTL 全系统仿真:Verilator 测试台把 CP + 2×SM + 内存子系统连起来跑 `sw/kernels/*.S` |
 | `sw/` | 汇编器 `assembly.py`、sg 语言编译器 `compiler.py`、内核 `kernels/*.S`、demo `demo/`、语言手册 `grammer.md` |
 | `tb/` | cocotb 测试平台:23 个 DUT 配置、135 个用例;默认 `make test` 跑 11 个关键 DUT,`make test-all` 跑全部;`README.md` 是测试指南 |
@@ -93,13 +95,13 @@ make -C sim/run-sim check     # 依次跑 clear / gouraud / matmul / anim 并与
 |---|---|
 | 写 shader 内核 | [`docs/ISA.md`](docs/ISA.md)(§2 执行模型、§4 指令格式、§5 指令参考、§7 内核示例、附录 A 汇编语法) |
 | 写 host 驱动 / 管理 CP | [`docs/CMDS.md`](docs/CMDS.md)(§2 队列、§3 命令表、§6 命令格式、§7 MMIO、§8 错误码、§10 同步) |
-| 用 2D 引擎画图 | [`docs/GFX.md`](docs/GFX.md)(§2 格式、§3 寄存器、§4 命令编码、§5 光栅化、§6 混合) |
+| 用 2D/3D 引擎画图 | [`docs/GFX.md`](docs/GFX.md)(§2 格式、§3 寄存器、§4 命令编码、§5 光栅化、§6 混合、§10 3D 引擎) |
 | 用 sg 语言写内核 | [`sw/grammer.md`](sw/grammer.md) |
 | 实现/修改 RTL | [`docs/SPEC.md`](docs/SPEC.md)(§2 地址归属、§3 信号级接口)、[`hw/rtl/cp/cp.md`](hw/rtl/cp/cp.md)、[`hw/rtl/fpu/README.md`](hw/rtl/fpu/README.md)、[`tb/README.md`](tb/README.md) |
 | 让整颗 GPU 跑起一个内核 | [`sim/run-sim/README.md`](sim/run-sim/README.md)(系统拓扑、测试台参数、命令流契约) |
 | 查"为什么这么设计" | [`docs/HISTORY.md`](docs/HISTORY.md)(ADR、被否决的方案、跨文档冲突) |
 
-权威归属:地址空间与接口契约归 SPEC;命令编码与 MMIO 归 CMDS;指令语义归 ISA;2D 参数/寄存器/光栅化规则归 GFX。同一事实只在一处定义,其余引用(见 [SPEC §5](docs/SPEC.md#5-与其它文档的关系权威归属))。
+权威归属:地址空间与接口契约归 SPEC;命令编码与 MMIO 归 CMDS;指令语义归 ISA;2D/3D 参数/寄存器/光栅化规则归 GFX。同一事实只在一处定义,其余引用(见 [SPEC §5](docs/SPEC.md#5-与其它文档的关系权威归属))。
 
 ## 5. 当前状态
 
@@ -110,7 +112,8 @@ make -C sim/run-sim check     # 依次跑 clear / gouraud / matmul / anim 并与
 - FPU:5 个 DUT、30 个用例,Finite/NaN/Subnormal/五种舍入模式全覆盖;C++ 参考模型 `make test` 全绿(95 项)。
 - CP:全部命令、MMIO 寄存器、错误码与复位语义实现;15 个 cocotb 用例覆盖正例与错误路径,`--werror` 零 lint 警告。
 - 内存子系统:共享内存(bank 并行 + 冲突计费)、合并器、写合并缓冲、行读写、区域解码、3 主 AXI 仲裁、性能计数器都有独立用例。
-- 2D 引擎:填充 / 位块传送 / 三角形光栅化 / 混合,与 Python 参考模型逐像素对拍;`car` demo 两种画法逐位可比。
+- 2D 引擎:填充 / 位块传送 / 三角形光栅化 / 混合,与 Python 参考模型逐像素对拍;`car` demo 两种画法逐位可比;RTL 未实现。
+- 3D 引擎(模型):透视除法/视口/背面剔除/深度/透视校正;FP32 确定性插值,C++ 与 Python 两个模型逐像素、逐深度值对拍;`cube`/`pyramid`/`blocks`/`split` demo 全覆盖;RTL 未实现。
 
 **已知限制**(详细后果见 [ISA §10](docs/ISA.md#10-已知限制与扩展路线))
 
@@ -118,6 +121,7 @@ make -C sim/run-sim check     # 依次跑 clear / gouraud / matmul / anim 并与
 - 每 kernel ≤ 8 warp(用 barrier 时 ≤ 4 且必须同 SM);SIMT 栈深 8;指令 SRAM 4096 条。
 - CP 为阻塞式顺序执行:同一时刻只有一条命令在飞,多个引擎不能并发;长命令流(数百条)无回归覆盖。
 - 矩阵引擎与 GEMM 命令已完成编码与完成语义,引擎 PE 阵列规模与 tile 深度仍在选型。
+- 3D:无近平面裁剪(`w<=0` 整块丢弃)、无纹理/uv、无三角形带/索引、无 MSAA;3D 的 RTL 尚未实现;当前覆盖用 bbox(span 已在 GFX §5.6 定义,尚未启用)。
 
 ## 6. 约定
 

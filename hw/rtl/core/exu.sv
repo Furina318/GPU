@@ -53,8 +53,11 @@ module exu import core_pkg::*; #(
     input  wire                     mem_err     ,
     input  wire [3:0]               mem_err_code,
 
-    // ---- FPU(每 SM 一个, 由 core 仲裁; 本 warp 同一时刻最多一条 op 在飞) ----
+    // ---- FPU(每 SM 一个, 由 core 仲裁) ----
+    // P0-1: warp 内 8 个 lane 连续发射, 不再逐 lane 等结果。每条 op 带 lane 号,
+    // 结果由 core 按 tag 路由回来, 这里按 lane 累积到 wb_acc。
     output logic                    fpu_req     ,
+    output logic [$clog2(LANES)-1:0] fpu_lane   ,
     output logic [6:0]              fpu_op      ,
     output logic [2:0]              fpu_rm      ,
     output logic [31:0]             fpu_src1    ,
@@ -62,6 +65,7 @@ module exu import core_pkg::*; #(
     output logic [31:0]             fpu_src3    ,
     input  wire                     fpu_ready   ,
     input  wire                     fpu_rsp_valid,
+    input  wire [$clog2(LANES)-1:0]  fpu_rsp_lane,
     input  wire [31:0]              fpu_result  ,
 
     // ---- 错误(本 warp 的第一处, core 汇总) ----
@@ -129,27 +133,30 @@ module exu import core_pkg::*; #(
 
     exu_state_t st;
 
-    logic [LW-1:0]  lane_q;          // MDU 串行: 当前 lane
+    logic [LW-1:0]  lane_q;          // 当前要发射的 lane(FPU/MDU 共用)
     logic [31:0]    pc_q, inst_q;
     /* verilator lint_off UNUSEDSIGNAL */
     dec_info_t      dec_q;
     /* verilator lint_on UNUSEDSIGNAL */
     logic [LANES-1:0]       mask_q;
     logic [LANES-1:0][31:0] rs1_q, rs2_q;
+    logic [LANES-1:0]       issued_mask;   // 已发射、结果还没回来
     logic [LANES-1:0]       wb_acc_done;
-    logic [LANES-1:0][31:0] wb_acc;  // 多拍指令累积写回数据
+    logic [LANES-1:0][31:0] wb_acc;        // 多拍指令累积写回数据
 
     assign ex_ready = (st == E_IDLE);
     assign exu_busy = (st != E_IDLE);
 
     logic lsu_started;
-    logic mdu_started;               // 已把一条 op 送进 MDU, 正在等结果
-    logic fpu_started;               // 已把一条 op 送进 FPU, 正在等结果
     logic [LANES-1:0][31:0] rs3_q;
     logic [LANES-1:0] lane_todo;
+    logic [LANES-1:0] issue_todo;
 
-    // FPU 是标量单元 ⇒ 逐 lane 串行, 和 MDU 一样
-    assign fpu_req  = (st == E_FPU) && lane_todo[lane_q] && !fpu_started;
+    // P0-1: FPU 是每 SM 一个的流水单元。这里一次性把该 warp 所有活跃 lane
+    // 连续发进去(能被 fpu_ready 接多少就发多少), 每个 op 带 lane 号; 结果按
+    // lane 回填到 wb_acc, 全部到齐才写回。不再"发一个 lane 等一个结果"。
+    assign fpu_req  = (st == E_FPU) && issue_todo[lane_q];
+    assign fpu_lane = lane_q;
     assign fpu_op   = dec_q.fpu_op;
     assign fpu_rm   = dec_q.frm;
     assign fpu_src1 = rs1_q[lane_q];
@@ -157,12 +164,14 @@ module exu import core_pkg::*; #(
     assign fpu_src3 = rs3_q[lane_q];
     assign mem_en = (st == E_LSU) && !lsu_started;
 
-    assign lane_todo = mask_q & ~wb_acc_done;
+    assign lane_todo  = mask_q & ~wb_acc_done;
+    assign issue_todo = mask_q & ~issued_mask;
 
-    // ---------------- MDU 串行 ----------------
+    // ---------------- MDU: 连续发射 + tag 回填 ----------------
     logic        mdu_en, mdu_ack;
     logic        mdu_ready, mdu_done;
     logic [31:0] mdu_src1, mdu_src2, mdu_result;
+    logic [LW-1:0] mdu_done_tag;
     /* verilator lint_off UNUSEDSIGNAL */
     // mdu 的完成现场
     logic [4:0]  mdu_rd_done;
@@ -170,7 +179,7 @@ module exu import core_pkg::*; #(
     logic [31:0] mdu_pc_done, mdu_inst_done;
     /* verilator lint_on UNUSEDSIGNAL */
 
-    mdu u_mdu (
+    mdu #(.TAG_W(LW)) u_mdu (
         .clk            (clk            ),
         .rst            (rst            ),
         .mdu_en         (mdu_en         ),
@@ -181,6 +190,7 @@ module exu import core_pkg::*; #(
         .mdu_gpr_we     (dec_q.wr_gpr   ),
         .mdu_pc         (pc_q           ),
         .mdu_inst       (inst_q         ),
+        .mdu_tag        (lane_q         ),
         .mdu_ready      (mdu_ready      ),
         .mdu_done       (mdu_done       ),
         .mdu_result     (mdu_result     ),
@@ -188,30 +198,31 @@ module exu import core_pkg::*; #(
         .mdu_done_gpr_we(mdu_gpr_we_done),
         .mdu_done_pc    (mdu_pc_done    ),
         .mdu_done_inst  (mdu_inst_done  ),
+        .mdu_done_tag   (mdu_done_tag   ),
         .mdu_done_ack   (mdu_ack        )
     );
 
     assign mdu_src1 = rs1_q[lane_q];
     assign mdu_src2 = rs2_q[lane_q];
-    // mdu 是流水单元(ready 高位常有效): 同一 lane 只能发起一次, 用 mdu_started 记住,
-    // 否则每个周期都会重复发同一条 op, 拍完的结果按"当前 lane_q"错位回填。
-    assign mdu_en   = (st == E_MDU) && lane_todo[lane_q] && !mdu_started;
-    assign mdu_ack  = (st == E_MDU) && mdu_started && mdu_done;
+    // MDU 也是流水单元: 只要 ready, 就继续发下一个 lane; 结果带 tag 回来,
+    // 按 tag 回填, 不依赖"当前 lane_q"(除法早结束会让完成顺序与发射顺序不同)。
+    assign mdu_en   = (st == E_MDU) && issue_todo[lane_q] && mdu_ready;
+    assign mdu_ack  = (st == E_MDU) && mdu_done;
 
-    // 下一个要处理的 lane(只在需要写的 lane 上走)
-    function automatic logic [LW-1:0] next_lane(input logic [LW-1:0] cur,
-                                                input logic [LANES-1:0] todo);
+    // 最低的待处理 lane
+    function automatic logic [LW-1:0] first_lane(input logic [LANES-1:0] todo);
         logic found;
         int   k;
         begin
-            found     = 1'b0;
-            next_lane = cur;
-            for (k = 1; k <= LANES; k = k + 1) begin
-                if (!found && todo[(int'(cur) + k) % LANES]) begin
-                    next_lane = LW'((int'(cur) + k) % LANES);
-                    found     = 1'b1;
+            found      = 1'b0;
+            first_lane = '0;
+            for (k = LANES - 1; k >= 0; k = k - 1) begin
+                if (todo[k]) begin
+                    first_lane = LW'(k);
+                    found      = 1'b1;
                 end
             end
+            if (!found) first_lane = '0;
         end
     endfunction
 
@@ -252,6 +263,7 @@ module exu import core_pkg::*; #(
             rs2_q        <= '0;
             wb_acc       <= '0;
             wb_acc_done  <= '0;
+            issued_mask  <= '0;
             wb_valid     <= 1'b0;
             wb_gpr_we    <= 1'b0;
             wb_gpr_addr  <= '0;
@@ -263,8 +275,6 @@ module exu import core_pkg::*; #(
             exu_err      <= 1'b0;
             exu_err_code <= 4'd0;
             lsu_started  <= 1'b0;
-            mdu_started  <= 1'b0;
-            fpu_started  <= 1'b0;
             rs3_q        <= '0;
         end else begin
             wb_valid <= 1'b0;
@@ -282,7 +292,8 @@ module exu import core_pkg::*; #(
                         rs3_q       <= rs3_data;
                         wb_acc      <= '0;
                         wb_acc_done <= '0;
-                        lane_q      <= '0;
+                        issued_mask <= '0;
+                        lane_q      <= first_lane(eff_mask);
 
                         if (dec.ill_code != ILL_NONE) begin
                             exu_err      <= 1'b1;
@@ -298,11 +309,9 @@ module exu import core_pkg::*; #(
                             mem_lane_wdata  <= rs2_data;
                             st              <= E_LSU;
                         end else if (dec.fpu_en) begin
-                            fpu_started <= 1'b0;
-                            st          <= E_FPU;
+                            st <= E_FPU;
                         end else if (dec.mdu_en || dec.imad_en) begin
-                            mdu_started <= 1'b0;
-                            st          <= E_MDU;
+                            st <= E_MDU;
                         end else begin
                             // 单拍: ALU / setp / tmov / wmov / 分支 / nop
                             if (dec.is_branch) br_valid <= 1'b1;
@@ -338,47 +347,39 @@ module exu import core_pkg::*; #(
                 end
 
                 E_MDU: begin
-                    // 逐个 lane 算: mdu 是单 lane 单元(但内部流水, 可背靠背发起)。
-                    // 做完最后一个 lane 还要再等一拍, 因为 wb_acc 是非阻塞赋值 ——
-                    // 当拍取不到刚算完的那个 lane 的结果。
-                    if (!mdu_started && (lane_todo == '0)) begin
-                        st <= E_WB;                     // 没有要写的 lane
-                    end else if (!mdu_started) begin
-                        if (!lane_todo[lane_q]) lane_q <= next_lane(lane_q, lane_todo);
-                        else if (mdu_en && mdu_ready) mdu_started <= 1'b1;
-                    end else if (mdu_done) begin
-                        mdu_started <= 1'b0;
-                        wb_acc[lane_q]      <= dec_q.imad_en ? (mdu_result + rs3_q[lane_q])
-                                                             : mdu_result;
-                        wb_acc_done[lane_q] <= 1'b1;
-                        if (|(mask_q & ~wb_acc_done & ~({{(LANES-1){1'b0}}, 1'b1} << lane_q))) begin
-                            lane_q <= next_lane(lane_q, mask_q & ~wb_acc_done);
-                        end else begin
-                            st <= E_WB;
-                        end
+                    // 连续发射: 只要 mdu_ready 就发下一个 lane。MDU 内部是流水
+                    // (乘法 2 级 / 除法 32 级迭代), 背靠背发射能把它的吞吐用满。
+                    // 结果带 tag 回来, 除法早结束也不会错位。
+                    if (mdu_en) begin
+                        issued_mask[lane_q] <= 1'b1;
+                        lane_q <= first_lane(issue_todo &
+                                             ~({{(LANES-1){1'b0}}, 1'b1} << lane_q));
                     end
+                    if (mdu_ack) begin
+                        wb_acc[mdu_done_tag] <= dec_q.imad_en
+                            ? (mdu_result + rs3_q[mdu_done_tag]) : mdu_result;
+                        wb_acc_done[mdu_done_tag] <= 1'b1;
+                    end
+                    // 所有 lane 都已发射且结果都已回填 ⇒ 写回
+                    if ((issue_todo == '0) && (lane_todo == '0)) st <= E_WB;
                 end
 
                 E_FPU: begin
-                    // 逐 lane 串行; 一个 lane 的 op 送进 FPU 后要等它回来
-                    if (!fpu_started && (lane_todo == '0)) begin
-                        st <= E_WB;                     // 没有要写的 lane
-                    end else if (!fpu_started) begin
-                        if (!lane_todo[lane_q]) lane_q <= next_lane(lane_q, lane_todo);
-                        else if (fpu_req && fpu_ready) fpu_started <= 1'b1;
-                    end else if (fpu_rsp_valid) begin
-                        fpu_started         <= 1'b0;
-                        wb_acc[lane_q]      <= fpu_result;
-                        wb_acc_done[lane_q] <= 1'b1;
-                        if (|(mask_q & ~wb_acc_done & ~({{(LANES-1){1'b0}}, 1'b1} << lane_q))) begin
-                            lane_q <= next_lane(lane_q, mask_q & ~wb_acc_done);
-                        end else begin
-                            st <= E_WB;
-                        end
+                    // 连续发射: 每个 lane 一个 op, 带 lane 号; FPU 流水能接多少
+                    // 就发多少。结果按 fpu_rsp_lane 回填, 全部到齐才写回。
+                    if (fpu_req && fpu_ready) begin
+                        issued_mask[lane_q] <= 1'b1;
+                        lane_q <= first_lane(issue_todo &
+                                             ~({{(LANES-1){1'b0}}, 1'b1} << lane_q));
                     end
+                    if (fpu_rsp_valid) begin
+                        wb_acc[fpu_rsp_lane]      <= fpu_result;
+                        wb_acc_done[fpu_rsp_lane] <= 1'b1;
+                    end
+                    if ((issue_todo == '0) && (lane_todo == '0)) st <= E_WB;
                 end
 
-                // MDU 与 FPU 扫完所有 lane 后共用同一个写回拍:
+                // MDU 与 FPU 连续发射完、结果到齐后共用同一个写回拍:
                 // 目标寄存器与写使能都取自指令自身(dec_q), 不依赖单元的完成队列。
                 E_WB: begin
                     wb_valid    <= 1'b1;

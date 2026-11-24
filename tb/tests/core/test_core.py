@@ -26,6 +26,8 @@ def fresh(dut):
     dut.launch_warps.value = 1
     dut.launch_flags.value = 0
     dut.sram_load_en.value = 0
+    dut.sram_load_bank.value = 0
+    dut.fetch_bank.value = 0
     dut.sram_load_addr.value = 0
     dut.sram_load_data.value = 0
     dut.sram_load_last.value = 0
@@ -127,7 +129,12 @@ class GMem:
         dummy = 0
 
 
+#: 最近一次 run_kernel 的拍数(给性能用例用; 不改变既有调用签名)。
+LAST_CYCLES = 0
+
+
 async def run_kernel(dut, src, num_warps=1, max_cycles=20000, gmem=None):
+    global LAST_CYCLES
     img = assemble(src).image()
     entry = int.from_bytes(img[4:8], "little")          # 头 word1 = 入口偏移
     await load_image(dut, img)
@@ -139,11 +146,14 @@ async def run_kernel(dut, src, num_warps=1, max_cycles=20000, gmem=None):
     await RisingEdge(dut.clk)
     await FallingEdge(dut.clk)
     dut.launch.value = 0
+    cycles = 0
     for _ in range(max_cycles):
         await RisingEdge(dut.clk)
         await FallingEdge(dut.clk)
+        cycles += 1
         if int(dut.sm_done.value) or int(dut.sm_error.value) != 0:
             break
+    LAST_CYCLES = cycles
     server.kill()
     dut.gmem_rsp_valid.value = 0
     await Timer(1, "ns")
@@ -731,4 +741,83 @@ async def test_masked_lane0_fpu_mdu(dut):
             want = i * i if (i % 8) != 0 else sentinel
             sb.check_int(g.peek(base + 4 * i), want,
                          f"{num_warps} warp: lane{i}")
+    sb.report()
+
+
+@cocotb.test()
+async def test_mdu_per_lane_tags(dut):
+    """MDU 连续发射: 8 lane 的 divu/mul/imad 必须各回各的 lane。
+
+    这组除数的迭代次数不同(1 是 2 的幂, 7 要走满 32 级), 完成顺序与发射顺序
+    不一致; 结果靠 tag 回填, 不能假设"第 N 个回来的就是第 N 个 lane"。
+    """
+    sb = Scoreboard("core-mdu-tags")
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    g = GMem()
+    base = 0x1000_2000
+    src = """
+        lui   r10, 0x10002
+        tmov  r1, tid
+        addi  r2, r1, 1
+        addi  r3, r0, 250
+        slli  r3, r3, 2
+        divu  r4, r3, r2
+        mul   r5, r2, r2
+        imad  r6, r2, r2, r1
+        slli  r7, r1, 2
+        add   r8, r10, r7
+        st.g  0x00(r8), r4
+        st.g  0x20(r8), r5
+        st.g  0x40(r8), r6
+        exit
+    """
+    done, err, _pc = await run_kernel(dut, src, num_warps=1, gmem=g,
+                                     max_cycles=20000)
+    sb.check_int(done, 1, "sm_done")
+    sb.check_int(err, 0, "sm_error")
+    for lane in range(LANES):
+        d = lane + 1
+        sb.check_int(g.peek(base + 0x00 + 4 * lane), 1000 // d, f"divu lane{lane}")
+        sb.check_int(g.peek(base + 0x20 + 4 * lane), d * d, f"mul lane{lane}")
+        sb.check_int(g.peek(base + 0x40 + 4 * lane), d * d + lane, f"imad lane{lane}")
+    sb.report()
+
+
+@cocotb.test()
+async def test_fp_issue_cycle_budget(dut):
+    """P0-1 性能守卫: FP 指令的边际拍数 < 50。
+
+    度量 8 条 vs 32 条 fadd 的斜率, 扣掉固定启动开销。逐 lane 等结果的旧实现
+    约 78 拍/条; 8 lane 连续发射后约 38 拍/条。这个上界是通用的: 它只约束
+    "不要把 FPU 改回逐 lane 串行", 不绑定某个具体内核。
+    """
+    sb = Scoreboard("core-fp-cycle")
+
+    def fp_src(n: int) -> str:
+        return "        fadd r1, r1, r1\n" * n + "        exit\n"
+
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    done, err, _pc = await run_kernel(dut, fp_src(8), num_warps=1,
+                                     max_cycles=20000)
+    c8 = LAST_CYCLES
+    sb.check_int(done, 1, "8 条: sm_done")
+    sb.check_int(err, 0, "8 条: sm_error")
+
+    # 第二次测量只复位, 不再启动第二个时钟(fresh() 会再起一个 Clock)。
+    dut.rst.value = 1
+    await tick(dut, 3)
+    dut.rst.value = 0
+    done, err, _pc = await run_kernel(dut, fp_src(32), num_warps=1,
+                                     max_cycles=20000)
+    c32 = LAST_CYCLES
+    sb.check_int(done, 1, "32 条: sm_done")
+    sb.check_int(err, 0, "32 条: sm_error")
+
+    per = (c32 - c8) / 24.0
+    dut._log.info(f"FP 边际拍数: {per:.1f} 拍/条 (8 条={c8}, 32 条={c32})")
+    sb.check_int(int(per < 50), 1, f"FP 边际拍数 {per:.1f}/条 应 < 50")
     sb.report()

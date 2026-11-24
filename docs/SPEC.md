@@ -54,7 +54,7 @@
 | **host 接口** | MMIO 寄存器表 + 命令环 + 信号量区 | `CMDS.md` §2/§7/§10 | 同上 |
 
 **规模(定值,来自 `ISA.md` §2.2/§3.2)**:2 SM × 4 warp × 8 lane = 最多 64 线程;
-指令 SRAM 16KB/SM(4096 条,**无 icache**);共享内存 16KB/SM(每 SM 私有);
+指令 SRAM **2×16KB/SM**(双 bank,每 bank 4096 条,**无 icache**;一 bank 运行、另一 bank 可预加载);共享内存 16KB/SM(每 SM 私有);
 SIMT 栈 8 深/warp(12B/帧,96B/warp)。
 
 **参考模型的代码布局**(与模块一一对应,见 `sim/simulator/README.md` §4):
@@ -104,13 +104,13 @@ SIMT 栈 8 深/warp(12B/帧,96B/warp)。
 | in/out | `dma_req/rsp` | AXI4 | **全局内存**一侧:命令环读取、镜像加载、`READ_REG` 落地写、`PARAMS`/`SIGNAL`/信号量 |
 | out | `sm_launch[1:0]` | `{pc[32], num_warps[4], flags[4], valid}` | 分发 LAUNCH(放置规则见 `CMDS.md` §4.2);SM 顶层再翻译成每个 warp 的 `{launch, launch_pc, launch_warp}`(`launch_warp` = 启动时的 lane 掩码,典型全 1) |
 | in | `sm_done[1:0]` / `sm_error[1:0]` / `sm_fault_pc[1:0]` | 1 / 4 / 32 | 完成与错误(ISA §2.5/§2.6);这三个**归 SM 所有**,CP 只转发到 MMIO 读口(契约 6) |
-| out/in | `sram_load[1:0]` | `{load_en, load_addr[13], load_data[32], load_last}` / `{load_done, err_ovf}` | `LOAD_KERNEL` 写指令 SRAM;**端口以 `hw/rtl/mem/instr_mem.sv` 为准**:13 bit **字**地址、`load_last` 定序、下一拍 `load_done` 脉冲、越界 `err_ovf` 粘滞 |
+| out/in | `sram_load[1:0]` | `{load_en, load_bank, load_addr[13], load_data[32], load_last}` / `{load_done, err_ovf}` | `LOAD_KERNEL` 写指令 SRAM;**端口以 `hw/rtl/mem/instr_mem.sv` 为准**:13 bit **字**地址、`load_last` 定序、下一拍 `load_done` 脉冲、越界 `err_ovf` 粘滞 |
 | out/in | `engine_cmd` / `engine_rsp` | `{valid, engine[1:0], opcode[7:0], len[15:0]}` + payload 流 `{wdata[32], wvalid, wlast}` / `{ready, status[2:0], error[7:0]}` | 转交 2D/GEMM 命令;`status` = `{ERROR, DONE, BUSY}`(CMDS §7/GFX §7.2),`error` = `2D_ERROR`/`GEMM_ERROR` 的码字 |
 | out | `irq` | 1 | `IRQ_STATUS & IRQ_ENABLE` |
 
 **契约**:
 1. `LOAD_KERNEL` 只在 CP `IDLE` 且队列为空时执行(镜像在取指脚下,不支持原地改)。
-2. LAUNCH 之后 CP 阻塞到"涉及的 SM 全部 `SM_DONE=1` 且 `SM_ERROR==0`"才处理下一条命令(`CMDS.md` §4.3);
+2. LAUNCH 默认阻塞到"涉及的 SM 全部 `SM_DONE=1` 且 `SM_ERROR==0`"才处理下一条命令;带 `cmd_flags[2]=ASYNC_LAUNCH` 时改为非阻塞,完成监视器在 `SM_DONE` 时补信号量/IRQ,`WAIT`/`PARAMS`/下一次 `LAUNCH`/`FENCE` 仍等 kernel 空闲,`LOAD_KERNEL` 可写非活跃 I-SRAM bank(`CMDS.md` §4.3);
    `SM_DONE` 由 CP 在**分发时**清(warp 侧只读),否则第二个 kernel 会看到残留的 `SM_DONE=1` 而立刻"完成"。
 3. 依赖:`wait_id` 在分发前等 `SEM[id]`;`signal_id` 在完成后 `SEM[id] += 1`;超过 `TIMEOUT_CYCLES` ⇒ `TIMEOUT`。
 4. 任一 SM 出错 ⇒ `CP_ERROR = SM_FAULT`,不写信号量、不执行依赖它的命令(ISA §2.5)。
@@ -133,7 +133,8 @@ SIMT 栈 8 深/warp(12B/帧,96B/warp)。
 | in | `launch` | `{pc[32], num_warps[4], flags[4]}` | 来自 CP;`flags` 已与镜像头交叉核对 |
 | out | `imem_req` | `{pc[32], valid}` | 每周期最多 1 次取指;`valid` 限定"这一拍要读";SM 内部接 `mem/instr_mem.sv` 的取指口(取 `pc[13:2]` 当字地址) |
 | in | `imem_rsp` | `{inst[32], valid}` | 指令 SRAM(预加载,无 icache);`valid` 比 `req` 晚 1 拍。SM 内部 4 个 warp 共用这一个口:轮转仲裁、同拍同 PC 共读一次(ISA §8) |
-| in | `imem_load` | 见 §3.1 的 `sram_load` | `LOAD_KERNEL` 的预加载口(来自 CP),端口定义以 `mem/instr_mem.sv` 为准 |
+| in | `imem_load` | 见 §3.1 的 `sram_load`(含 `load_bank`) | `LOAD_KERNEL` 的预加载口(来自 CP),写非活跃 bank;端口定义以 `mem/instr_mem.sv` 为准 |
+| in | `fetch_bank` | 1 | CP 的 `active_bank`;`launch` 那一拍随 `loaded_bank` 切换 |
 | out | `dmem_req` | `{op[1], addr[32], wdata[32][8], mask[8]}` | 全局访存(8 lane 合并后的请求) |
 | in | `dmem_rsp` | `{rdata[32][8], err}` | 合并读回;`err` 含对齐/越界 |
 | out | `done` / `error[4]` / `fault_pc[32]` | 1 / 4 / 32 | `warp_alive == 0` 与错误码(CMDS §8.2) |
@@ -166,7 +167,7 @@ SIMT 栈 8 深/warp(12B/帧,96B/warp)。
 |---|---|---|
 | in | `master_req/rsp`(多主) | CP 的 DMA + 2 个 SM 的访存 + 各引擎,仲裁后走 AXI4 主口 |
 | — | 写合并缓冲 | 每 SM 一个(8 项 × 32B 行):`st.g` 先入缓冲、按行按字合并;写引擎空闲时按行写出,`exit`/`bar.sync` 等它排空且写通路回空闲才算可见。正在交给写引擎的那一项不再接受合并 |
-| — | 共享内存 / 指令 SRAM | 每 SM 各 16KB,物理上 SM 私有(文件在 `hw/rtl/mem/`,由 SM 顶层实例化) |
+| — | 共享内存 / 指令 SRAM | 共享内存 16KB/SM;指令 SRAM 2×16KB/SM(双 bank),物理上 SM 私有(文件在 `hw/rtl/mem/`,由 SM 顶层实例化) |
 
 **契约**:
 1. **MMIO 从口不在这里**:4KB 的 MMIO 窗口由 **CP** 拥有(`cp` 的 AXI4-Lite 从口 + 寄存器文件,§3.1);
@@ -243,7 +244,7 @@ RTL 综合后要回来标定 `ISA.md` §8.1 的目标值。
 | 1 | 2D 引擎的纹理路径(`TEX_*` 寄存器、带 uv 的顶点)与 `0x15–0x17` 三条保留命令 | v1 实现五条命令 + RGBA8888/RGB565,不含纹理;保留 opcode 报 `BAD_PARAM` | `GFX.md` v2 |
 | 2 | **帧缓冲尺寸/格式** | 已关闭:`FB_WIDTH/HEIGHT/STRIDE/FORMAT` 是 2D 引擎寄存器,经 `2D_SET_REG` 写(`GFX.md` §3);`FB_BASE` 在 `CMDS.md` §7 | — |
 | 3 | GEMM 的 `REQUANT`/FP16、`word13..15` 用途、引擎计数器 | 未实现时报 `CMD_ERROR` | 矩阵引擎实现 |
-| 4 | 多 kernel 并发:参数块基址 + 指令 SRAM 槽位 | 一次一个 kernel;常量区只能被一个内核占用 | ISA 扩展 |
+| 4 | 多 kernel 并发:参数块基址 + 指令 SRAM 槽位 | 指令 SRAM 已有 2 个 bank,可预加载下一个 kernel;同一时刻仍只有一个 active kernel,常量区只被一个内核占用 | ISA 扩展 |
 | 5 | byte/half 访存与打包(纹理/量化的前提) | 只支持 32b 字对齐 | `ISA.md` §10 |
 | 6 | ballot/vote(active mask → 寄存器) | 用逐 lane 迭代与谓词绕开 | `ISA.md` §10 |
 | 7 | 中断的消费方式(轮询 vs 物理中断线) | `IRQ_STATUS`/`IRQ_ENABLE` 轮询 | 平台 |

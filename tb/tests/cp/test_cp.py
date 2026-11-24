@@ -628,3 +628,143 @@ async def test_bus_error_on_queue_read(dut):
             break
     sb.check_int(await E.axil_read(dut, E.MMIO_CP_ERROR), E.CPERR_BUS, "BUS_ERROR")
     sb.report()
+
+
+@cocotb.test()
+async def test_padded_launch_then_signal(dut):
+    """64B 对齐命令 + LAUNCH 后的 SIGNAL: 覆盖驱动的补齐契约与命令顺序。
+
+    驱动按 CMDS §2.1 把每条命令补齐到 64B（尾部是一条 NOP 命令）。这里把
+    SM 拉长到 50 拍，确认补齐后的 NOP/SIGNAL 仍按序执行、信号量正确。
+    """
+    sb = Scoreboard("padded")
+    tb = CpTb(dut)
+    await tb.bring_up()
+    tb.sm.run_cycles = 50
+    tb.q.pad = 64
+
+    raw = E.assemble_image("nested7.S")
+    f = E.image_fields(raw)
+    await tb.q.submit(_load_kernel_cmd(tb.mem, raw))
+    await tb.q.run()
+
+    sem = E.SEM_BASE + 2 * 4
+    await tb.q.submit(E.make_cmd(E.CMD_LAUNCH,
+                                 [f["entry"], 4, f["flags"]], signal_id=1))
+    await tb.q.submit(E.make_cmd(E.CMD_SIGNAL, [sem, 0x1234_5678]))
+    await tb.q.run()
+
+    sb.check_int(await E.axil_read(dut, E.MMIO_CP_ERROR), E.CPERR_NONE, "无 CP 错误")
+    sb.check_int(len(tb.sm.launches), 1, "一次 LAUNCH")
+    sb.check_int(tb.mem.peek(sem), 0x1234_5678, "LAUNCH 后的 SIGNAL 仍按序执行")
+    sb.check_int(tb.mem.peek(E.SEM_BASE + 1 * 4), 1, "LAUNCH 完成信号量")
+    sb.report()
+
+
+@cocotb.test()
+async def test_async_launch_preloads_next_bank(dut):
+    """异步 LAUNCH + 双 bank: A 在跑时把 B 装进非活跃 bank, WAIT 后再 LAUNCH B。
+
+    命令流: LOAD A → LAUNCH A(async) → LOAD B → WAIT(semA) → LAUNCH B → WAIT(semB)
+    B 的 LOAD_KERNEL 必须在 A 运行期间执行, 且落进 bank0(A 在 bank1)。
+    """
+    sb = Scoreboard("async-bank")
+    tb = CpTb(dut)
+    await tb.bring_up(sm_run=120)
+    tb.q.pad = 64
+
+    raw_a = E.assemble_image("nested7.S")
+    fa = E.image_fields(raw_a)
+    await tb.q.submit(_load_kernel_cmd(tb.mem, raw_a))
+    await tb.q.run()
+
+    sem_a = E.SEM_BASE + 1 * 4
+    sem_b = E.SEM_BASE + 2 * 4
+    raw_b = E.assemble_image(str(E.REPO / "sw" / "kernels" / "clear.S"))
+    fb = E.image_fields(raw_b)
+
+    # A: 异步 LAUNCH, 不等; 紧接着把 B 装进非活跃 bank; 然后 WAIT A 完成
+    await tb.q.submit(E.make_cmd(E.CMD_LAUNCH, [fa["entry"], 4, fa["flags"]],
+                                 signal_id=1, flags=1 << 2))
+    await tb.q.submit(_load_kernel_cmd(tb.mem, raw_b))
+    await tb.q.submit(E.make_cmd(E.CMD_WAIT, [sem_a, 1]))
+    # B: 等 A 完成后(WAIT 已保证), 从 bank0 启动
+    await tb.q.submit(E.make_cmd(E.CMD_LAUNCH, [fb["entry"], 1, fb["flags"]],
+                                 signal_id=2))
+    await tb.q.submit(E.make_cmd(E.CMD_WAIT, [sem_b, 1]))
+    await tb.q.run()
+
+    sb.check_int(await E.axil_read(dut, E.MMIO_CP_ERROR), E.CPERR_NONE, "无 CP 错误")
+    sb.check_int(tb.mem.peek(sem_a), 1, "A 的完成信号量")
+    sb.check_int(tb.mem.peek(sem_b), 1, "B 的完成信号量")
+    sb.check_int((await E.axil_read(dut, E.MMIO_IRQ_STATUS)) & 0x4, 0x4, "IRQ_LAUNCH_DONE")
+    sb.check_int(len(tb.sm.launches), 2, "两次 LAUNCH")
+    sb.check_int(tb.sm.launches[0][0], fa["entry"], "A 的 entry")
+    sb.check_int(tb.sm.launches[1][0], fb["entry"], "B 的 entry")
+    # bank1 = A, bank0 = B(第一个 LOAD 写非活跃 bank1, 第二个写 bank0)
+    sb.check_int(tb.sram.bank_words[1].get(fa["entry"] // 4, None),
+                 struct.unpack_from("<I", raw_a, fa["entry"])[0], "bank1 是 A")
+    sb.check_int(tb.sram.bank_words[0].get(fb["entry"] // 4, None),
+                 struct.unpack_from("<I", raw_b, fb["entry"])[0], "bank0 是 B")
+    sb.report()
+
+
+@cocotb.test()
+async def test_async_launch_sm_fault(dut):
+    """异步 LAUNCH 期间 SM 报错: 完成监视器必须置 CP_ERROR=SM_FAULT, 且不写信号量。"""
+    sb = Scoreboard("async-fault")
+    tb = CpTb(dut)
+    await tb.bring_up(sm_run=200)
+    tb.q.pad = 64
+
+    raw = E.assemble_image("nested7.S")
+    f = E.image_fields(raw)
+    await tb.q.submit(_load_kernel_cmd(tb.mem, raw))
+    await tb.q.run()
+
+    sem = E.SEM_BASE + 1 * 4
+    await tb.q.submit(E.make_cmd(E.CMD_LAUNCH, [f["entry"], 4, f["flags"]],
+                                 signal_id=1, flags=1 << 2))
+    await tb.q.doorbell()
+    for _ in range(30):
+        await RisingEdge(dut.clk)
+    tb.sm.error0 = 1
+
+    code = 0
+    for _ in range(300):
+        code = await E.axil_read(dut, E.MMIO_CP_ERROR)
+        if code != 0:
+            break
+        await RisingEdge(dut.clk)
+    sb.check_int(code, E.CPERR_SM_FAULT, "CP_ERROR = SM_FAULT")
+    sb.check_int(tb.mem.peek(sem), 0, "出错不写信号量")
+    sb.report()
+
+
+@cocotb.test()
+async def test_async_launch_timeout(dut):
+    """异步 LAUNCH 等不到 SM_DONE: 完成监视器超时 ⇒ CP_ERROR=TIMEOUT, 不写信号量。"""
+    sb = Scoreboard("async-timeout")
+    tb = CpTb(dut)
+    await tb.bring_up(timeout_cycles=20, sm_run=400)
+    tb.q.pad = 64
+
+    raw = E.assemble_image("nested7.S")
+    f = E.image_fields(raw)
+    await tb.q.submit(_load_kernel_cmd(tb.mem, raw))
+    await tb.q.run()
+
+    sem = E.SEM_BASE + 1 * 4
+    await tb.q.submit(E.make_cmd(E.CMD_LAUNCH, [f["entry"], 4, f["flags"]],
+                                 signal_id=1, flags=1 << 2))
+    await tb.q.doorbell()
+
+    code = 0
+    for _ in range(400):
+        code = await E.axil_read(dut, E.MMIO_CP_ERROR)
+        if code != 0:
+            break
+        await RisingEdge(dut.clk)
+    sb.check_int(code, E.CPERR_TIMEOUT, "CP_ERROR = TIMEOUT")
+    sb.check_int(tb.mem.peek(sem), 0, "超时不写信号量")
+    sb.report()

@@ -32,6 +32,8 @@ class Dut:
     toplevel: str
     sources: tuple[Path, ...]
     test_module: str
+    #: 默认 `make test` 是否运行它; 叶子模块的细节用例归到 `make test-all`.
+    essential: bool = True
     include_dirs: tuple[Path, ...] = ()
     parameters: dict[str, object] = field(default_factory=dict)
     #: Extra args for a specific simulator, keyed by simulator name.
@@ -57,6 +59,7 @@ DUTS: dict[str, Dut] = {
     # -- leaf blocks, purely combinational: cheapest place to start --------
     "fpu_decoder": Dut(
         name="fpu_decoder",
+        essential=False,
         toplevel="fpu_decoder",
         sources=(FPU_DIR / "fpu_decoder.v",),
         test_module="tests.fpu.test_fpu_decoder",
@@ -70,6 +73,7 @@ DUTS: dict[str, Dut] = {
     ),
     "fpu_arbiter": Dut(
         name="fpu_arbiter",
+        essential=False,
         toplevel="fpu_arbiter",
         sources=(FPU_DIR / "fpu_arbiter.v",),
         include_dirs=(FPU_DIR,),
@@ -88,6 +92,7 @@ DUTS: dict[str, Dut] = {
     #: The 5-port arbiter as instantiated inside `fpu` (same RTL, other config).
     "fpu_arbiter_5": Dut(
         name="fpu_arbiter_5",
+        essential=False,
         toplevel="fpu_arbiter",
         sources=(FPU_DIR / "fpu_arbiter.v",),
         include_dirs=(FPU_DIR,),
@@ -114,6 +119,7 @@ DUTS: dict[str, Dut] = {
     #: path is exercised on a deliberately tiny instance instead.
     "simt_stack_ovf": Dut(
         name="simt_stack_ovf",
+        essential=False,
         toplevel="simt_stack",
         sources=(CORE_DIR / "simt_stack.sv",),
         include_dirs=RTL_INCLUDES,
@@ -130,17 +136,19 @@ DUTS: dict[str, Dut] = {
     # -- memory ------------------------------------------------------------
     "instr_mem": Dut(
         name="instr_mem",
+        essential=False,
         toplevel="instr_mem",
         sources=(MEM_DIR / "instr_mem.sv",),
         include_dirs=RTL_INCLUDES,
-        test_module="tests.core.test_instr_mem",
+        test_module="tests.mem.test_instr_mem",
     ),
     "lsu_coalescer": Dut(
         name="lsu_coalescer",
+        essential=False,
         toplevel="lsu_coalescer",
         sources=(CORE_DIR / "lsu_coalescer.sv",),
         include_dirs=RTL_INCLUDES,
-        test_module="tests.core.test_lsu_coalescer",
+        test_module="tests.mem.test_lsu_coalescer",
     ),
     "global_mem": Dut(
         name="global_mem",
@@ -148,14 +156,15 @@ DUTS: dict[str, Dut] = {
         sources=(MEM_DIR / "global_mem.sv", MEM_DIR / "wcb.sv",
                  TB_RTL_DIR / "axi_ram_model.sv", TB_RTL_DIR / "global_mem_wrap.sv"),
         include_dirs=RTL_INCLUDES,
-        test_module="tests.core.test_global_mem",
+        test_module="tests.mem.test_global_mem",
     ),
     "wcb": Dut(
         name="wcb",
+        essential=False,
         toplevel="wcb",
         sources=(MEM_DIR / "wcb.sv",),
         include_dirs=RTL_INCLUDES,
-        test_module="tests.core.test_wcb",
+        test_module="tests.mem.test_wcb",
     ),
     "lsu": Dut(
         name="lsu",
@@ -163,28 +172,30 @@ DUTS: dict[str, Dut] = {
         sources=(CORE_DIR / "lsu.sv", CORE_DIR / "lsu_coalescer.sv",
                  MEM_DIR / "mem_map.sv"),
         include_dirs=RTL_INCLUDES,
-        test_module="tests.core.test_lsu",
+        test_module="tests.mem.test_lsu",
     ),
     "lsu_scheduler": Dut(
         name="lsu_scheduler",
+        essential=False,
         toplevel="lsu_scheduler",
         sources=(CORE_DIR / "lsu_scheduler.sv",),
         include_dirs=RTL_INCLUDES,
-        test_module="tests.core.test_lsu_scheduler",
+        test_module="tests.mem.test_lsu_scheduler",
     ),
     "mem_map": Dut(
         name="mem_map",
+        essential=False,
         toplevel="mem_map",
         sources=(MEM_DIR / "mem_map.sv",),
         include_dirs=RTL_INCLUDES,
-        test_module="tests.core.test_mem_map",
+        test_module="tests.mem.test_mem_map",
     ),
     "shared_mem": Dut(
         name="shared_mem",
         toplevel="shared_mem",
         sources=(MEM_DIR / "shared_mem.sv",),
         include_dirs=RTL_INCLUDES,
-        test_module="tests.core.test_shared_mem",
+        test_module="tests.mem.test_shared_mem",
     ),
     # -- command processor (SystemVerilog) ---------------------------------
     "core": Dut(
@@ -225,15 +236,16 @@ DUTS: dict[str, Dut] = {
         sources=(MEM_DIR / "axi_arb.sv", TB_RTL_DIR / "axi_ram_model.sv",
                  TB_RTL_DIR / "axi_arb_wrap.sv"),
         include_dirs=RTL_INCLUDES,
-        test_module="tests.core.test_axi_arb",
+        test_module="tests.mem.test_axi_arb",
     ),
     "cp_adapter": Dut(
         name="cp_adapter",
+        essential=False,
         toplevel="cp_adapter_wrap",
         sources=(MEM_DIR / "cp_mem_adapter.sv", TB_RTL_DIR / "axi_ram_model.sv",
                  TB_RTL_DIR / "cp_adapter_wrap.sv"),
         include_dirs=RTL_INCLUDES,
-        test_module="tests.core.test_cp_adapter",
+        test_module="tests.mem.test_cp_adapter",
     ),
     "cmd_cache": Dut(
         name="cmd_cache",
@@ -253,6 +265,7 @@ DUTS: dict[str, Dut] = {
     ),
     "crc32_word": Dut(
         name="crc32_word",
+        essential=False,
         toplevel="crc32_word",
         sources=(CP_DIR / "crc32_word.sv",),
         include_dirs=RTL_INCLUDES + (CP_DIR,),
@@ -262,6 +275,7 @@ DUTS: dict[str, Dut] = {
     #: fake imem; the wrapper is simulation-only glue (see tests/core/fetch_env).
     "fetch_imem": Dut(
         name="fetch_imem",
+        essential=False,
         toplevel="fetch_imem_wrap",
         sources=(CORE_DIR / "simt_stack.sv", CORE_DIR / "fetch.sv",
                  MEM_DIR / "instr_mem.sv", TB_RTL_DIR / "fetch_imem_wrap.sv"),

@@ -36,10 +36,12 @@ NUM_WORDS = 4096
 
 async def idle_inputs(dut) -> None:
     dut.load_en.value = 0
+    dut.load_bank.value = 0
     dut.load_addr.value = 0
     dut.load_data.value = 0
     dut.load_last.value = 0
     dut.fetch_en.value = 0
+    dut.fetch_bank.value = 0
     dut.fetch_addr.value = 0
 
 

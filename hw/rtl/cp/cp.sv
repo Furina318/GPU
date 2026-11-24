@@ -112,6 +112,8 @@ module cp import cp_pkg::*; #(
 
     // 指令 SRAM 预加载
     output logic [ 1:0] sram_load_en   ,
+    output logic        sram_load_bank ,   // 0/1: 写非活跃 bank
+    output logic        sm_fetch_bank  ,   // 0/1: 当前运行的 bank
     output logic [12:0] sram_load_addr ,
     output logic [31:0] sram_load_data ,
     output logic [ 1:0] sram_load_last ,
@@ -167,7 +169,8 @@ module cp import cp_pkg::*; #(
         ST_IDLE     , ST_LOADW  , ST_LOADW2     , ST_DECODE   , ST_EXEC     ,
         ST_MEM      , ST_PARAMS , ST_LOADK      , ST_LOADK_ND , ST_LAUNCH   ,
         ST_WAIT_SM  , ST_ENG_SEND, ST_WAIT_ENG  , ST_SEM_WR   , ST_POLL     ,
-        ST_POLL_WAIT, ST_UPD_FIN, ST_ERR
+        ST_POLL_WAIT, ST_UPD_FIN, ST_ERR,
+        ST_ASYNC_FIN, ST_ASYNC_WR
     } cp_state_t;
 
     cp_state_t cp_state, cp_ret_state;
@@ -194,6 +197,9 @@ module cp import cp_pkg::*; #(
     logic [31:0] params_dst;        // PARAMS 目标地址 = CONST_BASE + dst_off
     logic [31:0] load_src;          // LOAD_KERNEL 的镜像源地址
     logic [11:0] load_words;        // 镜像字数(≤ 4096)
+    logic        load_bank, active_bank, loaded_bank;
+    logic [1:0]  bank_mask [0:1];   // 每个 bank 装给了哪些 SM
+    logic        bank_valid[0:1];
     logic [31:0] img_hdr [0:7];     // 镜像头 = 镜像前 32B(8 字),流式装的时候顺手抓
     logic [ 1:0] load_sm_mask;      // LOAD_KERNEL 装给哪些 SM
     logic [ 3:0] launch_warps_q;    // 每个 SM 拿到的 warp 数(≤ 4)
@@ -206,6 +212,19 @@ module cp import cp_pkg::*; #(
     logic [31:0] timeout_cnt;           // 当前命令/等待已耗拍数,各处等待态自增
     logic        kernel_active_q;
     logic        eng_hdr_sent;          // 引擎头已推,正在推 payload
+
+    // ── 异步 LAUNCH 的完成监视器 ────────────────────────────────────────────
+    logic        launch_async_q;        // 当前 LAUNCH 命令是否带 ASYNC 标志
+    logic        async_active_q;        // 监视器使能(LAUNCH 发起到完成处理完)
+    logic        async_fired_q;         // LAUNCH 脉冲已经发过(SM_DONE 才可信)
+    logic        async_done_pending;    // SM_DONE 已到, 等 CP 处理信号量/IRQ
+    logic        async_err_pending;     // SM_ERROR/超时, 等 CP 处理
+    logic        async_sem_done;        // 完成信号量 RMW 已发起
+    logic [ 1:0] async_sm_sel_q;
+    logic [15:0] async_sig_q;
+    logic [ 3:0] async_err_code;
+    logic [31:0] async_timeout_cnt;
+    cp_state_t   async_ret_state;
 
     // ── 行缓冲:命令缓存回一行就灌满它,按字消费 ─────────────────────────────
     logic [31:0] line_buf [0:LINE_WORDS-1];
@@ -242,10 +261,25 @@ module cp import cp_pkg::*; #(
     logic [LBEAT_W-1:0]       stream_beat;
     logic [31:0]              stream_cnt;
 
+    // ── LOAD_KERNEL 行双缓冲 ────────────────────────────────────────────────
+    // 读引擎把第 n+1 行读进另一个 buffer, 主 FSM 同时把第 n 行写进指令 SRAM。
+    // 这样 AXI 的 16 拍读和 SRAM 的 16 拍写重叠, 镜像加载时间约减半。
+    typedef enum logic [1:0] {IR_IDLE, IR_AR, IR_BEAT} img_rd_state_t;
+    img_rd_state_t            img_rd_state;
+    logic [31:0]              img_buf [0:1][0:LINE_WORDS-1];
+    logic [1:0]               img_prod, img_cons;   // 每个 buffer 的生产/消费 toggle
+    logic                     img_rd_buf, img_wr_buf;
+    logic [11:0]              img_line, img_total_lines;
+    logic [3:0]               img_beat;
+    logic                     img_rd_active, img_rd_req, img_rd_err_q;
+    logic                     img_rd_err_pulse;    // 读引擎单拍: 本行读失败
+    logic [31:0]              img_rd_addr;
+    logic                     img_rd_ack, img_rd_vld, img_rd_last, img_rd_err;
+
     // 寄存器文件接口
     logic [31:0] head, tail, queue_base, queue_size, sem_base, timeout_cycles;
+    /* verilator lint_off UNUSEDSIGNAL */   // kernel_mask 只给 MMIO 读, img_entry 只做镜像元数据
     logic [ 1:0] kernel_mask;
-    /* verilator lint_off UNUSEDSIGNAL */   // LAUNCH 只用 size/flags 做交叉核对(entry 由驱动给)
     logic [31:0] img_entry [0:1];
     /* verilator lint_on UNUSEDSIGNAL */
     logic [31:0] img_size [0:1], img_flags [0:1];
@@ -267,8 +301,8 @@ module cp import cp_pkg::*; #(
     // ── 状态/指针组合量:CP_STATUS 的两个位、HEAD 的推进量、各路"达标/超时"判据 ──
     wire queued  = (head != tail);              // 队列里还有待处理命令
     wire working = (cp_state != ST_IDLE);       // FSM 正在处理一条命令
-    wire busy_i  = queued | working;          
-    wire idle_i  = ~queued & ~working & (cp_error == CPERR_NONE);  
+    wire busy_i  = queued | working | kernel_active_q;
+    wire idle_i  = ~queued & ~working & ~kernel_active_q & (cp_error == CPERR_NONE);
 
     // HEAD 前进 len*4。注意"未回绕值"next_head_raw 会同时用于三处判定:
     //   · 上界:next_head_raw 越过 base+size ⇒ CMD_ERROR(命令不许跨环末尾)
@@ -289,6 +323,12 @@ module cp import cp_pkg::*; #(
     wire       eng_status_ok  = eng_status_sel[ENG_ST_DONE] && !eng_status_sel[ENG_ST_BUSY];
     wire       timeout_hit    = (timeout_cnt >= timeout_cycles);   // 所有等待态共用
 
+    // 异步 LAUNCH 的完成监视(只看异步 LAUNCH 涉及的 SM 组)
+    wire [3:0] async_sm_err   = (async_sm_sel_q[0] ? sm0_error : 4'h0) |
+                                 (async_sm_sel_q[1] ? sm1_error : 4'h0);
+    wire       async_done_now = async_fired_q &&
+                                ((sm_done & async_sm_sel_q) == async_sm_sel_q);
+
     // ── 取指辅助:行命中就吃缓冲里的字,没命中就退化成一次 64B 行读 ───────────
     /* verilator lint_off UNUSEDSIGNAL */   // a 的高位在 line_hit 里比过, 这里只看行内偏移
     function automatic logic line_hit(input logic [31:0] a);
@@ -305,18 +345,17 @@ module cp import cp_pkg::*; #(
     // LAUNCH 的前置条件
     function automatic logic [3:0] launch_check(
         input logic [31:0] kpc, input logic [3:0] nw, input logic [3:0] lflags,
-        input logic [1:0] ssel
+        input logic [1:0] ssel, input logic [0:0] bank
     );
         logic [1:0] inv;
         inv = ssel;                                                      // 本条命令要用的 SM 组
         if (inv[0] && (sm0_error != 4'h0)) return CPERR_STALE_SM_ERROR;  // 上次错误没清
         if (inv[1] && (sm1_error != 4'h0)) return CPERR_STALE_SM_ERROR;
         if (kpc[1:0] != 2'b00)             return CPERR_CMD;             // pc 4B 对齐
-        if (inv[0] && (kpc >= img_size[0])) return CPERR_CMD;            // pc 在镜像内
-        if (inv[1] && (kpc >= img_size[1])) return CPERR_CMD;
-        if ((kernel_mask & inv) != inv)     return CPERR_CMD;            // 涉及的 SM 都装过镜像
-        if (inv[0] && (img_flags[0][3:0] != lflags)) return CPERR_CMD;   // flags 与镜像头逐位一致
-        if (inv[1] && (img_flags[1][3:0] != lflags)) return CPERR_CMD;
+        if (!bank_valid[bank])             return CPERR_CMD;             // 该 bank 没装过镜像
+        if (kpc >= img_size[bank])         return CPERR_CMD;             // pc 在镜像内
+        if ((bank_mask[bank] & inv) != inv) return CPERR_CMD;            // 涉及的 SM 都装过镜像
+        if (img_flags[bank][3:0] != lflags) return CPERR_CMD;            // flags 与镜像头逐位一致
         if ((lflags[FLAG_USES_BARRIER] | lflags[FLAG_USES_SHARED] |
              lflags[FLAG_REQUIRES_SINGLE_SM]) && (nw > 4'd4))
             return CPERR_LAUNCH_REJECT;                                  // 单 SM 语义却跨了 SM
@@ -336,7 +375,8 @@ module cp import cp_pkg::*; #(
                             (wr_que_size & ~que_size_val_ok);
 
     wire [1:0] sm_sel_c = (cmd_w[3][3:0] > 4'd4) ? 2'b11 : 2'b01;
-    wire [3:0] launch_err_c = launch_check(cmd_w[2], cmd_w[3][3:0], cmd_w[4][3:0], sm_sel_c);
+    wire [3:0] launch_err_c = launch_check(cmd_w[2], cmd_w[3][3:0], cmd_w[4][3:0],
+                                           sm_sel_c, loaded_bank);
 
     axil_slave u_axil (
         .clk       (clk           ), 
@@ -427,6 +467,7 @@ module cp import cp_pkg::*; #(
         .doorbell_ack   (doorbell_ack  ),
         .img_we         (img_we        ), 
         .img_sm_mask    (img_sm_mask   ),
+        .img_bank       (load_bank     ),
         .img_entry_w    (img_entry_w   ), 
         .img_size_w     (img_size_w    ), 
         .img_flags_w    (img_flags_w   ),
@@ -471,14 +512,14 @@ module cp import cp_pkg::*; #(
     // 命令行的整行读由 cmd_cache 发(它自己会预取下一行);CP 自己只做单字读/写,
     // 以及 LOAD_KERNEL 的镜像行读(OP_RD_STREAM,绕过命令缓存直接进 line_buf)。
     // 三者互斥:缓存只在 CP 没有操作在飞时才开始回填,CP 只在缓存没占口时才发请求。
-    assign cp_port_busy = stream_active | (mop == OP_RD_WORD) | (mop == OP_WR_WORD)
-                        | (mop == OP_RD_STREAM);
+    assign cp_port_busy = img_rd_active | stream_active | (mop == OP_RD_WORD)
+                        | (mop == OP_WR_WORD) | (mop == OP_RD_STREAM);
     assign cp_rd_req    = ((mop == OP_RD_WORD) || (mop == OP_RD_STREAM))
                         & ~req_sent & ~cc_busy;
 
-    assign mem_rd_req  = cc_busy ? cc_m_rd_req : cp_rd_req;
-    assign mem_rd_addr = cc_busy ? cc_m_rd_addr : scratch2;
-    assign mem_rd_line = cc_busy | stream_active | (mop == OP_RD_STREAM);  // 行读:缓存或镜像流
+    assign mem_rd_req  = cc_busy ? cc_m_rd_req : (img_rd_req ? 1'b1 : cp_rd_req);
+    assign mem_rd_addr = cc_busy ? cc_m_rd_addr : (img_rd_req ? img_rd_addr : scratch2);
+    assign mem_rd_line = cc_busy | img_rd_req | stream_active | (mop == OP_RD_STREAM);
     assign mem_wr_req  = (mop == OP_WR_WORD) & ~req_sent & ~cc_busy;
     assign mem_wr_addr = scratch2;
     assign mem_wr_data = mem_wr_data_q;
@@ -494,6 +535,11 @@ module cp import cp_pkg::*; #(
     assign cp_rd_vld  = ~cc_busy & mem_rd_vld;
     assign cp_rd_last = ~cc_busy & mem_rd_last;
     assign cp_rd_err  = ~cc_busy & mem_rd_err;
+
+    assign img_rd_ack  = cp_rd_ack;
+    assign img_rd_vld  = cp_rd_vld;
+    assign img_rd_last = cp_rd_last;
+    assign img_rd_err  = cp_rd_err;
     /* verilator lint_off UNUSEDSIGNAL */
     wire cp_rd_last_un = cp_rd_last;   // 单字读固定一拍, last 与 vld 同拍, 用不着
     /* verilator lint_on UNUSEDSIGNAL */
@@ -641,6 +687,8 @@ module cp import cp_pkg::*; #(
     logic [11:0] sram_addr_q;
     logic [31:0] sram_data_q;
     assign sram_load_en   = {2{sram_en_q}}   & load_sm_mask;
+    assign sram_load_bank = load_bank;
+    assign sm_fetch_bank  = active_bank;
     assign sram_load_addr = {1'b0, sram_addr_q};   // instr_mem 的 13 位口:最高位判越界
     assign sram_load_data = sram_data_q;
     assign sram_load_last = {2{sram_last_q}} & load_sm_mask;
@@ -674,7 +722,6 @@ module cp import cp_pkg::*; #(
     assign img_size_w  = img_hdr[2];
     assign img_flags_w = img_hdr[3];
     assign chk_addr    = cmd_w[2][11:0];
-    wire [31:0] load_word_addr = load_src + {20'h0, idx} * 32'd4;   // LOAD_KERNEL 当前字地址
     assign int_addr    = w2_q[11:0];
     assign int_wr_addr = w2_q[11:0];
     assign int_wr_wdata= w3_q;
@@ -688,6 +735,36 @@ module cp import cp_pkg::*; #(
         ev_irq[IRQ_BIT_GEMM_DONE]   = ev_gemm_done;
     end
     assign irq_set     = ev_irq | ev_irq_cmd;
+
+    // ==========================================================================
+    //  异步 LAUNCH 的完成监视器
+    //  只做"观察": 置 done/err pending 与超时; 信号量/IRQ 由主 FSM 的
+    //  ST_ASYNC_FIN 统一处理, 保证和 in-order 命令流只在一个地方写 SEM。
+    //  async_active_q 由主 FSM 置/清; 这里只在 active 期间工作。
+    // ==========================================================================
+    always_ff @(posedge clk) begin
+        if (rst || cp_reset_evt || !async_active_q) begin
+            async_done_pending <= 1'b0;
+            async_err_pending  <= 1'b0;
+            async_err_code     <= CPERR_NONE;
+            async_timeout_cnt  <= 32'h0;
+        end else if (!async_done_pending && !async_err_pending) begin
+            if (async_timeout_cnt >= timeout_cycles) begin
+                async_err_pending <= 1'b1;
+                async_err_code    <= CPERR_TIMEOUT;
+            end
+            else begin
+                async_timeout_cnt <= async_timeout_cnt + 32'd1;
+                if (async_sm_err != 4'h0) begin
+                    async_err_pending <= 1'b1;
+                    async_err_code    <= CPERR_SM_FAULT;
+                end
+                else if (async_done_now) begin
+                    async_done_pending <= 1'b1;
+                end
+            end
+        end
+    end
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -714,6 +791,19 @@ module cp import cp_pkg::*; #(
             crc_init <= 1'b0; crc_en <= 1'b0;
             sram_en_q <= 1'b0; sram_last_q <= 1'b0;
             sram_addr_q <= 12'h0; sram_data_q <= 32'h0;
+            load_bank <= 1'b0; active_bank <= 1'b0; loaded_bank <= 1'b0;
+            for (int b = 0; b < 2; b++) begin
+                bank_valid[b] <= 1'b0;
+                bank_mask[b]  <= 2'b00;
+            end
+            img_rd_active <= 1'b0; img_rd_err_q <= 1'b0;
+            launch_async_q <= 1'b0;
+            async_active_q <= 1'b0; async_fired_q <= 1'b0;
+            async_sig_q <= SEM_NONE;
+            async_sm_sel_q <= 2'b00; async_sem_done <= 1'b0;
+            async_ret_state <= ST_IDLE;
+            img_cons <= 2'b00;
+            img_wr_buf <= 1'b0; img_total_lines <= 12'h0;
         end
         else begin
             int_wr         <= 1'b0;
@@ -737,6 +827,11 @@ module cp import cp_pkg::*; #(
             if (stream_active && cp_rd_last)
                 stream_active <= 1'b0;
 
+            if (img_rd_err_pulse) img_rd_err_q <= 1'b1;
+            if (img_rd_active && (img_line >= img_total_lines) &&
+                (img_rd_state == IR_IDLE))
+                img_rd_active <= 1'b0;
+
             if (cp_reset_evt) begin
                 cp_state        <= ST_IDLE; 
                 mop             <= OP_NONE; 
@@ -745,6 +840,20 @@ module cp import cp_pkg::*; #(
                 cc_req          <= 1'b0;
                 kernel_active_q <= 1'b0; 
                 timeout_cnt     <= 32'h0;
+                img_rd_active   <= 1'b0;
+                img_cons        <= 2'b00;
+                img_rd_err_q    <= 1'b0;
+                launch_async_q  <= 1'b0;
+                async_active_q  <= 1'b0; async_fired_q <= 1'b0;
+                async_sem_done  <= 1'b0;
+                async_ret_state <= ST_IDLE;
+                active_bank     <= 1'b0;
+                loaded_bank     <= 1'b0;
+                load_bank       <= 1'b0;
+                for (int b = 0; b < 2; b++) begin
+                    bank_valid[b] <= 1'b0;
+                    bank_mask[b]  <= 2'b00;
+                end
                 sig_rd_sent     <= 1'b0;             // 信号量 RMW 半途被复位也要清掉
             end
             else if (cp_state == ST_ERR) begin
@@ -754,7 +863,12 @@ module cp import cp_pkg::*; #(
 
             // ── 等 DOORBELL。只有一个例外:队列空还来敲门,顺手把 pending 消费掉 ──
             ST_IDLE: begin
-                if (doorbell_pend) begin
+                if (async_active_q && (async_err_pending || async_done_pending)) begin
+                    // 队列空时也要把异步 kernel 的完成现场收掉(信号量/IRQ/错误)
+                    async_ret_state <= ST_IDLE;
+                    cp_state        <= ST_ASYNC_FIN;
+                end
+                else if (doorbell_pend) begin
                     if (head == tail) begin
                         doorbell_ack <= 1'b1;       // 空队列敲门:直接消费掉
                     end
@@ -858,7 +972,8 @@ module cp import cp_pkg::*; #(
                     ev_cp_error     <= 1'b1; 
                     cp_state        <= ST_ERR;
                 end
-                else if ((op_q == `CMD_LOAD_KERNEL) && kernel_active_q) begin
+                else if ((op_q == `CMD_LOAD_KERNEL) && kernel_active_q && !async_active_q) begin
+                    // 同步 kernel 在跑时不许改镜像; 异步 LAUNCH 允许写非活跃 bank
                     cp_err_we      <= 1'b1; 
                     cp_err_we_data <= CPERR_ILLEGAL_STATE;
                     ev_cp_error    <= 1'b1; 
@@ -919,7 +1034,16 @@ module cp import cp_pkg::*; #(
             // 因此绝大多数分支只有 1~2 行;需要访问内存的命令统一把 cp_ret_state
             // 指向"做完回哪儿",再跳 ST_MEM。
             ST_EXEC: begin
-                case (op_q)
+                // 异步 LAUNCH 还没完成时, 这些命令必须等 kernel 空闲:
+                // PARAMS 会改运行中 kernel 的常量区, LAUNCH 要串行,
+                // WAIT/FENCE 要保证"完成 + 可见性"的先后。
+                if (async_active_q && kernel_active_q &&
+                    ((op_q == `CMD_PARAMS) || (op_q == `CMD_LAUNCH) ||
+                     (op_q == `CMD_WAIT)   || (op_q == `CMD_FENCE))) begin
+                    async_ret_state <= ST_EXEC;
+                    cp_state         <= ST_ASYNC_FIN;
+                end
+                else case (op_q)
                     `CMD_NOP, `CMD_FENCE: cp_state <= ST_UPD_FIN;   // FENCE 由 in-order 完成语义兜住
 
                     `CMD_WRITE_REG: begin
@@ -968,12 +1092,19 @@ module cp import cp_pkg::*; #(
                     end
 
                     `CMD_LOAD_KERNEL: begin
+                        load_bank    <= ~active_bank;   // 写非活跃 bank
                         load_src     <= w2_q;
                         load_words   <= w3_q[13:2];
                         load_sm_mask <= w4_q[1:0];
                         idx          <= 12'h0;
                         crc_init     <= 1'b1;
-                        cp_state     <= ST_LOADK;
+                        // 行双缓冲: 读引擎从 0 行开始, 写侧从 buffer0 开始
+                        img_rd_active  <= 1'b1;
+                        img_rd_err_q   <= 1'b0;
+                        img_wr_buf     <= 1'b0;
+                        img_cons       <= 2'b00;
+                        img_total_lines <= 12'(({1'b0, w3_q[13:2]} + 13'd15) >> 4);
+                        cp_state       <= ST_LOADK;
                     end
 
                     `CMD_LAUNCH: begin
@@ -984,6 +1115,16 @@ module cp import cp_pkg::*; #(
                         launch_flags_q  <= w4_q[3:0];
                         sm_sel_q        <= sm_sel_c;
                         kernel_active_q <= 1'b1;
+                        launch_async_q  <= flags_q[CFLAG_ASYNC_LAUNCH];
+                        if (flags_q[CFLAG_ASYNC_LAUNCH]) begin
+                            // 异步: 信号量/IRQ 留到完成监视器处理, 这里只记录现场
+                            async_active_q     <= 1'b1;
+                            async_fired_q      <= 1'b0;
+                            async_sig_q        <= sig_q;
+                            async_sm_sel_q     <= sm_sel_c;
+                            async_sem_done     <= 1'b0;
+                            sig_ok_q           <= 1'b0;   // 不在 UPD_FIN 里打信号量
+                        end
                         cp_state        <= ST_LAUNCH;
                     end
 
@@ -1031,36 +1172,38 @@ module cp import cp_pkg::*; #(
                 end
             end
 
-            // LOAD_KERNEL:流式读镜像 → 写 SRAM + CRC
+            // LOAD_KERNEL:从双缓冲取已读好的行写 SRAM + 算 CRC; 读引擎并行读下一行
             ST_LOADK: begin
-                // 逐字:全局内存读镜像 → 写指令 SRAM(按 sm_mask 广播)→ 顺带算 CRC
-                if (idx >= load_words) cp_state <= ST_LOADK_ND;
-                else if (!line_hit(load_word_addr)) begin
-                    // 镜像行直接读进 line_buf(OP_RD_STREAM),不经过命令缓存:
-                    // 镜像每行只读一次,进缓存只会把命令环的行挤掉、把命中率拉低。
-                    scratch2       <= {load_word_addr[31:6], 6'b0};
-                    stream_beat    <= '0;
-                    stream_active  <= 1'b1;
-                    stream_cnt     <= stream_cnt + 32'd1;
-                    mop            <= OP_RD_STREAM;
-                    req_sent       <= 1'b0;
-                    cp_ret_state   <= ST_LOADK;
-                    cp_state       <= ST_MEM;
+                if (img_rd_err_q) begin
+                    cp_err_we      <= 1'b1;
+                    cp_err_we_data <= CPERR_BUS;
+                    ev_cp_error    <= 1'b1;
+                    cp_state       <= ST_ERR;
+                end
+                else if (idx >= load_words) begin
+                    cp_state <= ST_LOADK_ND;
+                end
+                else if (img_prod[img_wr_buf] == img_cons[img_wr_buf]) begin
+                    // 这一 buffer 还没有新行; 保持在此态等读引擎
                 end
                 else begin
-                    scratch     <= line_word(load_word_addr);
-                    sram_data_q <= line_word(load_word_addr);
-                    sram_addr_q <= idx;                    // SRAM 字地址 = 镜像内字序号
+                    scratch     <= img_buf[img_wr_buf][idx[3:0]];
+                    sram_data_q <= img_buf[img_wr_buf][idx[3:0]];
+                    sram_addr_q <= idx;
                     sram_en_q   <= 1'b1;
                     sram_last_q <= (idx == (load_words - 12'd1));
-                    if (idx < 12'd8) img_hdr[idx[2:0]] <= line_word(load_word_addr);
-                    // CRC 只算指令区:从 entry_off 起。注意 idx<2 时 img_hdr[1] 还没写回来
-                    // (它是寄存器), 那两个字的条件会误判 ⇒ 显式排除(entry_off ≥ 32 见 §6.4)。
+                    if (idx < 12'd8) img_hdr[idx[2:0]] <= img_buf[img_wr_buf][idx[3:0]];
+                    // CRC 只算指令区:从 entry_off 起
                     if ((idx >= 12'd2) && (({20'h0, idx} * 32'd4) >= img_hdr[1]))
                         crc_en <= 1'b1;
                     idx <= idx + 12'h1;
+                    if ((idx[3:0] == 4'hF) || (idx == (load_words - 12'd1))) begin
+                        img_cons[img_wr_buf] <= ~img_cons[img_wr_buf];
+                        img_wr_buf           <= ~img_wr_buf;
+                    end
                 end
             end
+
             ST_LOADK_ND: begin
                 // 等 SRAM 的 load_done, 并校验镜像头
                 if (|sram_err_ovf) begin
@@ -1087,6 +1230,9 @@ module cp import cp_pkg::*; #(
                 else begin
                     img_we      <= 1'b1;
                     img_sm_mask <= load_sm_mask;
+                    bank_valid[load_bank] <= 1'b1;
+                    bank_mask[load_bank]  <= load_sm_mask;
+                    loaded_bank <= load_bank;
                     cp_state    <= ST_UPD_FIN;
                 end
             end
@@ -1095,7 +1241,13 @@ module cp import cp_pkg::*; #(
             // → 清零超时计数 → 等涉及的 SM 全 DONE。
             ST_LAUNCH: begin
                 timeout_cnt <= 32'h0;
-                cp_state    <= ST_WAIT_SM;
+                active_bank <= loaded_bank;     // 从这一拍起 SM 从新 bank 取指
+                if (launch_async_q) begin
+                    async_fired_q <= 1'b1;      // LAUNCH 脉冲已发, next cycle 起看 SM_DONE
+                    cp_state      <= ST_UPD_FIN; // 不等, 继续处理后续命令
+                end else begin
+                    cp_state      <= ST_WAIT_SM;
+                end
             end
             // 完成判据 (sm_done & sm_sel_q) == sm_sel_q:既要求"选中的 SM 都置了
             // done",又自动忽略没参与本次 kernel 的那个 SM 的残留 done。
@@ -1166,6 +1318,49 @@ module cp import cp_pkg::*; #(
                     ev_cp_error    <= 1'b1;  
                     cp_state       <= ST_ERR;
                 end
+            end
+
+            // 异步 LAUNCH 的完成处理: 等监视器置 pending, 补信号量/IRQ, 再回到
+            // async_ret_state(IDLE 或 ST_EXEC 重新执行被 gate 的命令)。
+            ST_ASYNC_FIN: begin
+                if (async_err_pending) begin
+                    cp_err_we      <= 1'b1;
+                    cp_err_we_data <= async_err_code;
+                    ev_cp_error    <= 1'b1;
+                    async_active_q  <= 1'b0;
+                    async_fired_q   <= 1'b0;
+                    kernel_active_q <= 1'b0;
+                    async_sem_done  <= 1'b0;
+                    cp_state        <= ST_ERR;
+                end
+                else if (!async_done_pending) begin
+                    // 监视器还没看到 SM_DONE; 保持在此态
+                end
+                else if ((async_sig_q != SEM_NONE) && !async_sem_done) begin
+                    scratch2     <= sem_base + {14'h0, async_sig_q, 2'b00};
+                    mop          <= OP_RD_WORD;
+                    req_sent     <= 1'b0;
+                    cp_ret_state <= ST_ASYNC_WR;
+                    cp_state     <= ST_MEM;
+                end
+                else begin
+                    ev_launch_done <= 1'b1;   // 与同步 LAUNCH 一致: 完成即置 IRQ_LAUNCH_DONE
+                    async_active_q  <= 1'b0;
+                    async_fired_q   <= 1'b0;
+                    kernel_active_q <= 1'b0;
+                    async_sem_done  <= 1'b0;
+                    cp_state        <= async_ret_state;
+                end
+            end
+
+            ST_ASYNC_WR: begin
+                scratch2      <= sem_base + {14'h0, async_sig_q, 2'b00};
+                mem_wr_data_q <= scratch + 32'd1;
+                mop           <= OP_WR_WORD;
+                req_sent      <= 1'b0;
+                cp_ret_state  <= ST_ASYNC_FIN;
+                async_sem_done <= 1'b1;
+                cp_state      <= ST_MEM;
             end
 
             // 提交:推进 HEAD(组合脉冲, 见 head_we)、打信号量、置 IRQ
@@ -1281,4 +1476,78 @@ module cp import cp_pkg::*; #(
             endcase
         end
     end
+
+    // ==========================================================================
+    //  LOAD_KERNEL 读引擎: 行双缓冲的"读"侧
+    //  主 FSM 在 ST_LOADK 里写 buffer A 时, 这里把下一行读进 buffer B。
+    //  一次读 = 64B(两段 32B burst, 16 拍)。每个 buffer 用一对 toggle 做
+    //  生产/消费握手: 读引擎只翻 `img_prod`, 主 FSM 只翻 `img_cons`, 两者相等
+    //  = 空, 不等 = 有新行可写。这样两个 always 块不写同一变量。
+    // ==========================================================================
+    always_ff @(posedge clk) begin
+        if (rst || cp_reset_evt) begin
+            img_rd_state    <= IR_IDLE;
+            img_rd_req      <= 1'b0;
+            img_rd_addr     <= 32'h0;
+            img_rd_buf      <= 1'b0;
+            img_line        <= 12'h0;
+            img_beat        <= 4'h0;
+            img_prod         <= 2'b00;
+            img_rd_err_pulse <= 1'b0;
+        end else begin
+            img_rd_err_pulse <= 1'b0;
+            if (!img_rd_active) begin
+                // 每次新 LOAD_KERNEL 都从 prod/cons=0 开始, 不能沿用上一次的 toggle
+                img_rd_state <= IR_IDLE;
+                img_rd_req   <= 1'b0;
+                img_rd_buf   <= 1'b0;
+                img_line     <= 12'h0;
+                img_beat     <= 4'h0;
+                img_prod     <= 2'b00;
+            end else begin
+                case (img_rd_state)
+                    IR_IDLE: begin
+                        img_rd_req <= 1'b0;
+                        if (img_line >= img_total_lines) begin
+                            // 读完; 主 FSM 看到 img_line>=total 后清 img_rd_active
+                        end else if (!cc_busy &&
+                                     (img_prod[img_rd_buf] == img_cons[img_rd_buf])) begin
+                            img_rd_addr  <= load_src + {14'h0, img_line, 6'b0};
+                            img_rd_req   <= 1'b1;
+                            img_rd_state <= IR_AR;
+                        end else if (img_prod[~img_rd_buf] == img_cons[~img_rd_buf]) begin
+                            // 当前 buffer 还被主 FSM 占着, 换另一个空 buffer
+                            img_rd_buf  <= ~img_rd_buf;
+                        end
+                    end
+                    IR_AR: begin
+                        if (img_rd_ack) begin
+                            img_rd_req   <= 1'b0;
+                            img_beat     <= 4'h0;
+                            img_rd_state <= IR_BEAT;
+                        end
+                    end
+                    IR_BEAT: begin
+                        if (img_rd_err) begin
+                            img_rd_err_pulse <= 1'b1;
+                            img_rd_req       <= 1'b0;
+                            img_rd_state     <= IR_IDLE;
+                        end else if (img_rd_vld) begin
+                            img_buf[img_rd_buf][img_beat] <= mem_rd_word;
+                            if (img_rd_last) begin
+                                img_prod[img_rd_buf] <= ~img_prod[img_rd_buf];
+                                img_line   <= img_line + 12'h1;
+                                img_rd_buf <= ~img_rd_buf;
+                                img_rd_state <= IR_IDLE;
+                            end else begin
+                                img_beat <= img_beat + 4'h1;
+                            end
+                        end
+                    end
+                    default: img_rd_state <= IR_IDLE;
+                endcase
+            end
+        end
+    end
+
 endmodule

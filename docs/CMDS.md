@@ -104,7 +104,8 @@ word2..: 命令参数(各命令自定,见 §4/§6)
 |---|---|---|
 | 0 | SYNC | 该命令完成前,CP 不取后续命令(强制串行点) |
 | 1 | IRQ_ON_DONE | 完成时置 `IRQ_STATUS[IRQ_CMD_DONE]`(§7.4) |
-| 2..7 | 保留 | **必须为 0**,否则 `CMD_ERROR` |
+| 2 | ASYNC_LAUNCH | **仅 `LAUNCH` 可用**: 分发后 CP 不阻塞, 完成监视器在 `SM_DONE` 时补信号量/IRQ(§4.3) |
+| 3..7 | 保留 | **必须为 0**,否则 `CMD_ERROR` |
 
 > 保留字段不定义,实现者就会各写一个含义:**保留位非 0 一律报 `CMD_ERROR`**(与 ISA 的 `ILLEGAL_INSTR` 同一原则),不静默忽略。
 
@@ -202,7 +203,7 @@ CP 连续打包(ISA §2.2 的硬性规则):
 - `num_warps ≤ 4` → 单 SM 常驻(SM0)。
 - `num_warps ≥ 5` → 跨 SM: SM0 拿 `wid` 0..3,SM1 拿 4..7。
 - SM 内的槽号 = **`wid mod 4`**(SM 内部所有位图/表都按槽号索引,ISA §2.2)。
-- **一个 LAUNCH 只启动一个 kernel**,且同一时刻两个 SM 不跑不同 kernel —— 因为每个 SM 只有一块指令 SRAM、一个镜像槽(§6.4)。多内核常驻需要 SRAM 槽字段,列入 §13。
+- **一个 LAUNCH 只启动一个 kernel**,且同一时刻两个 SM 不跑不同 kernel —— 每个 SM 有 **2 个指令 SRAM bank**(§6.4),一个 active、一个可被 `LOAD_KERNEL` 预加载;但只有一个 active kernel。多内核同时常驻仍需参数块/槽位扩展(§13)。
 
 ### 4.3 LAUNCH 完成条件(全部满足才算完成)
 
@@ -212,6 +213,11 @@ CP 连续打包(ISA §2.2 的硬性规则):
 - 完成且无错,且 `signal_id != 0xFFFF` ⇒ `SEM[signal_id] += 1`(§10.2);
 - **任一 SM 出错** ⇒ 置 `CP_ERROR`、**不写信号量**、置 IRQ(依赖它的命令自然不执行,ISA §2.5);
 - **`SM_DONE` 的清除时机**: CP 在**分发** LAUNCH 时清空涉及 SM 的 `warp_alive`/`SM_DONE`(host 侧只读)。若不清,第二个 kernel 会看到上一个 kernel 遗留的 `SM_DONE = 1`,分发后立刻"完成",信号量提前释放,**2D 引擎会读到还没算完的顶点**。
+
+**异步 LAUNCH(`cmd_flags[2] = 1`)**: CP 分发后立即推进 `HEAD` 继续取下一条命令, 不阻塞;完成监视器在 `SM_DONE` 时补 `SEM[signal_id] += 1` 与 `IRQ_LAUNCH_DONE`, SM 报错/超时则置 `CP_ERROR` 且不写信号量。异步 kernel 在跑时:
+- `LOAD_KERNEL` 允许执行, 写入**非活跃 bank**(双 I-SRAM bank), 为下一个 kernel 预加载;
+- `WAIT` / `PARAMS` / 下一次 `LAUNCH` / `FENCE` 会先等 kernel 空闲再执行(常量区与下一 kernel 不能被并发改写);
+- `SIGNAL` / `WRITE_REG` / `READ_REG` / `IRQ` / `NOP` 可以继续执行。
 
 ---
 
@@ -736,10 +742,10 @@ v1 范围内:上文列出的命令、MMIO 寄存器与错误码**全部实现且
 | # | 事项 | 现状 | 依赖 |
 |---|---|---|---|
 | 1 | GEMM 描述符 `word13..15`、引擎寄存器块与性能计数器 | 命令格式与完成语义已定(§6.11);`0x19–0x1F` 保留 | 矩阵引擎实现 |
-| 2 | 多个 shader kernel 并发(参数块基址 + 指令 SRAM 槽位) | 单镜像、单参数块;约束见 §6.4 与 §7.2 | ISA 扩展 |
+| 2 | 多个 shader kernel 并发(参数块基址 + 指令 SRAM 槽位) | 双 I-SRAM bank 已支持"运行 A 时预加载 B";同一时刻仍单 kernel、单参数块;约束见 §6.4 与 §7.2 | ISA 扩展 |
 | 3 | 信号量区大小与槽位分配策略 | 接口已定:`SEM_BASE + id*4`,`id ∈ 0..255`(§10.2) | 驱动约定 |
 | 4 | 2D 引擎纹理路径与 `0x15–0x17` 三条保留命令 | 保留 opcode 报 `BAD_PARAM`(GFX.md §4.6) | 2D 引擎 v2 |
-| 5 | CP 从阻塞式执行改为流水线(多命令在飞、多引擎并发) | 当前一条命令执行完才取下一条(§9);`signal_id`/`wait_id` 已就位,但依赖实际在单点顺序下总已满足 | 架构扩展 |
+| 5 | CP 从阻塞式执行改为流水线(多命令在飞、多引擎并发) | **部分实现**:`LAUNCH` 可用 `cmd_flags[2]=ASYNC_LAUNCH` 非阻塞, 配合双 I-SRAM bank 在 A 运行时预加载 B;仍是单命令执行引擎, 多命令在飞/多引擎并发未做 | 架构扩展 |
 | 6 | 3D 引擎的 RTL 实现 | 模拟器已实现并验证(GFX.md §10,`0x1A–0x1C`、`0x70/0x74`、`IRQ_3D_DONE`);RTL 的 CP 译码仍是保留区 | RTL 引擎 |
 
 ## 14. 总结

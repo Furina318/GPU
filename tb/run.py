@@ -55,7 +55,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-d", "--dut", action="append", default=None, help="DUT to test (repeatable)"
     )
     selection.add_argument(
-        "--all", action="store_true", help="test every registered DUT"
+        "--all", action="store_true", help="test every registered DUT (including leaf/unit tests)"
+    )
+    selection.add_argument(
+        "--essential", action="store_true",
+        help="test only the essential DUTs (default `make test`; leaf tests are in --all)",
     )
     selection.add_argument(
         "--list", action="store_true", help="list registered DUTs and exit"
@@ -182,10 +186,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.all:
         names = sorted(dut_registry.DUTS)
+    elif args.essential:
+        names = sorted(n for n, d in dut_registry.DUTS.items() if d.essential)
     elif args.dut:
         names = args.dut
     else:
-        print("nothing to do: pass --dut NAME, --all, or --list\n", file=sys.stderr)
+        print("nothing to do: pass --dut NAME, --essential, --all, or --list\n", file=sys.stderr)
         print_duts()
         return 2
 

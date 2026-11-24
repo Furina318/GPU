@@ -328,6 +328,7 @@ class SramModel:
     def __init__(self, dut):
         self.dut = dut
         self.words: list[dict[int, int]] = [{}, {}]
+        self.bank_words: list[dict[int, int]] = [{}, {}]
         self.loaded = [0, 0]
         self._task = None
 
@@ -343,9 +344,11 @@ class SramModel:
                 data = int(d.sram_load_data.value)
                 last = int(d.sram_load_last.value)
                 en = int(d.sram_load_en.value)
+                bank = int(d.sram_load_bank.value)
                 for i in range(2):
                     if en >> i & 1:
                         self.words[i][addr] = data
+                        self.bank_words[bank][addr] = data
                         self.loaded[i] += 1
                 if last:
                     await RisingEdge(d.clk)

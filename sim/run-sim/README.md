@@ -226,9 +226,9 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 
 | 内核 | 参考模型 | RTL 全系统(`--warps 4`) |
 |---|---|---|
-| `clear.S` | `make test` → `clear` | 1254 拍,行请求 38,32 个像素逐位一致 |
-| `gouraud.S` | `make test` → `gouraud` | 6112 拍,行请求 339,32 个顶点逐位一致 |
-| `matmul.S` | `make test` → `matmul` | 156234 拍,行请求 1895,1024 个元素逐位一致 |
+| `clear.S` | `make test` → `clear` | 1226 拍,行请求 36,32 个像素逐位一致 |
+| `gouraud.S` | `make test` → `gouraud` | 5706 拍,行请求 337,32 个顶点逐位一致 |
+| `matmul.S` | `make test` → `matmul` | 115480 拍,行请求 1893,1024 个元素逐位一致 |
 | `anim.S` | `make anim` | 每帧约 14855 拍(32×32),逐帧逐像素一致 |
 
 (上面的周期数是 4 warp、带 CP 命令缓存 `hw/rtl/cache/cmd_cache.sv` 的实测值;
@@ -238,7 +238,7 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 `fma.f32` 同语义),按位比较;`clear` 直接比较像素颜色;`anim` 按 `anim.S` 的公式
 重算整幅画面。
 
-`--warps` 只改"谁来算":`warps 8` 时 clear 1646 拍、gouraud 8520 拍(`matmul` 有
+`--warps` 只改"谁来算":`warps 8` 时 clear 1394 拍、gouraud 6280 拍(`matmul` 有
 共享内存/屏障,按 `CMDS.md` §4.1 只能 ≤4 warp,给 8 会被 CP 判 `LAUNCH_REJECT`)。
 
 ## 目录

@@ -4,7 +4,11 @@
 // 乘法/除法的中间结果按算法保留满位宽(69 位的乘积累加、6 位的注入常量等),
 // 其中若干高位只在 mulhu/divu/remu 这类路径之外用不到 —— 这些"未使用"是
 // 刻意留的位宽, 删掉会改变进位链结构, 所以在这里统一屏蔽 UNUSEDSIGNAL。
-module mdu import core_pkg::*; (
+module mdu import core_pkg::*; #(
+    // 发射 tag: 让调用者(EXU)在多个 lane 同时在飞时按 tag 回填结果。
+    // 8 lane 时 3 位; 与 EXU 的 LW 保持一致即可。
+    parameter int TAG_W = 3
+) (
     input  wire                      clk          ,
     input  wire                      rst          ,
     input  wire                      mdu_en       ,
@@ -15,6 +19,7 @@ module mdu import core_pkg::*; (
     input  wire                      mdu_gpr_we   ,
     input  wire [            31:0]   mdu_pc       ,
     input  wire [            31:0]   mdu_inst     ,
+    input  wire [       TAG_W-1:0]   mdu_tag      ,
     output wire                      mdu_ready    ,
     output wire                      mdu_done     ,
     output wire [            31:0]   mdu_result   ,
@@ -22,6 +27,7 @@ module mdu import core_pkg::*; (
     output wire                      mdu_done_gpr_we,
     output wire [            31:0]   mdu_done_pc  ,
     output wire [            31:0]   mdu_done_inst,
+    output wire [       TAG_W-1:0]   mdu_done_tag ,
     input  wire                      mdu_done_ack
 );
 
@@ -53,6 +59,7 @@ module mdu import core_pkg::*; (
     reg         mul_meta_gpr_we;
     reg  [31:0] mul_meta_pc;
     reg  [31:0] mul_meta_inst;
+    reg  [TAG_W-1:0] mul_meta_tag;
 
     wire [68:0] mul_product_sum;
     assign mul_product_sum = {1'b0, mul_s1_s} + {mul_s1_cout2, 1'b0};
@@ -171,6 +178,7 @@ module mdu import core_pkg::*; (
     reg        div_gwe [0:DIV_DEPTH-1];
     reg [31:0] div_pc  [0:DIV_DEPTH-1];
     reg [31:0] div_inst[0:DIV_DEPTH-1];
+    reg [TAG_W-1:0] div_tag[0:DIV_DEPTH-1];
 
     wire div_head_valid = div_v[DIV_DEPTH-1];
 
@@ -215,6 +223,7 @@ module mdu import core_pkg::*; (
     reg        comp_gwe    [0:COMP_DEPTH-1];
     reg [31:0] comp_pc     [0:COMP_DEPTH-1];
     reg [31:0] comp_inst   [0:COMP_DEPTH-1];
+    reg [TAG_W-1:0] comp_tag[0:COMP_DEPTH-1];
     reg [2:0]  comp_wr;
     reg [2:0]  comp_rd;
     reg [3:0]  comp_cnt;
@@ -227,6 +236,7 @@ module mdu import core_pkg::*; (
     assign mdu_done_gpr_we   = comp_gwe[comp_rd];
     assign mdu_done_pc       = comp_pc[comp_rd];
     assign mdu_done_inst     = comp_inst[comp_rd];
+    assign mdu_done_tag      = comp_tag[comp_rd];
 
     wire comp_has_1 = (comp_cnt <= (COMP_DEPTH - 1));
     wire comp_has_2 = (comp_cnt <= (COMP_DEPTH - 2));
@@ -300,6 +310,7 @@ module mdu import core_pkg::*; (
                     div_gwe[g]  <= mdu_gpr_we;
                     div_pc[g]   <= mdu_pc;
                     div_inst[g] <= mdu_inst;
+                    div_tag[g]  <= mdu_tag;
                     div_rem[g]  <= div_inject_rem;
                     div_out[g]  <= 1'b0;
                 end else if (div_shift) begin
@@ -316,6 +327,7 @@ module mdu import core_pkg::*; (
                         div_gwe[g]  <= div_gwe[g-1];
                         div_pc[g]   <= div_pc[g-1];
                         div_inst[g] <= div_inst[g-1];
+                        div_tag[g]  <= div_tag[g-1];
                         div_rem[g]  <= rem_next;
                         div_out[g]  <= src_out_mark;
                     end
@@ -340,6 +352,7 @@ module mdu import core_pkg::*; (
             mul_meta_gpr_we <= mdu_gpr_we;
             mul_meta_pc     <= mdu_pc;
             mul_meta_inst   <= mdu_inst;
+            mul_meta_tag    <= mdu_tag;
         end else if (mul_pop) begin
             mul_s1_valid <= 1'b0;
         end
@@ -362,6 +375,7 @@ module mdu import core_pkg::*; (
                 comp_gwe[comp_wr]    <= mul_meta_gpr_we;
                 comp_pc[comp_wr]     <= mul_meta_pc;
                 comp_inst[comp_wr]   <= mul_meta_inst;
+                comp_tag[comp_wr]    <= mul_meta_tag;
             end
             if (div_push) begin
                 comp_valid[comp_wr + {{2{1'b0}}, mul_push}]  <= 1'b1;
@@ -370,6 +384,7 @@ module mdu import core_pkg::*; (
                 comp_gwe[comp_wr + {{2{1'b0}}, mul_push}]    <= div_gwe[div_sel_stage];
                 comp_pc[comp_wr + {{2{1'b0}}, mul_push}]     <= div_pc[div_sel_stage];
                 comp_inst[comp_wr + {{2{1'b0}}, mul_push}]   <= div_inst[div_sel_stage];
+                comp_tag[comp_wr + {{2{1'b0}}, mul_push}]    <= div_tag[div_sel_stage];
             end
             comp_cnt <= comp_cnt + {{3{1'b0}}, mul_push} + {{3{1'b0}}, div_push}
                                  - {{3{1'b0}}, comp_pop};

@@ -87,6 +87,7 @@ module gpu_system #(
     logic [1:0]  cp_sm_err_clr;
 
     logic [1:0]  cp_sram_load_en, cp_sram_load_last, cp_sram_load_done, cp_sram_err_ovf;
+    logic        cp_sram_load_bank, cp_sm_fetch_bank;
     logic [12:0] cp_sram_load_addr;
     logic [31:0] cp_sram_load_data;
 
@@ -154,6 +155,8 @@ module gpu_system #(
         .cc_stream       (ctr_cc_stream    ),
 
         .sram_load_en   (cp_sram_load_en   ), 
+        .sram_load_bank (cp_sram_load_bank ),
+        .sm_fetch_bank  (cp_sm_fetch_bank  ),
         .sram_load_addr (cp_sram_load_addr ),
         .sram_load_data (cp_sram_load_data ), 
         .sram_load_last (cp_sram_load_last ),
@@ -207,6 +210,8 @@ module gpu_system #(
         .launch_flags   (cp_launch_flags      ),
         .warp_base      (3'd0                 ),
         .sram_load_en   (cp_sram_load_en[0]   ), 
+        .sram_load_bank (cp_sram_load_bank    ),
+        .fetch_bank     (cp_sm_fetch_bank     ),
         .sram_load_addr (cp_sram_load_addr    ),
         .sram_load_data (cp_sram_load_data    ), 
         .sram_load_last (cp_sram_load_last[0] ),
@@ -243,6 +248,8 @@ module gpu_system #(
         .launch_flags   (cp_launch_flags      ),
         .warp_base      (3'd4                 ),
         .sram_load_en   (cp_sram_load_en[1]   ), 
+        .sram_load_bank (cp_sram_load_bank    ),
+        .fetch_bank     (cp_sm_fetch_bank     ),
         .sram_load_addr (cp_sram_load_addr    ),
         .sram_load_data (cp_sram_load_data    ), 
         .sram_load_last (cp_sram_load_last[1] ),

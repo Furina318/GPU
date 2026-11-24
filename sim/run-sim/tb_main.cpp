@@ -675,12 +675,15 @@ int main(int argc, char** argv)
     }
     // ---- 4. 命令环: LOAD_KERNEL 先跑完, 之后的每一帧再追加 PARAMS/LAUNCH/WAIT ----    // ---- 4. 命令环: LOAD_KERNEL 先跑完, 之后的每一帧再追加 PARAMS/LAUNCH/WAIT ----
     gpu::api::Gpu gpu(g_port);
+    const uint64_t cyc_load0 = cyc;
     if (!gpu.load_kernel(image, IMG_BASE, 0x3, max_cycles)) {
         std::fprintf(stderr, "LOAD_KERNEL 失败: %s\n", gpu.error().c_str());
         gpu.dump(stderr);
         return 3;
     }
-    std::printf("LOAD_KERNEL 完成\n");
+    std::printf("LOAD_KERNEL 完成: %llu 周期(%u 字, %.2f 拍/字)\n",
+                (unsigned long long)(cyc - cyc_load0), img.size_bytes / 4,
+                double(cyc - cyc_load0) / double(img.size_bytes / 4));
 
 #if defined(RUNSIM_HAVE_SDL)
     Viewer viewer;

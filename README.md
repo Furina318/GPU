@@ -26,7 +26,7 @@
 | 着色器核(SM) | 2 个;每核 4 warp × 8 lane = 32 线程;32 位整数寄存器 32 个 + FP32 寄存器 32 个 + 谓词 p0–p3 |
 | 指令集 | RV32IMF 子集 + SIMT 扩展(`br.simt` / `ipdom` / `bar.sync` / `exit` / `tmov` / `wmov`);无字节访存、无 atomics(见 [ISA §10](docs/ISA.md#10-已知限制与扩展路线)) |
 | SIMT 栈 | 每 warp 8 级,帧含 fall_pc / mask_pending |
-| 存储 | 每 SM:指令 SRAM 16KB(4096 条,由 CP 预加载)+ 共享 SRAM 16KB(8 bank) |
+| 存储 | 每 SM:指令 SRAM **2×16KB 双 bank**(每 bank 4096 条,由 CP 预加载/可预加载下一个 kernel)+ 共享 SRAM 16KB(8 bank) |
 | 命令处理器 | 环形命令队列、256 个信号量、内建 MMIO 从口;21 态 FSM,阻塞式顺序执行 |
 | 2D 引擎 | 5 条命令(填充 / 位块传送 / 三角形光栅化 / 设寄存器 / 冲刷);填充 1 像素/拍 |
 | 矩阵引擎 | 16×16 INT8 GEMM;命令 `0x18`,完成与错误状态在 CP MMIO |
@@ -53,7 +53,8 @@ make sg                   # sw/sg/*.sg → build/sg/*.bin
 
 # 4) RTL 单元/子系统测试(cocotb + Verilator)
 cd tb && make setup       # 一次性:安装固定版本 Verilator 到 tb/.tools
-make test                 # 跑全部 23 个 DUT 配置 / 131 个用例
+make test                 # 默认: 11 个关键 DUT / 108 个用例(快速回归)
+make test-all             # 全部 23 个 DUT 配置 / 135 个用例(含叶子模块)
 make dut DUT=cp           # 单个 DUT;可加 TEST=<正则> 过滤用例
 
 # 5) RTL 全系统仿真:整颗 GPU(CP + 2×SM + 内存子系统 + DDR)跑真实内核
@@ -84,7 +85,7 @@ make -C sim/run-sim check     # 依次跑 clear / gouraud / matmul / anim 并与
 | `sim/simulator/` | C++ 全系统模拟器:参考模型(`src/`、`shader/`、`2D-engine/`)、内核校验、demo、调试器 |
 | `sim/run-sim/` | RTL 全系统仿真:Verilator 测试台把 CP + 2×SM + 内存子系统连起来跑 `sw/kernels/*.S` |
 | `sw/` | 汇编器 `assembly.py`、sg 语言编译器 `compiler.py`、内核 `kernels/*.S`、demo `demo/`、语言手册 `grammer.md` |
-| `tb/` | cocotb 测试平台:23 个 DUT 配置、131 个用例;`README.md` 是测试指南 |
+| `tb/` | cocotb 测试平台:23 个 DUT 配置、135 个用例;默认 `make test` 跑 11 个关键 DUT,`make test-all` 跑全部;`README.md` 是测试指南 |
 
 ## 4. 文档地图
 
@@ -105,7 +106,7 @@ make -C sim/run-sim check     # 依次跑 clear / gouraud / matmul / anim 并与
 **已实现并验证**
 
 - 指令集与着色器核:`fetch` / `simt_stack` / `instr_mem` / `decode` / `exu` / `lsu` / `core` 全部实现并有 cocotb 覆盖;四个内核在参考模型上全部跑通(clear / gouraud / matmul / abs)。
-- RTL 全系统:`sim/run-sim/` 里 CP + 2×SM + 内存子系统 + DDR 连起来,`clear` / `gouraud` / `matmul` 三个内核与参考模型**逐位一致**(2166 / 7720 / 173438 拍)。
+- RTL 全系统:`sim/run-sim/` 里 CP + 2×SM + 内存子系统 + DDR 连起来,`clear` / `gouraud` / `matmul` 三个内核与参考模型**逐位一致**(1226 / 5706 / 115480 拍)。
 - FPU:5 个 DUT、30 个用例,Finite/NaN/Subnormal/五种舍入模式全覆盖;C++ 参考模型 `make test` 全绿(95 项)。
 - CP:全部命令、MMIO 寄存器、错误码与复位语义实现;15 个 cocotb 用例覆盖正例与错误路径,`--werror` 零 lint 警告。
 - 内存子系统:共享内存(bank 并行 + 冲突计费)、合并器、写合并缓冲、行读写、区域解码、3 主 AXI 仲裁、性能计数器都有独立用例。

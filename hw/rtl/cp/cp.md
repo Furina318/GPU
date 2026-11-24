@@ -710,29 +710,34 @@ HEAD"，`CP_ERROR` + `CMD_HEAD` 两个寄存器就能定位到出错的命令。
 
 ## 14. 时序与性能备忘
 
-单条命令的周期数 = `取命令` + `执行` + `收尾`：
+### 14.0 异步 LAUNCH + 双 I-SRAM bank（本次新增）
 
-| 阶段 | 周期 | 备注 |
-|------|------|------|
-| `ST_IDLE→LOADW` | 1 | 空队列敲门是 0 |
-| 取 word0/word1 | 2（命令缓存命中）/ +两段 8 拍突发 | 缓存未命中才走内存；见 §2.3 |
-| 补命令体 | `len-2`（行命中） | 每字 1 拍 |
-| `ST_DECODE` | 1 | |
-| `ST_EXEC` | 1 | |
-| 内存操作 | 3～5（单字读）/ 5～7（单字写） | 读: req→ack→一拍数据；写: req→ack→完成应答 |
-| `ST_UPD_FIN` | 1（无信号量）/ +6～8（有信号量） | |
-| 行未命中的惩罚 | +20～22 | 16 拍数据 + 回话一拍 + 握手；`cmd_cache` 命中后这条基本消失(命令环 4KB 全驻留)，并靠顺序预取摊薄 |
+- `instr_mem` 两个 16KB bank,`load_bank`/`fetch_bank` 分开;CP 的 `LOAD_KERNEL` 写 `~active_bank`,
+  `LAUNCH` 时才把 `active_bank` 切到 `loaded_bank`。
+- `cmd_flags[2] = ASYNC_LAUNCH` 只对 `LAUNCH` 有效: 分发后 CP 继续推进 `HEAD`;完成监视器
+  `async_active_q/async_fired_q` 在 `SM_DONE` 时置 pending,主 FSM 的 `ST_ASYNC_FIN` 统一做
+  `SEM[signal_id] += 1` 与 `IRQ_LAUNCH_DONE`;`SM_ERROR`/超时置 `CP_ERROR`,不写信号量。
+- 异步 kernel 在跑时, `LOAD_KERNEL` 可以写非活跃 bank;`WAIT`/`PARAMS`/下一次 `LAUNCH`/`FENCE`
+  在 `ST_EXEC` 里 gate 到 `ST_ASYNC_FIN`,等完成后再重新执行。
+- 这是"LAUNCH 非阻塞 + 下一个 kernel 预加载"的最小闭环;多命令在飞/多引擎并发仍未实现。
 
-所以：2 字 NOP 约 7 拍，5 字命令约 10 拍（都是命令缓存命中口径；未命中再 +18～20）；
-整套 `sim/run-sim` 上实测(4 warp)：clear 1240 拍、gouraud 6098 拍、matmul 156234 拍、
-anim 每帧 14851 拍。`LOAD_KERNEL` 每字约 2～3 拍
-（读行 + 写 SRAM + CRC 三件事并行）；`PARAMS` 每字 4～5 拍（一次写握手）；轮询空转
-每 10～12 拍一次内存读。
 
-镜像读**不占命令缓存**（§9.3 的 `OP_RD_STREAM`）：默认 4KB 环和 4KB 镜像区在行号上
-正好同余，镜像若走 `cmd_cache`，每一行都会顶掉一行命令环，而且镜像行只读一次、永远
-不会命中。旁路后 `cc_hit/cc_miss` 只统计命令环，稳定态命中率接近 100%，镜像行数由
-`cc_stream` 单独报。
+### 14.0 LOAD_KERNEL 行双缓冲（本次新增）
+
+`ST_LOADK` 不再"读满 16 拍 → 写 16 拍"串行，而是：
+
+- 两个 16 字 buffer，`img_prod[2]`/`img_cons[2]` 做生产/消费 toggle（读引擎只翻 prod，主 FSM 只翻 cons）；
+- 读引擎把下一行读进另一个 buffer，主 FSM 同时把当前行写进指令 SRAM；
+- 每行从约 `16 读 + 16 写 + 握手 ≈ 34–36` 拍降到约 **18 拍/行**（读与写重叠）；
+- CRC 和镜像头仍在写侧算，时序不变；`ST_LOADK` 只等 `img_prod != img_cons` 的 buffer。
+
+注意 `sim/run-sim` 打印的 `LOAD_KERNEL 完成: N 周期` 包含 **host 通过 MMIO 上传镜像** 的时间，
+不是纯 CP 加载时间；CP 内部的行节奏以 `tb` 的 CP 用例/波形为准。
+
+> 试过的 1 级命令 lookahead 没有保留：驱动按 CMDS §2.1 把每条命令补齐到 64B，
+> `HEAD` 的下一条是 **padding NOP** 而不是真实命令，depth-1 lookahead 只能预取到 NOP，
+> 对启动时间没有帮助。真正的非阻塞需要让 CP 在等 SM 时继续解析/跳过 NOP，或做
+> 异步 LAUNCH + 完成监视器（见 §13 后续工作），不是加一个寄存器就能解决。
 
 ---
 
@@ -783,7 +788,7 @@ anim 每帧 14851 拍。`LOAD_KERNEL` 每字约 2～3 拍
 |----------|------|
 | 模块拆分 `cp_fsm.sv / cmd_fetch.sv / kernel_loader.sv / sem_unit.sv / launch_unit.sv / engine_unit.sv / cp_err.sv` | 只有 `cp.sv` + `cp_regs.sv` + `cmd_decode.sv` + `axil_slave.sv` + `crc32_word.sv` |
 | `ST_PARAMS_RET`、`ST_LENCHK`、`ST_UPD` 等状态 | 不存在；`ST_PARAMS` 直接回自己，长度检查合在 `ST_LOADW`，`ST_UPD_FIN` 就是收尾 |
-| "21 个状态" | 18 个（`cp.sv:150`） |
+| "21 个状态" | 20 个（含异步完成态 `ST_ASYNC_FIN`/`ST_ASYNC_WR`） |
 | 信号名 `s_axil_*`、`eng_error_ext` | 实际是 `s_aw*` / `s_w*` / `s_ar*` / `s_r*`，引擎错误走 `gemm_error` / `2d_error` |
 | WAIT 只要求地址对齐 | 还要求 `>= MMIO_END`（`cmd_decode.sv:109`） |
 
@@ -791,7 +796,7 @@ anim 每帧 14851 拍。`LOAD_KERNEL` 每字约 2～3 拍
 
 ## 16. 验证
 
-### 16.1 用例清单（`tb/tests/cp/test_cp.py`，15 个）
+### 16.1 用例清单（`tb/tests/cp/test_cp.py`，20 个）
 
 | 用例 | 覆盖 |
 |------|------|
@@ -810,6 +815,11 @@ anim 每帧 14851 拍。`LOAD_KERNEL` 每字约 2～3 拍
 | `test_engine_fault_does_not_signal` | 引擎报错 ⇒ 不加信号量 |
 | `test_cp_reset_semantics` | `CP_RESET` 六件事、不清的项 |
 | `test_bus_error_on_queue_read` | 内存口 `err` ⇒ `CPERR_BUS` |
+| `test_rewind_republish_reads_new_bytes` | `CMD_HEAD` 回卷重放时命令缓存看到新字节 |
+| `test_padded_launch_then_signal` | 64B 补齐命令 + LAUNCH 后 SIGNAL 按序执行 |
+| `test_async_launch_preloads_next_bank` | 异步 LAUNCH + A 运行中把 B 装进非活跃 bank |
+| `test_async_launch_sm_fault` | 异步 kernel 报错 ⇒ SM_FAULT、不写信号量 |
+| `test_async_launch_timeout` | 异步 kernel 超时 ⇒ TIMEOUT、不写信号量 |
 
 `test_crc32.py` 用 zlib 交叉验证 `crc32_word`。
 
@@ -819,7 +829,7 @@ anim 每帧 14851 拍。`LOAD_KERNEL` 每字约 2～3 拍
 # 1) 静态检查(整颗 SoC, -Wall)
 make -C sim/run-sim lint
 
-# 2) CP 的 cocotb 用例(15 个)
+# 2) CP 的 cocotb 用例(20 个)
 make -C tb dut DUT=cp                 # 或 make -C tb test 跑全部 DUT
 make -C tb dut DUT=cp TEST=test_nop   # 只跑名字匹配的用例
 make -C tb waves DUT=cp               # 带波形

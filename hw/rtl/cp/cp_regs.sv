@@ -72,6 +72,7 @@ module cp_regs import cp_pkg::*; #(
     input  wire         doorbell_ack     ,
     input  wire         img_we           ,   // LOAD_KERNEL 完成:记镜像 + 置 KERNEL_MASK
     input  wire [1:0]   img_sm_mask      ,
+    input  wire         img_bank         ,   // 0/1: 镜像装在哪个 bank
     input  wire [31:0]  img_entry_w      ,
     input  wire [31:0]  img_size_w       ,
     input  wire [31:0]  img_flags_w      ,
@@ -202,12 +203,10 @@ module cp_regs import cp_pkg::*; #(
 
             if (img_we) begin
                 kernel_mask <= kernel_mask | img_sm_mask;
-                for (int i = 0; i < 2; i++)
-                    if (img_sm_mask[i]) begin
-                        img_entry[i] <= img_entry_w;
-                        img_size [i] <= img_size_w;
-                        img_flags[i] <= img_flags_w;
-                    end
+                // 元数据按 bank 存: 两个 SM 共用同一份镜像
+                img_entry[img_bank] <= img_entry_w;
+                img_size [img_bank] <= img_size_w;
+                img_flags[img_bank] <= img_flags_w;
             end
 
             // 外部/内部(命令)写

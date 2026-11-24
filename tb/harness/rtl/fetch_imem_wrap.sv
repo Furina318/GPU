@@ -104,12 +104,14 @@ module fetch_imem_wrap #(
         .clk        (clk                    ),
         .rst        (rst                    ),
         .load_en    (load_en                ),
+        .load_bank  (1'b0                   ),
         .load_addr  (load_addr              ),
         .load_data  (load_data              ),
         .load_last  (load_last              ),
         .load_done  (load_done              ),
         .err_ovf    (err_ovf                ),
         .fetch_en   (imem_on                ),
+        .fetch_bank (1'b0                   ),
         .fetch_addr (imem_pc[ADDR_W+1:2]    ),   // 字节地址 → 字地址(PC 已由 fetch 查过)
         .fetch_data (imem_inst              )
     );

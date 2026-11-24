@@ -26,9 +26,11 @@ module core import core_pkg::*; #(
     /* verilator lint_off UNUSEDSIGNAL */
     input  wire [3:0]              launch_flags   ,   // 只影响 CP 的准入检查, SM 侧不解释
     /* verilator lint_on UNUSEDSIGNAL */
+    input  wire                    fetch_bank     ,   // 本 SM 当前从哪个 bank 取指
 
     // ---- CP: 指令预加载 ----
     input  wire                    sram_load_en   ,
+    input  wire                    sram_load_bank ,   // 0/1: 写哪个 bank
     input  wire [12:0]             sram_load_addr ,
     input  wire [31:0]             sram_load_data ,
     input  wire                    sram_load_last ,
@@ -75,12 +77,14 @@ module core import core_pkg::*; #(
         .clk        (clk),
         .rst        (rst),
         .load_en    (sram_load_en),
+        .load_bank  (sram_load_bank),
         .load_addr  (sram_load_addr[`CLOG_INSTR:0]),
         .load_data  (sram_load_data),
         .load_last  (sram_load_last),
         .load_done  (sram_load_done),
         .err_ovf    (sram_load_ovf),
         .fetch_en   (imem_fetch_en),
+        .fetch_bank (fetch_bank),
         .fetch_addr (imem_fetch_addr),
         .fetch_data (imem_fetch_data)
     );
@@ -193,20 +197,22 @@ module core import core_pkg::*; #(
     logic             sm_halt;
 
     // ---- FPU(每 SM 一个, 4 个 warp 共享) ----
-    // 一个 warp 同一时刻最多一条 op 在飞, 所以只需要"选一条请求送进 FPU" +
-    // "按 fpu_id 把结果送回发起的 warp" 这两件事, 不需要结果队列。
+    // P0-1: 一个 warp 可以把 8 个 lane 连续发进 FPU, 所以 fpu_id 不再只是 warp
+    // 号, 而是 {warp, lane} 的 tag; 结果按 tag 路由回对应 warp 的对应 lane。
+    localparam int FPU_LANE_W = $clog2(LANES);
+    localparam int FPU_TAG_W  = WARPS_W + FPU_LANE_W;
     logic [WARPS-1:0]        f_req;
+    logic [WARPS-1:0][FPU_LANE_W-1:0] f_lane;
     logic [WARPS-1:0][6:0]   f_op;
     logic [WARPS-1:0][2:0]   f_rm;
     logic [WARPS-1:0][31:0]  f_src1, f_src2, f_src3;
     logic [WARPS-1:0]        f_ready, f_rsp;
+    logic [WARPS-1:0][FPU_LANE_W-1:0] f_rsp_lane;
+    logic [WARPS-1:0][FPU_TAG_W-1:0] f_tag;
     logic [31:0]             f_result;
     logic                    fpu_any, fpu_rdy, fpu_out;
     logic [WARPS_W-1:0]      fpu_sel, fpu_ptr;
-    /* verilator lint_off UNUSEDSIGNAL */
-    // fpu 的 ID_WIDTH = 5(见 fpu.v), SM 侧只有 4 个 warp, 高 3 位不参与路由
-    logic [4:0]              fpu_id_o;
-    /* verilator lint_on UNUSEDSIGNAL */
+    logic [FPU_TAG_W-1:0]    fpu_id_o;
     logic [4:0]              fpu_fflags_unused;
 
     // 共享端口的轮转仲裁: 从 ptr 之后开始, 找第一个请求者。
@@ -230,7 +236,7 @@ module core import core_pkg::*; #(
         else if (fpu_any && fpu_rdy) fpu_ptr <= fpu_sel + WARPS_W'(1);
     end
 
-    fpu #(.ID_WIDTH(5)) u_fpu (
+    fpu #(.ID_WIDTH(FPU_TAG_W)) u_fpu (
         .clk       (clk),
         .rst       (rst),
         .valid     (fpu_any),
@@ -241,8 +247,8 @@ module core import core_pkg::*; #(
         .src2      (f_src2[fpu_sel]),
         .src3      (f_src3[fpu_sel]),
         .flush     (1'b0),
-        .flush_id  (5'd0),
-        .fpu_id    ({{(5-WARPS_W){1'b0}}, fpu_sel}),
+        .flush_id  (FPU_TAG_W'(0)),
+        .fpu_id    (f_tag[fpu_sel]),
         .fpu_valid (fpu_out),
         .fpu_id_o  (fpu_id_o),
         .fpu_result(f_result),
@@ -491,8 +497,11 @@ module core import core_pkg::*; #(
             end
 
             // FPU 的发起许可与结果路由(每个 warp 一份)
-            assign f_ready[W] = fpu_any && fpu_rdy && (fpu_sel == WARPS_W'(W));
-            assign f_rsp[W]   = fpu_out && (fpu_id_o[WARPS_W-1:0] == WARPS_W'(W));
+            assign f_ready[W]    = fpu_any && fpu_rdy && (fpu_sel == WARPS_W'(W));
+            assign f_rsp[W]      = fpu_out &&
+                                   (fpu_id_o[FPU_LANE_W +: WARPS_W] == WARPS_W'(W));
+            assign f_rsp_lane[W] = fpu_id_o[FPU_LANE_W-1:0];
+            assign f_tag[W]      = {WARPS_W'(W), f_lane[W]};
 
             // ---------------- exu ----------------
             exu #(.LANES(LANES)) u_exu (
@@ -535,6 +544,7 @@ module core import core_pkg::*; #(
                 .mem_err        (x_mem_err),
                 .mem_err_code   (x_mem_err_code),
                 .fpu_req        (f_req[W]),
+                .fpu_lane       (f_lane[W]),
                 .fpu_op         (f_op[W]),
                 .fpu_rm         (f_rm[W]),
                 .fpu_src1       (f_src1[W]),
@@ -542,6 +552,7 @@ module core import core_pkg::*; #(
                 .fpu_src3       (f_src3[W]),
                 .fpu_ready      (f_ready[W]),
                 .fpu_rsp_valid  (f_rsp[W]),
+                .fpu_rsp_lane   (f_rsp_lane[W]),
                 .fpu_result     (f_result),
                 .exu_err        (x_exu_err),
                 .exu_err_code   (x_exu_err_code),

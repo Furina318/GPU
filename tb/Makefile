@@ -2,7 +2,8 @@
 #
 #   make            # same as `make test`
 #   make setup      # one-time: install the pinned Verilator into tb/.tools
-#   make test       # run every registered DUT on Verilator
+#   make test       # run the essential DUTs on Verilator (fast, default)
+#   make test-all   # run every registered DUT (includes leaf/unit tests)
 #   make list       # show registered DUTs
 #   make dut DUT=fpu
 #   make waves DUT=fpu
@@ -30,7 +31,7 @@ ifneq ($(WAVES),)
 RUNFLAGS += --waves
 endif
 
-.PHONY: all test setup list dut waves icarus clean icarus-all help
+.PHONY: all test test-all setup list dut waves icarus clean icarus-all help
 
 all: test
 
@@ -43,6 +44,9 @@ setup:
 
 # -- run -------------------------------------------------------------------
 test:
+	$(RUN) --essential $(RUNFLAGS)
+
+test-all:
 	$(RUN) --all $(RUNFLAGS)
 
 dut:

@@ -46,7 +46,8 @@ module cmd_decode import cp_pkg::*; (
 
         // 通用头检查
         if (len < 16'd2)                                  bad = 1'b1;   // 命令至少 2 字
-        else if (flags != 6'h0)                           bad = 1'b1;   // cmd_flags 保留位(bit2..7)
+        else if ((flags[7:3] != 5'h0) ||
+                 (flags[2] && (opcode != `CMD_LAUNCH)))    bad = 1'b1;   // bit2 只给异步 LAUNCH
         else if (signal_id != SEM_NONE && signal_id >= 16'h0100) bad = 1'b1;  // 保留区
         else if (wait_id   != SEM_NONE && wait_id   >= 16'h0100) bad = 1'b1;
         else                                              bad = 1'b0;

@@ -6,7 +6,8 @@ Python-based verification for the SimpleGPU RTL, driven by
 
 ```bash
 make -C tb setup     # one time: install a working Verilator into tb/.tools
-make -C tb test      # run every registered DUT
+make -C tb test      # run the essential DUTs (fast, default)
+make -C tb test-all  # run every registered DUT (leaf/unit tests included)
 make -C tb dut DUT=fpu
 ```
 
@@ -18,7 +19,8 @@ make -C tb dut DUT=fpu
 |---|---|
 | `make -C tb setup` | installs Verilator 5.48 from PyPI into `tb/.tools/` and creates the shim the build needs |
 | `make -C tb list` | show the registered DUTs |
-| `make -C tb test` | run all DUTs on Verilator |
+| `make -C tb test` | run the essential DUTs on Verilator (fast, default) |
+| `make -C tb test-all` | run every registered DUT on Verilator |
 | `make -C tb dut DUT=fpu` | run one DUT |
 | `make -C tb dut DUT=fpu TEST=fma_random` | run one test (regex filter) |
 | `make -C tb waves DUT=fpu` | same, with a VCD dump |

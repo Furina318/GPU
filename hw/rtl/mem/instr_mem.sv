@@ -10,6 +10,7 @@ module instr_mem #(
 
     // CP 预加载(LOAD_KERNEL)
     input  wire              load_en    ,
+    input  wire              load_bank  ,   // 0/1: 双 bank, LOAD_KERNEL 写非活跃 bank
     input  wire [ADDR_W:0]   load_addr  ,
     input  wire [31:0]       load_data  ,
     input  wire              load_last  ,   // 这一拍是最后一个字 ⇒ 下一拍 load_done
@@ -18,10 +19,12 @@ module instr_mem #(
 
     // 取指(PC[ADDR_W+1:2])
     input  wire              fetch_en   ,
+    input  wire              fetch_bank ,   // CP 的 active_bank
     input  wire [ADDR_W-1:0] fetch_addr ,
     output logic [31:0]      fetch_data
 );
-    logic [31:0] sram [0:NUM_WORDS-1];
+    // 两个 16KB bank: 运行中的 kernel 从 fetch_bank 取指, CP 可同时写另一个 bank。
+    logic [31:0] sram [0:1][0:NUM_WORDS-1];
 
     // 预加载口
     always_ff @(posedge clk) begin
@@ -34,7 +37,7 @@ module instr_mem #(
             if (load_en) begin
                 // 在 load_last 那一拍之前都要保持写, 收到 load_done 后 CP 立刻撤销 en
                 if (load_addr[ADDR_W]) err_ovf <= 1'b1;                    // 越界: 不写
-                else                   sram[load_addr[ADDR_W-1:0]] <= load_data;
+                else                   sram[load_bank][load_addr[ADDR_W-1:0]] <= load_data;
                 if (load_last) load_done <= 1'b1;
             end
         end
@@ -45,7 +48,7 @@ module instr_mem #(
             fetch_data <= 32'h0000_0000;
         end
         else if (fetch_en) begin
-            fetch_data <= sram[fetch_addr];
+            fetch_data <= sram[fetch_bank][fetch_addr];
         end
     end
 

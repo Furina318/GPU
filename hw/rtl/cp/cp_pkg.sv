@@ -56,6 +56,8 @@ package cp_pkg;
     localparam int CFLAG_SYNC        = 0;
     /* verilator lint_on UNUSEDPARAM */
     localparam int CFLAG_IRQ_ON_DONE = 1;
+    // LAUNCH 专用: 发起后不阻塞 CP, 由完成监视器在 SM_DONE 时补信号量/IRQ。
+    localparam int CFLAG_ASYNC_LAUNCH = 2;
 
     // IRQ 位
     localparam int IRQ_BIT_CP_ERROR    = 0;

@@ -1,0 +1,535 @@
+"""gfx2d 最小 2D 引擎的 cocotb 用例。
+
+DUT 是 `tb/harness/rtl/gfx2d_wrap.sv`:gfx2d + axi_ram_model。用例只从
+CP 风格命令口发 SET_REG/FILL/FLUSH, 然后经 host 旁路检查帧缓冲内容。
+"""
+
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import FallingEdge, RisingEdge, Timer
+
+from harness.lib.tb import Scoreboard
+
+FB_BASE = 0x1000_0000
+# 每个用例用不同的 4KB 窗口，避免同一仿真内上一个用例的 RAM 残留。
+FB0 = FB_BASE
+FB1 = FB_BASE + 0x1000
+FB2 = FB_BASE + 0x2000
+FB3 = FB_BASE + 0x3000
+FB4 = FB_BASE + 0x4000
+FB5 = FB_BASE + 0x5000
+FB6 = FB_BASE + 0x7000
+FB7 = FB_BASE + 0x8000
+SRC_BASE = FB_BASE + 0x6000
+
+OP_FILL = 0x10
+OP_BLIT = 0x11
+OP_SET_REG = 0x13
+OP_FLUSH = 0x14
+
+REG_FB_WIDTH = 0x00
+REG_FB_HEIGHT = 0x04
+REG_FB_STRIDE = 0x08
+REG_FB_FORMAT = 0x0C
+REG_SCISSOR_X = 0x10
+REG_SCISSOR_Y = 0x14
+REG_SCISSOR_W = 0x18
+REG_SCISSOR_H = 0x1C
+REG_BLEND_MODE = 0x20
+
+ERR_NONE = 0
+ERR_BAD_FORMAT = 1
+ERR_BAD_REG = 2
+ERR_BAD_ALIGN = 3
+ERR_OUT_OF_RANGE = 4
+ERR_BAD_PARAM = 6
+
+
+async def fresh(dut):
+    """启动时钟、复位、空闲所有输入。"""
+    cocotb.start_soon(Clock(dut.clk, 10, "ns").start())
+    dut.rst.value = 1
+    dut.cmd_valid.value = 0
+    dut.cmd_opcode.value = 0
+    dut.cmd_len.value = 0
+    dut.cmd_wvalid.value = 0
+    dut.cmd_wdata.value = 0
+    dut.cmd_wlast.value = 0
+    dut.err_clr.value = 0
+    dut.fb_base.value = FB_BASE
+    dut.hold_aw.value = 0
+    dut.host_we.value = 0
+    dut.host_addr.value = 0
+    dut.host_wdata.value = 0
+    for _ in range(3):
+        await RisingEdge(dut.clk)
+    dut.rst.value = 0
+    await FallingEdge(dut.clk)
+
+
+async def _wait_cmd_ready(dut, cycles=200):
+    for _ in range(cycles):
+        if int(dut.cmd_ready.value):
+            return
+        await FallingEdge(dut.clk)
+    raise AssertionError("cmd_ready 超时")
+
+
+async def send_cmd(dut, opcode: int, params: list[int]):
+    """发一条 2D 命令(两字头 + payload), 返回时 payload 已全部送出。"""
+    await FallingEdge(dut.clk)
+    dut.cmd_opcode.value = opcode
+    dut.cmd_len.value = 2 + len(params)
+    dut.cmd_valid.value = 1
+    await _wait_cmd_ready(dut)
+    await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+    dut.cmd_valid.value = 0
+
+    for i, p in enumerate(params):
+        dut.cmd_wvalid.value = 1
+        dut.cmd_wdata.value = p
+        dut.cmd_wlast.value = 1 if i == len(params) - 1 else 0
+        await _wait_cmd_ready(dut)
+        await RisingEdge(dut.clk)
+        await FallingEdge(dut.clk)
+        dut.cmd_wvalid.value = 0
+        dut.cmd_wlast.value = 0
+
+
+async def wait_done(dut, cycles=500):
+    """等待 DONE 或 ERROR; 返回 error code(0 表示正常完成)。"""
+    for i in range(cycles):
+        st = int(dut.status.value)
+        if st & 0x4:
+            return int(dut.error.value)
+        if (st & 0x2) and not (st & 0x1):
+            return ERR_NONE
+        await FallingEdge(dut.clk)
+    raise AssertionError(f"命令完成超时: status=0b{int(dut.status.value):03b}")
+
+
+async def clear_error(dut):
+    await FallingEdge(dut.clk)
+    dut.err_clr.value = 1
+    await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+    dut.err_clr.value = 0
+
+
+async def set_reg(dut, off: int, val: int):
+    await send_cmd(dut, OP_SET_REG, [off, val])
+    return await wait_done(dut)
+
+
+async def set_fb(dut, width: int, height: int, fmt: int, stride: int = 0,
+                 sx: int = 0, sy: int = 0, sw: int = 0, sh: int = 0,
+                 blend: int = 0, base: int = FB_BASE):
+    dut.fb_base.value = base
+    assert await set_reg(dut, REG_FB_WIDTH, width) == 0
+    assert await set_reg(dut, REG_FB_HEIGHT, height) == 0
+    assert await set_reg(dut, REG_FB_STRIDE, stride) == 0
+    assert await set_reg(dut, REG_FB_FORMAT, fmt) == 0
+    assert await set_reg(dut, REG_SCISSOR_X, sx) == 0
+    assert await set_reg(dut, REG_SCISSOR_Y, sy) == 0
+    assert await set_reg(dut, REG_SCISSOR_W, sw) == 0
+    assert await set_reg(dut, REG_SCISSOR_H, sh) == 0
+    assert await set_reg(dut, REG_BLEND_MODE, blend) == 0
+
+
+async def fill(dut, dst: int, color: int, x: int, y: int, w: int, h: int):
+    await send_cmd(dut, OP_FILL, [dst, color, (y << 16) | x, (h << 16) | w])
+    return await wait_done(dut)
+
+
+async def blit(dut, src: int, dst: int, x: int, y: int, w: int, h: int,
+               *, src_stride: int = 0, flags: int = 0, colkey: int = 0):
+    await send_cmd(dut, OP_BLIT,
+                   [src, dst, src_stride, (y << 16) | x,
+                    (h << 16) | w, flags, colkey])
+    return await wait_done(dut, cycles=20000)
+
+
+async def host_write(dut, addr: int, data: int):
+    await FallingEdge(dut.clk)
+    dut.host_we.value = 1
+    dut.host_addr.value = addr
+    dut.host_wdata.value = data
+    await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+    dut.host_we.value = 0
+    await Timer(1, "ns")
+
+
+async def host_read(dut, addr: int) -> int:
+    await FallingEdge(dut.clk)
+    dut.host_addr.value = addr
+    await Timer(1, "ns")
+    return int(dut.host_rdata.value)
+
+
+@cocotb.test()
+async def test_fill_argb8888(dut):
+    """ARGB8888 全行 FILL: 每像素整字写, 4 行各一个 32B AXI 写。"""
+    await fresh(dut)
+    sb = Scoreboard("argb_fill")
+    await set_fb(dut, 8, 4, 0)
+    color = 0xAABBCCDD
+    err = await fill(dut, FB0, color, 0, 0, 8, 4)
+    sb.check_int(err, ERR_NONE, "fill error")
+    for i in range(8 * 4):
+        sb.check(await host_read(dut, FB0 + 4 * i), color, f"word{i}")
+    sb.check_int(int(dut.stat_aw_cnt.value), 4, "AW 事务数")
+    sb.report()
+
+
+@cocotb.test()
+async def test_fill_rgb565_two_rows_one_line(dut):
+    """RGB565 8×2: 两行共 32B, ROP 合并成一条 AXI 行写。"""
+    await fresh(dut)
+    sb = Scoreboard("rgb565_fill")
+    await set_fb(dut, 8, 2, 1, base=FB1)
+    color = 0xF800  # red, 5-6-5
+    err = await fill(dut, FB1, color, 0, 0, 8, 2)
+    sb.check_int(err, ERR_NONE, "fill error")
+    for i in range(4):
+        sb.check(await host_read(dut, FB1 + 4 * i), 0xF800F800, f"word{i}")
+    sb.check_int(int(dut.stat_aw_cnt.value), 1, "AW 事务数")
+    sb.report()
+
+
+@cocotb.test()
+async def test_fill_rgb565_partial_byte_strobe(dut):
+    """RGB565 奇像素地址: 只写半字, 不得破坏同字另一半。"""
+    await fresh(dut)
+    sb = Scoreboard("rgb565_strobe")
+    await set_fb(dut, 8, 1, 1, base=FB2)
+    await host_write(dut, FB2, 0x11223344)
+    err = await fill(dut, FB2 + 2, 0xF800, 1, 0, 1, 1)
+    sb.check_int(err, ERR_NONE, "fill error")
+    sb.check(await host_read(dut, FB2), 0xF8003344, "高半字写保留低半字")
+    err = await fill(dut, FB2, 0x07E0, 0, 0, 1, 1)
+    sb.check_int(err, ERR_NONE, "fill low error")
+    sb.check(await host_read(dut, FB2), 0xF80007E0, "低半字写保留高半字")
+    sb.check_int(int(dut.stat_aw_cnt.value), 2, "AW 事务数")
+    sb.report()
+
+
+@cocotb.test()
+async def test_fill_scissor(dut):
+    """scissor 只裁剪写入区域, 区域外保持原值。"""
+    await fresh(dut)
+    sb = Scoreboard("scissor")
+    await set_fb(dut, 8, 4, 0, sx=2, sy=1, sw=4, sh=2, base=FB3)
+    color = 0x01020304
+    err = await fill(dut, FB3, color, 0, 0, 8, 4)
+    sb.check_int(err, ERR_NONE, "fill error")
+    for y in range(4):
+        for x in range(8):
+            in_roi = (2 <= x < 6) and (1 <= y < 3)
+            exp = color if in_roi else 0
+            got = await host_read(dut, FB3 + y * 32 + x * 4)
+            sb.check(got, exp, f"({x},{y})")
+    sb.report()
+
+
+@cocotb.test()
+async def test_fill_out_of_range(dut):
+    """w 超出 FB_WIDTH 且未被 scissor 完全包含 -> OUT_OF_RANGE。"""
+    await fresh(dut)
+    sb = Scoreboard("range")
+    await set_fb(dut, 8, 4, 0, base=FB0)
+    err = await fill(dut, FB_BASE, 0xFFFFFFFF, 0, 0, 9, 1)
+    sb.check_int(err, ERR_OUT_OF_RANGE, "error code")
+    await clear_error(dut)
+    sb.check_int(int(dut.status.value), 0, "clear 后 status")
+    sb.report()
+
+
+@cocotb.test()
+async def test_set_reg_bad_offset(dut):
+    """保留寄存器偏移 -> BAD_REG; 写任意值到 2D_ERROR 后恢复。"""
+    await fresh(dut)
+    sb = Scoreboard("bad_reg")
+    err = await set_reg(dut, 0x38, 0)
+    sb.check_int(err, ERR_BAD_REG, "error code")
+    await clear_error(dut)
+    sb.check_int(int(dut.cmd_ready.value), 1, "clear 后 cmd_ready")
+    sb.report()
+
+
+@cocotb.test()
+async def test_set_reg_reserved_upper_bits(dut):
+    """reg_off[31:16] 是保留位: 非零必须 BAD_REG, 不能按低 16 位写入。"""
+    await fresh(dut)
+    sb = Scoreboard("bad_reg_upper")
+    err = await set_reg(dut, 0x0001_0000, 0x1)
+    sb.check_int(err, ERR_BAD_REG, "error code")
+    await clear_error(dut)
+    sb.check_int(int(dut.cmd_ready.value), 1, "clear 后 cmd_ready")
+    sb.report()
+
+
+@cocotb.test()
+async def test_fill_blend_src_over(dut):
+    """BLEND_MODE=1: 先读目标, 再做 SRC_OVER; ARGB 8 位分量逐通道混合。"""
+    await fresh(dut)
+    sb = Scoreboard("fill_src_over")
+    await set_fb(dut, 8, 4, 0, blend=1, base=FB0)
+    await host_write(dut, FB0, 0xFF000000)          # 目标: 不透明黑
+    err = await fill(dut, FB0, 0x80FF0000, 0, 0, 1, 1)  # 源: 128 alpha 红
+    sb.check_int(err, ERR_NONE, "fill error")
+    sb.check_int(await host_read(dut, FB0), 0xBF800000, "SRC_OVER 像素")
+
+    # ADD: 饱和相加, 包含 alpha。
+    await set_fb(dut, 8, 4, 0, blend=2, base=FB0)
+    await host_write(dut, FB0, 0x40404040)
+    err = await fill(dut, FB0, 0x80FF0000, 0, 0, 1, 1)
+    sb.check_int(err, ERR_NONE, "ADD fill error")
+    sb.check_int(await host_read(dut, FB0), 0xC0FF4040, "ADD 像素")
+    sb.report()
+
+
+@cocotb.test()
+async def test_fill_dst_outside_fb_window(dut):
+    """dst_addr 必须在 CP 给的 FB_BASE 窗口内, 否则 OUT_OF_RANGE。"""
+    await fresh(dut)
+    sb = Scoreboard("fb_window")
+    await set_fb(dut, 8, 4, 0, base=FB4)
+    err = await fill(dut, FB4 + 0x1000, 0xFFFFFFFF, 0, 0, 2, 2)
+    sb.check_int(err, ERR_OUT_OF_RANGE, "dst 窗口外")
+    await clear_error(dut)
+    err = await fill(dut, FB4, 0xFFFFFFFF, 0, 0, 2, 2)
+    sb.check_int(err, ERR_NONE, "窗口内")
+    sb.report()
+
+
+@cocotb.test()
+async def test_rop_eight_entries_resident(dut):
+    """8 个不同 32B 行可同时驻留; 压住 AW 观察 max_used=8, 再放行完成。"""
+    await fresh(dut)
+    sb = Scoreboard("rop8")
+    await set_fb(dut, 8, 8, 0, base=FB4)
+    dut.hold_aw.value = 1
+    # FILL 参数: x|y 在 word4, w|h 在 word5; 这里 x=0,y=0,w=8,h=8。
+    await send_cmd(dut, OP_FILL, [FB4, 0x55667788, (0 << 16) | 0, (8 << 16) | 8])
+    for _ in range(2000):
+        if int(dut.rop_max_used.value) == 8:
+            break
+        await FallingEdge(dut.clk)
+    else:
+        raise AssertionError(f"ROP 未驻留 8 行: max_used={int(dut.rop_max_used.value)}")
+    sb.check_int(int(dut.rop_max_used.value), 8, "ROP 最大驻留")
+    dut.hold_aw.value = 0
+    err = await wait_done(dut, cycles=4000)
+    sb.check_int(err, ERR_NONE, "fill error")
+    sb.check_int(int(dut.stat_aw_cnt.value), 8, "8 行各一次 AW")
+    sb.report()
+
+
+
+@cocotb.test()
+async def test_blit_argb_same_format(dut):
+    """BLIT ARGB->ARGB: 逐像素拷贝, 源行只读一次。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_argb")
+    await set_fb(dut, 2, 2, 0, base=FB5)
+    vals = [0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00]
+    for i, v in enumerate(vals):
+        await host_write(dut, SRC_BASE + 4 * i, v)
+    err = await blit(dut, SRC_BASE, FB5, 0, 0, 2, 2)
+    sb.check_int(err, ERR_NONE, "blit error")
+    for i, v in enumerate(vals):
+        sb.check(await host_read(dut, FB5 + 4 * i), v, f"dst word{i}")
+    sb.check_int(int(dut.stat_ar_cnt.value), 1, "源行 AR 数")
+    sb.check_int(int(dut.stat_aw_cnt.value), 1, "目标行 AW 数")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_multiline_argb(dut):
+    """BLIT 8×2 ARGB: 源/目标各跨 2 个 32B 行, 每行只读一次。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_multiline")
+    await set_fb(dut, 8, 2, 0, base=FB7)
+    src = SRC_BASE + 0x800
+    vals = [0x01010101 * (i + 1) for i in range(16)]
+    for i, v in enumerate(vals):
+        await host_write(dut, src + 4 * i, v)
+    err = await blit(dut, src, FB7, 0, 0, 8, 2)
+    sb.check_int(err, ERR_NONE, "blit error")
+    for i, v in enumerate(vals):
+        sb.check(await host_read(dut, FB7 + 4 * i), v, f"word{i}")
+    sb.check_int(int(dut.stat_ar_cnt.value), 2, "源行 AR 数")
+    sb.check_int(int(dut.stat_aw_cnt.value), 2, "目标行 AW 数")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_argb_to_rgb565(dut):
+    """BLIT ARGB->RGB565: 每像素量化后按半字写入。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_argb_to_rgb565")
+    await set_fb(dut, 2, 2, 1, base=FB5)
+    src = SRC_BASE + 0x100
+    vals = [0xFF0000FF, 0xFF00FF00, 0xFFFF0000, 0xFFFFFFFF]
+    for i, v in enumerate(vals):
+        await host_write(dut, src + 4 * i, v)
+    err = await blit(dut, src, FB5, 0, 0, 2, 2)
+    sb.check_int(err, ERR_NONE, "blit error")
+    sb.check(await host_read(dut, FB5 + 0), 0x07E0001F, "row0")
+    sb.check(await host_read(dut, FB5 + 4), 0xFFFFF800, "row1")
+    sb.check_int(int(dut.stat_ar_cnt.value), 1, "源行 AR 数")
+    sb.check_int(int(dut.stat_aw_cnt.value), 1, "目标行 AW 数")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_rgb565_to_argb(dut):
+    """BLIT RGB565->ARGB: 5/6/5 扩展到 8/8/8, alpha=255。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_rgb565_to_argb")
+    await set_fb(dut, 2, 2, 0, base=FB6)
+    src = SRC_BASE + 0x200
+    await host_write(dut, src + 0, 0x07E0F800)
+    await host_write(dut, src + 4, 0xFFFF001F)
+    err = await blit(dut, src, FB6, 0, 0, 2, 2, flags=0x8)
+    sb.check_int(err, ERR_NONE, "blit error")
+    sb.check(await host_read(dut, FB6 + 0), 0xFFFF0000, "red")
+    sb.check(await host_read(dut, FB6 + 4), 0xFF00FF00, "green")
+    sb.check(await host_read(dut, FB6 + 8), 0xFF0000FF, "blue")
+    sb.check(await host_read(dut, FB6 + 12), 0xFFFFFFFF, "white")
+    sb.check_int(int(dut.stat_ar_cnt.value), 1, "源行 AR 数")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_flip_xy(dut):
+    """BLIT FLIP_X|FLIP_Y: 在目标坐标镜像。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_flip_xy")
+    await set_fb(dut, 2, 2, 0, base=FB5)
+    src = SRC_BASE + 0x300
+    vals = [0x11111111, 0x22222222, 0x33333333, 0x44444444]
+    for i, v in enumerate(vals):
+        await host_write(dut, src + 4 * i, v)
+    err = await blit(dut, src, FB5, 0, 0, 2, 2, flags=0x6)
+    sb.check_int(err, ERR_NONE, "blit error")
+    for i, v in enumerate([0x44444444, 0x33333333, 0x22222222, 0x11111111]):
+        sb.check(await host_read(dut, FB5 + 4 * i), v, f"word{i}")
+    sb.check_int(int(dut.stat_ar_cnt.value), 1, "源行 AR 数")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_colkey(dut):
+    """BLIT 颜色键: 命中像素不写目标, 其余照常。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_colkey")
+    await set_fb(dut, 3, 1, 0, base=FB6)
+    src = SRC_BASE + 0x400
+    vals = [0x11223344, 0x55667788, 0x99AABBCC]
+    for i, v in enumerate(vals):
+        await host_write(dut, src + 4 * i, v)
+        await host_write(dut, FB6 + 4 * i, 0xDEADBEEF)
+    err = await blit(dut, src, FB6, 0, 0, 3, 1, flags=0x1, colkey=vals[1])
+    sb.check_int(err, ERR_NONE, "blit error")
+    sb.check(await host_read(dut, FB6 + 0), vals[0], "copied0")
+    sb.check(await host_read(dut, FB6 + 4), 0xDEADBEEF, "colkey kept")
+    sb.check(await host_read(dut, FB6 + 8), vals[2], "copied2")
+    sb.check_int(int(dut.stat_aw_cnt.value), 1, "目标行 AW 数")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_src_stride(dut):
+    """BLIT 非紧凑源 stride: 每行起点按 stride 而不是 w*bpp。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_src_stride")
+    await set_fb(dut, 2, 2, 0, base=FB5)
+    src = SRC_BASE + 0x500
+    vals = [0xA0A0A0A0, 0xB1B1B1B1, 0xC2C2C2C2, 0xD3D3D3D3]
+    await host_write(dut, src + 0, vals[0])
+    await host_write(dut, src + 4, vals[1])
+    await host_write(dut, src + 16, vals[2])
+    await host_write(dut, src + 20, vals[3])
+    err = await blit(dut, src, FB5, 0, 0, 2, 2, src_stride=16)
+    sb.check_int(err, ERR_NONE, "blit error")
+    for i, v in enumerate(vals):
+        sb.check(await host_read(dut, FB5 + 4 * i), v, f"word{i}")
+    sb.check_int(int(dut.stat_ar_cnt.value), 1, "源行 AR 数")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_scissor(dut):
+    """BLIT scissor: 只拷贝裁剪区, 区外保持原值。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_scissor")
+    await set_fb(dut, 3, 1, 0, base=FB6, sx=1, sy=0, sw=1, sh=1)
+    src = SRC_BASE + 0x600
+    vals = [0x01020304, 0x05060708, 0x090A0B0C]
+    for i, v in enumerate(vals):
+        await host_write(dut, src + 4 * i, v)
+        await host_write(dut, FB6 + 4 * i, 0xCAFEBABE)
+    err = await blit(dut, src, FB6, 0, 0, 3, 1)
+    sb.check_int(err, ERR_NONE, "blit error")
+    sb.check(await host_read(dut, FB6 + 0), 0xCAFEBABE, "outside left")
+    sb.check(await host_read(dut, FB6 + 4), vals[1], "inside")
+    sb.check(await host_read(dut, FB6 + 8), 0xCAFEBABE, "outside right")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_errors(dut):
+    """BLIT 错误路径: 对齐/stride/窗口/MMIO/保留位/blend。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_errors")
+    await set_fb(dut, 4, 4, 0, base=FB5)
+    src = SRC_BASE + 0x700
+    await host_write(dut, src, 0x12345678)
+
+    async def expect_error(name, value, want, **kw):
+        await clear_error(dut)
+        got = await blit(dut, **kw)
+        sb.check_int(got, want, name)
+        sb.check_int(int(dut.status.value) & 0x4, 0x4, f"{name} ERROR bit")
+
+    await expect_error("src unaligned", 0, ERR_BAD_ALIGN,
+                       src=src + 2, dst=FB5, x=0, y=0, w=1, h=1)
+    await expect_error("stride unaligned", 0, ERR_BAD_ALIGN,
+                       src=src, dst=FB5, x=0, y=0, w=2, h=1, src_stride=6)
+    await expect_error("stride too small", 0, ERR_BAD_PARAM,
+                       src=src, dst=FB5, x=0, y=0, w=4, h=1, src_stride=4)
+    await expect_error("dst outside fb", 0, ERR_OUT_OF_RANGE,
+                       src=src, dst=FB5 + 0x1000, x=0, y=0, w=1, h=1)
+    await expect_error("src in mmio", 0, ERR_OUT_OF_RANGE,
+                       src=0x800, dst=FB5, x=0, y=0, w=1, h=1)
+    await expect_error("rect oob", 0, ERR_OUT_OF_RANGE,
+                       src=src, dst=FB5, x=3, y=0, w=2, h=1)
+    await expect_error("flags reserved", 0, ERR_BAD_PARAM,
+                       src=src, dst=FB5, x=0, y=0, w=1, h=1, flags=0x10)
+    await expect_error("stride reserved", 0, ERR_BAD_PARAM,
+                       src=src, dst=FB5, x=0, y=0, w=1, h=1,
+                       src_stride=0x1_0000)
+
+    await clear_error(dut)
+    await set_fb(dut, 4, 4, 1, base=FB5, blend=1)
+    await host_write(dut, src, 0x80FF0000)          # 源: 128 alpha 红
+    await host_write(dut, FB5, 0x0000001F)          # 目标: RGB565 蓝
+    got = await blit(dut, src, FB5, 0, 0, 1, 1)
+    sb.check_int(got, ERR_NONE, "blend blit error")
+    sb.check_int(await host_read(dut, FB5), 0x0000800F,
+                 "ARGB 源按 128 alpha 混到 RGB565 蓝")
+    sb.report()
+
+@cocotb.test()
+async def test_flush_empty(dut):
+    """空 ROP 的 FLUSH 应快速完成, 不产生 AXI 事务。"""
+    await fresh(dut)
+    sb = Scoreboard("flush")
+    await send_cmd(dut, OP_FLUSH, [])
+    err = await wait_done(dut)
+    sb.check_int(err, ERR_NONE, "flush error")
+    sb.check_int(int(dut.stat_aw_cnt.value), 0, "AW 事务数")
+    sb.report()

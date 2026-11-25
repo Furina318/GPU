@@ -1,6 +1,6 @@
 # 图形引擎(2D 填充 / 位块传送 / 三角形 + 3D 变换 / 深度 / 透视校正)规格 —— GFX.md
 
-版本 0.5 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ CMDS.md(命令集)· 变更记录见 [附录 B](#附录-b-变更记录)
+版本 0.9 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ CMDS.md(命令集)· 变更记录见 [附录 B](#附录-b-变更记录)
 
 > **读者指引**:本文档是 **2D 引擎(§1–§9)与 3D 引擎(§10)** 的**唯一权威** —— 命令参数编码(§4)、引擎寄存器(§3)、顶点与帧缓冲格式(§2)、光栅化与混合规则(§5/§6)都只在这里定义。
 > 写驱动/内核先读 §2 与 §4;实现引擎先读 §5 与 §6(逐像素可复现的规则);3D 的精度契约见 §10.10,性能设计原则见 §8/§8.1;查"为什么这么定"见 §2.1 与 `docs/HISTORY.md` §2。
@@ -153,9 +153,10 @@ RGB565 只用低 16b(高位忽略)。这样驱动不必做格式转换就能复�
 - 引擎寄存器**只能写、不能读**(写入路径唯一)。需要"读回"的场合由驱动自己记住写过的值。
   > 状态与错误为可观测性起见放在 CP 的 MMIO 窗口(与 GEMM 的 `0x60`/`0x64` 同一约定,CMDS §7):
   > `0x68 2D_STATUS`(bit0 BUSY、bit1 DONE、bit2 ERROR)、`0x6C 2D_ERROR`(枚举见 §7.3)。
-  > **成熟度**:2D 引擎的 **C++ 参考模型已实现**（`sim/simulator/2D-engine/gfx2d.cpp`，并有独立
-  > Python 参考逐像素对拍）；**RTL 尚未实现**，所以 RTL 侧这两个寄存器还没有值。状态矩阵见 SPEC §1.1，
-  > 不要把它读成“2D 引擎不存在”。
+  > **成熟度**:2D 引擎的 **C++ 参考模型已完整实现**（`sim/simulator/2D-engine/gfx2d.cpp`，并有独立
+  > Python 参考逐像素对拍）；**RTL 最小版已实现** `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_FLUSH`
+  > （`hw/rtl/gfx2d/`，ARGB8888/RGB565、字节 strobe、8 项 ROP、AXI4 读/写、目标读 +
+  > `BLEND_MODE` 0/1/2）；BLIT v1 支持翻转/颜色键/非紧凑 stride/scissor；DRAW 仍只有模型。状态矩阵见 SPEC §1.1，不要把它读成“2D 引擎不存在”。
 - `FB_WIDTH/HEIGHT/STRIDE/FORMAT` 必须在**任何** 2D 命令之前写好(`FB_WIDTH == 0` ⇒ `BAD_FORMAT`)。
   这取代了此前"帧缓冲尺寸/格式由 `FB_BASE` 与 GFX.md 共同描述"的悬空说法(SPEC §7-2 由此关闭)。
 
@@ -451,6 +452,8 @@ span 只改变访问范围/顺序，不改变 `e_i`、`l_i` 的定义。
 | 模块(golden model) | **Python 参考实现逐像素 diff** | `tests/gfx2d_ref.py`(§5/§6 的独立重写)+ `run_tests.py` 第 ⑪ 节,代表性场景逐像素一致 |
 | 系统 | 驱动 → CP → 2D → 读回帧缓冲 | `shader→2D` 用例(`gouraud` → `2D_DRAW`)与**参考应用 `sw/demo/car.cpp`**: 每帧 `FILL`+`BLIT`+`DRAW`(`wait_id` 等 LAUNCH) |
 | 边界 | 格式与舍入 | ARGB8888/RGB565、颜色键、翻转、裁剪框、`SRC_OVER` 混合、五类引擎错误都各有断言 |
+
+**RTL 最小版(v1)**:`2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_FLUSH` 已实现并有 20 个 cocotb 用例（ARGB8888 整字、RGB565 半字 strobe、ARGB↔RGB565、翻转、颜色键、非紧凑 stride、scissor、目标读 + `BLEND_MODE` 0/1/2、错误码、空 FLUSH）；FILL/BLIT 支持 AXI4 源读与目标读，`DRAW` 在命令层报 `BAD_PARAM`，不静默降级。RTL 已作为 `axi_arb` 第 4 个 master 接入 `sim/run-sim`；CP→2D 的真实 FILL/BLIT 端到端 smoke 已覆盖（`soc_2d`，2 个用例），当前验证是 DUT 直连 + CP→2D smoke + 全系统构建/四内核回归。
 
 **未实现(v2)**:纹理路径(`TEX_*` 寄存器可写但引擎不用)、带 uv 的顶点格式、`0x15–0x17` 三条保留命令
 (收到即报 `BAD_PARAM`,**不假装成功**)。CP 对 `0x10–0x17` 只做 CMDS §2.4 的长度校验(GFX.md §4 的固定长度),
@@ -772,8 +775,8 @@ setup(每三角形一次): invA = 1 / A
 
 ### 10.9 与 RTL 的关系、以及本节刻意留白的东西
 
-- **RTL 侧还没有 3D**:`hw/rtl` 里只有 2D 引擎的接口(`0x10–0x17` 的命令在 RTL 里是"长度校验后交给
-  引擎"的形式,3D 的 `0x1A–0x1C` 在 RTL 的 CP 译码里仍是保留区)。所以当前状态是
+- **RTL 侧还没有 3D**:`hw/rtl/gfx2d/` 已有 2D 引擎的最小 RTL(`0x10–0x17` 中只有
+  `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_FLUSH` 执行，`DRAW`/保留 opcode 报错),3D 的 `0x1A–0x1C` 在 RTL 的 CP 译码里仍是保留区。所以当前状态是
   **模拟器先跑通语义、RTL 后继跟进**;`IRQ_3D_DONE`(bit5)与 MMIO `0x70/0x74` 是模拟器的扩展,
   RTL 侧落地时要按 CMDS §7/§7.4 同步那两张表。
 - **2D 与 3D 的寄存器是各自一份**(`FB_WIDTH` 在 `0x00` vs `0x00`,但写入路径不同:`2D_SET_REG` vs
@@ -792,7 +795,7 @@ setup(每三角形一次): invA = 1 / A
 | P2 | 纹理与 uv | 2D 的 `TEX_*` 与 3D 都需要新顶点格式/纹理单元 |
 | P2 | 层次 Z / tile buffer | 高 overdraw 场景；需要 tile 元数据 |
 | P2 | 反向 Z / 深度函数 / 正面朝向 / MSAA | 寄存器空间 `0x44–0xFF`；MSAA 另需 resolve |
-| P2 | 加宽 AXI / 多 outstanding | 高分辨率/高帧率目标；`axi_arb` 当前 3 主口 |
+| P2 | 加宽 AXI / 多 outstanding | 高分辨率/高帧率目标；`axi_arb` 当前 4 主口(CP/SM0/SM1/2D)，3D 落地后 5 主 |
 | P2 | CP 流水线 / 多引擎并发 | CMDS §13-5；3D_DRAW 会挡住 2D HUD |
 
 ### 10.10 精度契约(3D，FP32 确定性)
@@ -849,9 +852,13 @@ v1 的 3D 插值**不使用 double 中间量**。参考模型 `tests/gfx3d_ref.p
 |---|---|---|
 | 1 | v0.1 | 首次落定本文档:§2 顶点与帧缓冲格式、§3 引擎寄存器、§4 五条 2D 命令的完整编码、§5 光栅化规则、§6 混合与格式转换、§7 完成/状态/错误、§8 性能目标 |
 | 2 | v0.2 | 参考模型落地回填:§9 改为验收清单,补 §9.3 参考应用(`car.cpp` 两种画法；v0.5 起计时口径改为 launch/引擎分列);§2.1/§4.1/§4.2/§6.3/§7.3 补写实现必须钉死的细节(`dst_addr` 锚点、颜色键按源格式比较、`src_stride` 下限、RGB565 的 G 用 63、保留 opcode ⇒ `BAD_PARAM`、`SET_REG` 越界 ⇒ `BAD_REG`);`FB_FORMAT=0` 由 RGBA8888 改为 **ARGB8888** |
-| 3 | v0.3(本次) | 手册化:删除跨文档冲突附录(移至 `docs/HISTORY.md` §2),附录改为版本摘要,头部加读者指引;规则本身无变化 |
+| 3 | v0.3 | 手册化:删除跨文档冲突附录(移至 `docs/HISTORY.md` §2),附录改为版本摘要,头部加读者指引;规则本身无变化 |
 
 | 4 | v0.4 | 新增 §10 **3D 引擎**:齐次顶点格式、14 个引擎寄存器、`0x1A–0x1C` 三条命令、透视除法/视口/背面剔除/深度测试/透视校正插值的逐像素规则、错误枚举与验证清单;§1 补与 2D 的分工边界 |
-| 5 | v0.5(本次) | 3D 插值改为 **FP32 确定性算法**(§10.5.2/§10.5.5/§10.10),参考模型与 C++ 模型同步并逐位对拍;§1 拆分 2D/全引擎排除表;§3 修正 2D 状态表述;§5.6 增加 span/增量/倒数的等价形式;§8 改为性能设计原则并新增 §8.1 共同取舍;§9.3 明确 launch 与引擎计时分开;§10.5.7 修正颜色写缓冲的理由;§10.9 增加扩展路线;§10.11 增加 3D 验收原则;文档只保留设计方向，不固化性能数值/成本 |
+| 5 | v0.5 | 3D 插值改为 **FP32 确定性算法**(§10.5.2/§10.5.5/§10.10),参考模型与 C++ 模型同步并逐位对拍;§1 拆分 2D/全引擎排除表;§3 修正 2D 状态表述;§5.6 增加 span/增量/倒数的等价形式;§8 改为性能设计原则并新增 §8.1 共同取舍;§9.3 明确 launch 与引擎计时分开;§10.5.7 修正颜色写缓冲的理由;§10.9 增加扩展路线;§10.11 增加 3D 验收原则;文档只保留设计方向，不固化性能数值/成本 |
+| 6 | v0.6 | 回填 2D 最小 RTL:`SET_REG`/`FILL`/`FLUSH`、ARGB8888/RGB565、字节 strobe、4 项 ROP、scissor/错误码;明确 BLIT/DRAW 与混合 1/2 仍只有模型;CP→2D 真实 FILL 端到端用例尚未补;9 个 gfx2d 用例 |
+| 7 | v0.7 | P0 收口:ROP 扩到 8×32B;CP 的 `FB_BASE` 以只读侧带送 2D 做 FILL 目标窗口校验;新增 `soc_2d` CP→2D 端到端 FILL smoke;`gfx2d` 用例 9→11 |
+| 8 | v0.8 | P1 读通路 + `2D_BLIT`:新增 AXI4 读 master/4×32B 行 cache;BLIT 支持 ARGB/RGB565、双向转换、FLIP_X/Y、COLKEY、非紧凑 stride、scissor;v1 仅 `BLEND_MODE=0`;`gfx2d` 用例 11→20,`soc_2d` 1→2 |
+| 9 | v0.9(本次) | P2 目标读 + 混合:`gfx2d_rop` 增加写缓冲读转发,`gfx2d_cmd` 增加 target-read/blend 状态与 `gfx2d_blend`(整数精确 SRC_OVER/ADD),FILL/BLIT 支持 `BLEND_MODE` 0/1/2、ARGB8888/RGB565 目标读;DRAW 仍无 RTL;20 个 gfx2d + 2 个 soc_2d 用例 |
 
 > 每条改动的理由(含被否决的方案,如定点顶点格式)见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

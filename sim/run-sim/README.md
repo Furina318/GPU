@@ -11,23 +11,40 @@ CP 从命令队列取命令、把内核镜像搬进指令 SRAM、启动 SM;两�
 ```
   host (C++ 测试台)
         │ AXI4-Lite
-   ┌────▼────┐   mem_rd/mem_wr    ┌──────────────────┐
-   │   cp    ├──── 行/字访存 ─────►│ cp_mem_adapter   ├──┐
-   └────┬────┘                    └──────────────────┘  │ AXI4 主口 0
-        │ launch / sm_done                  ┌───────────┴───────────┐
-   ┌────▼──────────┐  ┌────────────────┐   │                       │
-   │   core (SM0)  │  │   core (SM1)   │   │      axi_arb          │
-   │ fetch/decode  │  │ fetch/decode   │   │  3 主 → 1 个 AXI4     │
-   │ exu/lsu/regs  │  │ exu/lsu/regs   │   │  CP 最高优先          │
-   │ instr_mem     │  │ instr_mem      │   │  读/写通道各自轮转    │
-   │ shared_mem    │  │ shared_mem     │   └───────────┬───────────┘
-   └────┬──────────┘  └───────┬────────┘               │
-        │ gmem 行读写          │ gmem 行读写              ▼
-   ┌────▼─────┐        ┌──────▼────┐           ┌─────────────────┐
-   │global_mem│        │global_mem │           │ axi_ram_model   │
-   │  + WCB   │        │  + WCB    │           │   (DDR)         │
-   └────┬─────┘        └─────┬─────┘           └─────────────────┘
-        └──── AXI4 主口 1/2 ──┴──────────────────────►
+        ▼
+      ┌────┐  mem_rd/mem_wr   ┌────────────────┐
+      │ cp ├─────────────────►│ cp_mem_adapter │── AXI4 主口 0 ─┐
+      └─┬──┘                  └────────────────┘                 │
+        │ engine_cmd                                             │
+        ├────────────────────►┌──────────────┐                   │
+        │                     │    gfx2d     │── AXI4 主口 3 ───┤
+        │                     │FILL/BLIT/FLUSH│                   │
+        │                     └──────────────┘                   │
+        │ launch / sm_done                                       │
+        ▼                                                        │
+   ┌──────────────┐   ┌──────────────┐                          │
+   │  core (SM0)  │   │  core (SM1)  │                          │
+   │ fetch/decode │   │ fetch/decode │                          │
+   │ exu/lsu/regs │   │ exu/lsu/regs │                          │
+   │ instr_mem    │   │ instr_mem    │                          │
+   │ shared_mem   │   │ shared_mem   │                          │
+   └──────┬───────┘   └──────┬───────┘                          │
+          │ gmem 行读写       │ gmem 行读写                       │
+   ┌──────▼───────┐   ┌──────▼───────┐                          │
+   │  global_mem  │   │  global_mem  │                          │
+   │    + WCB     │   │    + WCB     │                          │
+   └──────┬───────┘   └──────┬───────┘                          │
+          └── AXI4 主口 1/2 ──┴──────────────────────────────────┤
+                                                                 ▼
+                                                        ┌─────────────────┐
+                                                        │    axi_arb      │
+                                                        │ 4 主 → 1 个 AXI4│
+                                                        └────────┬────────┘
+                                                                 ▼
+                                                        ┌─────────────────┐
+                                                        │  axi_ram_model  │
+                                                        │      (DDR)      │
+                                                        └─────────────────┘
 ```
 
 ## 快速开始
@@ -247,7 +264,7 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 sim/run-sim/
 ├── Makefile            # Verilator 编译 + make run 入口(其余目标都是它的别名)
 ├── tb_main.cpp         # C++ 测试台: host 侧 MMIO 驱动、命令编码、显示、校验、波形
-└── rtl/gpu_system.sv   # 系统顶层: CP + 2×core + 2×global_mem + axi_arb + DDR 模型
+└── rtl/gpu_system.sv   # 系统顶层: CP + 2×core + gfx2d + 2×global_mem + axi_arb + DDR 模型
 ```
 
 `gpu_system.sv` 里的 `loc_addr()` 把架构地址折叠到 `axi_ram_model` 的连续存储上
@@ -255,5 +272,5 @@ sim/run-sim/
 
 ## 还没接的部件
 
-2D 引擎与矩阵引擎的 RTL 尚未实现,系统顶层把 `eng_ready` 接 0、引擎状态接 0。
-因此走 2D 路径的 demo(`car` 的引擎版本)目前只能在参考模型上跑。
+2D 引擎的**最小 RTL** 已接入(`hw/rtl/gfx2d/`，`SET_REG`/`FILL`/`BLIT`/`FLUSH`，AXI 第 4 个 master、读/写各一套)；CP→2D 真实 FILL/BLIT 由 `tb/tests/gfx2d/test_soc_2d.py` 的 `soc_2d` smoke 覆盖；
+矩阵引擎与 3D 引擎尚未有独立 RTL，系统顶层只把它们的**状态**接 0；CP 的 engine 命令口目前接 2D，非 2D 的 engine opcode 会由 2D 收完 payload 后报 `BAD_PARAM`。因此走 DRAW 或矩阵/3D 路径的 demo 目前只能在参考模型上跑；BLIT 已有 RTL v1，FILL/BLIT 支持目标读 + 混合 0/1/2。

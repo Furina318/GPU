@@ -1,48 +1,12 @@
 `include "defines.vh"
 
-// ============================================================================
-//  cp —— 命令处理器(Command Processor)
-//
-//  职责:整颗 GPU 唯一的命令入口 + 顺序调度器。host 只用 MMIO 跟它说话;它从全
-//  局内存里的"命令环"一条条取命令,校验、执行或分发,然后推进 HEAD、加信号量、
-//  打中断。SM / 2D / GEMM 都不会自己启动,只能被它踢一脚。
-//
-//  三条硬规则(所有状态都围着这三条转):
-//    1) in-order,一次只做一条命令:HEAD 只在"这条命令确认完成"的那一拍前进
-//       (head_we,见 ST_UPD_FIN);命令失败则 HEAD 不动 + 停机,于是 host 读
-//       CMD_HEAD 就知道卡在哪条命令上 —— 这是唯一的调试锚点。
-//    2) 命令头里的 wait_id 在"校验之后、执行/分发之前"查(见 ST_DECODE)。
-//    3) 任何等待都有上限:TIMEOUT_CYCLES 到了 ⇒ CPERR_TIMEOUT + 停机。
-//
-//  命令格式(命令环里连续排布,单位 32bit 字):
-//    word0             : {length_words[31:16], cmd_flags[15:8], opcode[7:0]}
-//    word1             : {signal_id[31:16], wait_id[15:0]}
-//    word2..word_{n-1} : 各命令的操作数,由 cmd_decode 逐 opcode 校验
-//    0xFFFF = 无信号量 / 无依赖(cp_pkg::SEM_NONE)
-//
-//  状态机 18 态,按职能分四组(与 cp.md §5 的对照表一致):
-//    取命令 : ST_IDLE → ST_LOADW → ST_LOADW2 → ST_DECODE
-//    执行   : ST_EXEC → { ST_MEM | ST_PARAMS | ST_LOADK→ST_LOADK_ND
-//                        | ST_LAUNCH→ST_WAIT_SM | ST_ENG_SEND→ST_WAIT_ENG
-//                        | ST_POLL→ST_POLL_WAIT }
-//    提交   : ST_UPD_FIN(需要加信号量时经 ST_MEM 去 ST_SEM_WR 再回来)
-//    错误   : ST_ERR(只认 CP_RESET,不认别的)
-//
-//  读懂本文件最关键的两个"小协议":
-//    · 内存口是 req / ack / rsp 两段式:req 电平保持到 ack;数据真正回来的那拍
-//      给 rsp(单拍)。CP 一次只有一个操作在飞,所以 ST_MEM 里一个 req_sent 位
-//      就能管住握手,再用 cp_ret_state 记住"做完回哪个态"—— 一个状态复用给
-//      读行/读字/写字/信号量读写等全部 7 类访问。
-//    · 64B 行缓冲(line_buf / line_base / line_valid)把"连续取十几个字"摊成
-//      1 次突发。命令行走 cmd_cache;LOAD_KERNEL 的镜像行则用 OP_RD_STREAM
-//      直接读进同一个缓冲(镜像不入命令缓存,避免每行只读一次的流式数据
-//      把命令环的行挤出去)。它的生命周期严格等于一条命令(ST_UPD_FIN 里
-//      无条件清 valid),因为 host 可以把 HEAD / QUEUE_BASE 搬回已消费区域,
-//      跨命令缓存会读到旧命令的字节(§6.1 的正确性要求,不是优化取舍)。
-//
-//  寄存器只有一份(cp_regs.sv),两个访问口:host 走 AXI4-Lite(ext_wr/ext_rd),
-//  状态机直连(int_wr / int_addr / int_rdata)做零延迟读写;两者撞车时状态机优先。
-// ============================================================================
+// cp: 整颗 GPU 唯一的命令入口和顺序调度器。
+// 硬约束:
+//   1) in-order,一次一条;只有确认完成那拍才推进 HEAD(ST_UPD_FIN),失败则停机。
+//   2) wait_id 在解码校验之后、执行之前检查。
+//   3) 所有等待都有 TIMEOUT_CYCLES 上限。
+// 内存口是 req/ack/rsp 两段式,CP 同时只有一个操作在飞;64B 行缓冲服务命令环和
+// LOAD_KERNEL 镜像流。寄存器只有 cp_regs 一份,host MMIO 和状态机直连两个口。
 
 module cp import cp_pkg::*; #(
     parameter logic [31:0] QUEUE_BASE_DEF = `CMD_QUEUE_BASE,
@@ -133,7 +97,8 @@ module cp import cp_pkg::*; #(
     input  wire  [ 7:0] gemm_error     ,
     input  wire  [ 2:0] twod_status    ,
     input  wire  [ 7:0] twod_error     ,
-    output logic [ 1:0] eng_err_clr
+    output logic [ 1:0] eng_err_clr,
+    output logic [31:0] fb_base_o
 );
     // 微操作(内存访问):ST_MEM 靠它 + req_sent + cp_ret_state 复用成一个通用执行器
     //   OP_RD_LINE   走命令缓存(取命令);
@@ -142,29 +107,8 @@ module cp import cp_pkg::*; #(
                                OP_RD_STREAM=4 } mem_op_t;
     localparam int LBEAT_W = (LINE_WORDS > 1) ? $clog2(LINE_WORDS) : 1;
 
-    // ── 主状态机:18 态,一态一件事 ──────────────────────────────────────────
-    //   取命令:
-    //     ST_IDLE      等 DOORBELL;队列空(head==tail)时只回 ack 不前进
-    //     ST_LOADW     取第 idx 个字:idx=0 抽 word0(len/flags/opcode),
-    //                  idx=1 抽 word1(signal/wait)并做长度 + 队列边界三判
-    //     ST_LOADW2    补齐命令体到 min(len,16) 字,然后锁出 w2/w3/w4
-    //     ST_DECODE    跑 cmd_decode + 各命令的前置条件;决定进 EXEC 还是先轮询
-    //   执行(每一个分支都是"设好 mop/参数 → 交给别处做 → 做完回来"):
-    //     ST_EXEC      按 opcode 分派,本身几乎不产生时序(组合地设下个态)
-    //     ST_MEM       唯一的内存执行器:读行/读字/写字,完成回 cp_ret_state
-    //     ST_PARAMS    逐字写常量区;发起写时 idx 就 ++,直接回自己(省一趟回程)
-    //     ST_LOADK     逐字读镜像 → 写指令 SRAM(按 sm_mask 广播)+ 喂 CRC
-    //     ST_LOADK_ND  等 SRAM 装完,校验镜像头 + CRC;全过才置 SM_KERNEL_MASK
-    //     ST_LAUNCH    一拍分发(sm_launch_valid 由组合逻辑直接给出)
-    //     ST_WAIT_SM   等涉及的 SM 全部 DONE;任一 SM 报错 ⇒ SM_FAULT 且不写信号量
-    //     ST_ENG_SEND  先推引擎头(eng_valid),再推 payload(eng_ready 背压)
-    //     ST_WAIT_ENG  等引擎 DONE && !BUSY
-    //     ST_POLL      发一次目标字读(信号量 / 任意同步地址)
-    //     ST_POLL_WAIT 判读回的值,并用 poll_gap 做 8 拍节流(重读周期约 12 拍)
-    //   提交 / 错误:
-    //     ST_UPD_FIN   推进 HEAD、清行缓存、置 IRQ;要加信号量时先去 ST_SEM_WR
-    //     ST_SEM_WR    SEM[id] += 1(读-改-写只由 CP 单点完成,不做 atomics)
-    //     ST_ERR       锁首个错误后停机,只认 CP_RESET
+    // 主状态机:取命令 / 执行 / 提交 / 错误。只有 ST_UPD_FIN 推进 HEAD;
+    // ST_MEM 复用为通用内存执行器,靠 mop + cp_ret_state 回到调用点。
     typedef enum logic [4:0] {
         ST_IDLE     , ST_LOADW  , ST_LOADW2     , ST_DECODE   , ST_EXEC     ,
         ST_MEM      , ST_PARAMS , ST_LOADK      , ST_LOADK_ND , ST_LAUNCH   ,
@@ -226,7 +170,7 @@ module cp import cp_pkg::*; #(
     logic [31:0] async_timeout_cnt;
     cp_state_t   async_ret_state;
 
-    // ── 行缓冲:命令缓存回一行就灌满它,按字消费 ─────────────────────────────
+    // 64B 行缓冲:整行读入后按字消费。
     logic [31:0] line_buf [0:LINE_WORDS-1];
     logic [31:6] line_base;         // 哪一行(地址去掉低 6 位)
     logic        line_valid;
@@ -254,16 +198,12 @@ module cp import cp_pkg::*; #(
     logic                     cp_rd_ack, cp_rd_vld, cp_rd_last, cp_rd_err, cp_rd_req;
     logic                     cp_port_busy;
 
-    // 镜像行走 OP_RD_STREAM 直接落 line_buf:stream_active 覆盖"从发起到最后一个 R 拍"
-    // 的整段时间(包括 CP_RESET 之后旧流还在排空的尾巴),期间命令缓存不许动内存口,
-    // 否则它会把上一笔的 R 拍当成自己的回填数据。
+    // stream_active 覆盖镜像流从发起到最后 R 拍,期间禁止命令缓存碰内存口。
     logic                     stream_active;
     logic [LBEAT_W-1:0]       stream_beat;
     logic [31:0]              stream_cnt;
 
-    // ── LOAD_KERNEL 行双缓冲 ────────────────────────────────────────────────
-    // 读引擎把第 n+1 行读进另一个 buffer, 主 FSM 同时把第 n 行写进指令 SRAM。
-    // 这样 AXI 的 16 拍读和 SRAM 的 16 拍写重叠, 镜像加载时间约减半。
+    // LOAD_KERNEL 行双缓冲:读第 n+1 行与写第 n 行重叠。
     typedef enum logic [1:0] {IR_IDLE, IR_AR, IR_BEAT} img_rd_state_t;
     img_rd_state_t            img_rd_state;
     logic [31:0]              img_buf [0:1][0:LINE_WORDS-1];
@@ -304,12 +244,7 @@ module cp import cp_pkg::*; #(
     wire busy_i  = queued | working | kernel_active_q;
     wire idle_i  = ~queued & ~working & ~kernel_active_q & (cp_error == CPERR_NONE);
 
-    // HEAD 前进 len*4。注意"未回绕值"next_head_raw 会同时用于三处判定:
-    //   · 上界:next_head_raw 越过 base+size ⇒ CMD_ERROR(命令不许跨环末尾)
-    //   · 上界:next_head_raw 越过 tail      ⇒ CMD_ERROR(不许读 host 还没写的区域)
-    //   · 收尾:next_head_raw == tail        ⇒ 这就是最后一条,做完回 IDLE 并 ack
-    // 只有"恰好等于 base+size"才允许回绕(驱动用 NOP 填平末尾),所以 next_head
-    // 的减法分支只在那一拍生效。
+    // HEAD 前进 len*4;只有恰好走到环尾才回绕,越界/tail 前都报 CMD_ERROR。
     wire [31:0] next_head_raw = head + {16'h0, len_q} * 32'd4;
     wire [31:0] next_head     = (next_head_raw >= queue_base + queue_size)
                                 ? (next_head_raw - queue_size) : next_head_raw;
@@ -362,9 +297,7 @@ module cp import cp_pkg::*; #(
         return CPERR_NONE;
     endfunction
 
-    // WRITE_REG 的额外校验:改队列配置有"值"与"时机"两道门
-    // 注意两条写路径的报错方式不同:WRITE_REG 命令走这里 ⇒ 报 CP_ERROR;
-    // host 直写 MMIO 则由 cp_regs 直接丢弃该写(idle_i 门控),不置错误。
+    // WRITE_REG 改队列配置:值合法 + 时机(最后一条且 kernel 空闲)。
     wire wr_que_base = (w2_q == {24'h0, `MMIO_CMD_QUEUE_BASE});
     wire wr_que_size = (w2_q == {24'h0, `MMIO_CMD_QUEUE_SIZE});
     wire que_base_val_ok = (w3_q >= `MMIO_END) && (w3_q[1:0] == 2'b00);   // 4B 对齐且不在 MMIO 窗口
@@ -442,6 +375,7 @@ module cp import cp_pkg::*; #(
         .queue_base_o   (queue_base    ), 
         .queue_size_o   (queue_size    ),
         .sem_base_o     (sem_base      ), 
+        .fb_base_o      (fb_base_o     ),
         .timeout_o      (timeout_cycles),
         .kernel_mask_o  (kernel_mask   ), 
         .img_entry_o    (img_entry     ), 
@@ -551,12 +485,7 @@ module cp import cp_pkg::*; #(
     wire [31:0] mem_word = mem_rd_word;
     wire        mem_err = (mop == OP_RD_WORD) ? cp_rd_err : mem_wr_err;
 
-    // ── 失效按"范围"而不是"全片" ──────────────────────────────────────────
-    // 驱动协议:先把命令字节写进环,再写 TAIL(或 DOORBELL)把它发布出来。因此
-    //   * 写 TAIL 前进的那一段 [tail_pub, 新 tail) 才是"可能变了"的区域 —— 只失效它;
-    //   * 没写 TAIL 就敲门(就地重发布)则失效整个活跃区 [head, tail);
-    //   * 只有 CP_RESET 与搬动整个读区域的 CMD_HEAD / QUEUE_BASE / QUEUE_SIZE 才全片失效。
-    // 发布事件同时踢一脚预取:缓存会在后台把新区域填好(CP 这时可能在等 SM)。
+    // 失效按发布范围做;只有 CP_RESET/搬动读区域才全片失效。
     wire tail_wr = ext_wr & (ext_addr == {4'h0, `MMIO_CMD_TAIL});
     wire head_wr = ext_wr & (ext_addr == {4'h0, `MMIO_CMD_HEAD});
     wire base_wr = ext_wr & (ext_addr == {4'h0, `MMIO_CMD_QUEUE_BASE});
@@ -596,11 +525,7 @@ module cp import cp_pkg::*; #(
             cc_pub_e = repub_end;
         end
         else if (cc_inval_all) begin
-            // HEAD / QUEUE_BASE / QUEUE_SIZE / CP_RESET 只做全片失效,不当发布事件:
-            // 驱动改写已消费区域后按协议还要写一次 TAIL 或 DOORBELL,那一次才是发布,
-            // 由它按新 head/tail 预热。若在这里预热,用的还是写之前的 head(寄存器
-            // 这一拍才更新),重放区头部会拿不到预取,而且随后的发布会把刚预热的行
-            // 再失效一遍,白做一趟。tail 反向/越界写没有后续发布,按活跃区预热。
+            // 这几类只全片失效,不预热;预热留给随后的 TAIL/DOORBELL 发布。
             if (tail_bad) begin
                 cc_pub_s = head[31:6];
                 cc_pub_e = repub_end;
@@ -615,8 +540,7 @@ module cp import cp_pkg::*; #(
             tail_seen <= 1'b0;
         end
         else if (cp_reset_evt) begin
-            // CP_RESET:head := tail,环内容不变但整个读区域要重读;
-            // 发布指针退回环首,这样下一次写 TAIL 看起来总是"从环首发布"
+            // CP_RESET:head := tail,读区域重读,发布指针回环首。
             tail_pub  <= QUEUE_BASE_DEF[31:6];
             tail_seen <= 1'b0;
         end
@@ -629,9 +553,7 @@ module cp import cp_pkg::*; #(
             if (door_repub) tail_pub <= tail[31:6];
         end
         else if (cc_inval_all) begin
-            // 整片失效意味着整个读区域要重读(典型场景:驱动把 CMD_HEAD 搬回环首重放)。
-            // 发布指针也退回环首:否则"改写同一段区域、TAIL 又写回原值"会被判成
-            // 没有前进 ⇒ 一段本该作废的行被当成仍有效(踩过:重放批次读到上一批的字节)。
+            // 全片失效后发布指针回环首,避免"TAIL 写回原值"漏掉重放批次。
             tail_pub  <= queue_base[31:6];
             tail_seen <= 1'b0;
         end
@@ -709,11 +631,7 @@ module cp import cp_pkg::*; #(
     assign sm_launch_warps = launch_warps_q;
     assign sm_launch_flags = launch_flags_q;
 
-    // HEAD 的推进做成组合脉冲(而不是放在 ST_UPD_FIN 的分支里),因为它必须和
-    // "清行缓存"落在同一拍上。条件里的 sig_rd_sent 负责区分信号量 RMW 的两趟:
-    //   sig_ok_q=0         → 没有信号量,第一趟就能推进
-    //   sig_ok_q=1,sent=0  → 刚发完信号量读,这拍不能推进(等 +1 写回)
-    //   sig_ok_q=1,sent=1  → 回到收尾拍,推进
+    // HEAD 推进与清行缓存同拍;sig_rd_sent 区分信号量 RMW 的两趟。
     assign head_we    = (cp_state == ST_UPD_FIN) & (sig_rd_sent | ~sig_ok_q);
     assign head_wdata = next_head;
 
@@ -736,12 +654,7 @@ module cp import cp_pkg::*; #(
     end
     assign irq_set     = ev_irq | ev_irq_cmd;
 
-    // ==========================================================================
-    //  异步 LAUNCH 的完成监视器
-    //  只做"观察": 置 done/err pending 与超时; 信号量/IRQ 由主 FSM 的
-    //  ST_ASYNC_FIN 统一处理, 保证和 in-order 命令流只在一个地方写 SEM。
-    //  async_active_q 由主 FSM 置/清; 这里只在 active 期间工作。
-    // ==========================================================================
+    // 异步 LAUNCH 完成监视:只置 pending/超时,SEM/IRQ 仍由 ST_ASYNC_FIN 统一写。
     always_ff @(posedge clk) begin
         if (rst || cp_reset_evt || !async_active_q) begin
             async_done_pending <= 1'b0;
@@ -821,15 +734,13 @@ module cp import cp_pkg::*; #(
             ev_2d_done     <= 1'b0;
             ev_gemm_done   <= 1'b0;
 
-            // 镜像行读的排空:用 cp_rd_last(只认"命令缓存没占口"的最后一拍),这样
-            // CP_RESET 中途把状态机踢回 ST_IDLE 也能正常清掉,而缓存自己的回填不会
-            // 误清这个标志。清掉之前命令缓存一直被 port_free 挡住。
+            // 用 cp_rd_last 排空镜像流,CP_RESET 也能清;此前命令缓存不占口。
             if (stream_active && cp_rd_last)
                 stream_active <= 1'b0;
 
             if (img_rd_err_pulse) img_rd_err_q <= 1'b1;
             if (img_rd_active && (img_line >= img_total_lines) &&
-                (img_rd_state == IR_IDLE))
+                (img_rd_state == IR_IDLE) && (img_prod == img_cons))
                 img_rd_active <= 1'b0;
 
             if (cp_reset_evt) begin
@@ -996,9 +907,7 @@ module cp import cp_pkg::*; #(
                 else cp_state <= ST_EXEC;
             end
 
-            // ── 条件等待(WAIT 命令 / wait_id):两个状态 = "发起读" + "判结果 & 节流" ──
-            // 读回来之后直接进 ST_POLL_WAIT:`poll_gap == 0` 就是"这一拍刚拿到新值"的标记,
-            // 所以判等/超时/重读都在同一个状态里,不需要单独的"检查"状态。
+            // 条件等待:ST_POLL 发起读,ST_POLL_WAIT 判值并按 poll_gap 节流。
             ST_POLL: begin
                 scratch2 <= poll_addr;
                 mop      <= OP_RD_WORD;
@@ -1030,13 +939,9 @@ module cp import cp_pkg::*; #(
                 end
             end
 
-            // ── 分派台:这里只"设参数 + 定下一个态",真正的耗时动作都在别的态完成 ────
-            // 因此绝大多数分支只有 1~2 行;需要访问内存的命令统一把 cp_ret_state
-            // 指向"做完回哪儿",再跳 ST_MEM。
+            // 分派台只设参数和下个态;耗时动作交给 ST_MEM/子状态。
             ST_EXEC: begin
-                // 异步 LAUNCH 还没完成时, 这些命令必须等 kernel 空闲:
-                // PARAMS 会改运行中 kernel 的常量区, LAUNCH 要串行,
-                // WAIT/FENCE 要保证"完成 + 可见性"的先后。
+                // 异步 kernel 未完成时,PARAMS/LAUNCH/WAIT/FENCE 必须等它。
                 if (async_active_q && kernel_active_q &&
                     ((op_q == `CMD_PARAMS) || (op_q == `CMD_LAUNCH) ||
                      (op_q == `CMD_WAIT)   || (op_q == `CMD_FENCE))) begin
@@ -1477,13 +1382,7 @@ module cp import cp_pkg::*; #(
         end
     end
 
-    // ==========================================================================
-    //  LOAD_KERNEL 读引擎: 行双缓冲的"读"侧
-    //  主 FSM 在 ST_LOADK 里写 buffer A 时, 这里把下一行读进 buffer B。
-    //  一次读 = 64B(两段 32B burst, 16 拍)。每个 buffer 用一对 toggle 做
-    //  生产/消费握手: 读引擎只翻 `img_prod`, 主 FSM 只翻 `img_cons`, 两者相等
-    //  = 空, 不等 = 有新行可写。这样两个 always 块不写同一变量。
-    // ==========================================================================
+    // LOAD_KERNEL 读引擎:64B/行;prod/cons toggle 做生产-消费握手。
     always_ff @(posedge clk) begin
         if (rst || cp_reset_evt) begin
             img_rd_state    <= IR_IDLE;

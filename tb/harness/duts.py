@@ -18,10 +18,12 @@ CORE_DIR = RTL_DIR / "core"
 MEM_DIR = RTL_DIR / "mem"
 CP_DIR = RTL_DIR / "cp"
 CACHE_DIR = RTL_DIR / "cache"
+GFX2D_DIR = RTL_DIR / "gfx2d"
+SIM_RTL_DIR = Path(__file__).resolve().parents[2] / "sim" / "run-sim" / "rtl"
 #: 仿真专用胶水(不属于设计本体):tb/harness/rtl/fetch_imem_wrap.sv
 TB_RTL_DIR = Path(__file__).resolve().parent / "rtl"
 #: ``defines.vh`` 的所在目录 —— 每个 core/mem 模块都要 ``-I`` 它
-RTL_INCLUDES = (RTL_DIR, CORE_DIR, MEM_DIR, CP_DIR, FPU_DIR, CACHE_DIR, TB_RTL_DIR)
+RTL_INCLUDES = (RTL_DIR, CORE_DIR, MEM_DIR, CP_DIR, FPU_DIR, CACHE_DIR, GFX2D_DIR, TB_RTL_DIR)
 
 
 @dataclass(frozen=True)
@@ -53,6 +55,34 @@ FPU_ALL_SOURCES = (
     FPU_DIR / "fpu_decoder.v",
     FPU_DIR / "fpu_arbiter.v",
     FPU_DIR / "frm.v",
+)
+
+#: Full SoC source list (same order as sim/run-sim/Makefile) for the CP→2D smoke test.
+SOC_SOURCES = (
+    CORE_DIR / "core_pkg.sv",
+    CORE_DIR / "alu.sv", CORE_DIR / "mdu.sv",
+    CORE_DIR / "exu.sv", CORE_DIR / "fetch.sv",
+    CORE_DIR / "simt_stack.sv", CORE_DIR / "decode.sv",
+    CORE_DIR / "regfile.sv", CORE_DIR / "wbu.sv",
+    CORE_DIR / "lsu.sv", CORE_DIR / "lsu_coalescer.sv",
+    CORE_DIR / "lsu_scheduler.sv", CORE_DIR / "core.sv",
+    MEM_DIR / "mem_map.sv", MEM_DIR / "shared_mem.sv",
+    MEM_DIR / "instr_mem.sv", MEM_DIR / "global_mem.sv",
+    MEM_DIR / "wcb.sv", MEM_DIR / "axi_arb.sv",
+    MEM_DIR / "cp_mem_adapter.sv", MEM_DIR / "mem_perf.sv",
+    FPU_DIR / "fpu.v", FPU_DIR / "fma_unit.v",
+    FPU_DIR / "fdiv.v", FPU_DIR / "fsqrt.v",
+    FPU_DIR / "fcvt.v", FPU_DIR / "fquick.v",
+    FPU_DIR / "fpu_arbiter.v", FPU_DIR / "frm.v",
+    CACHE_DIR / "cache_sram.sv", CACHE_DIR / "cmd_cache.sv",
+    CP_DIR / "cp_pkg.sv", CP_DIR / "axil_slave.sv",
+    CP_DIR / "cp_regs.sv", CP_DIR / "cmd_decode.sv",
+    CP_DIR / "crc32_word.sv", CP_DIR / "cp.sv",
+    GFX2D_DIR / "gfx2d_regs.sv", GFX2D_DIR / "gfx2d_rop.sv",
+    GFX2D_DIR / "gfx2d_cmd.sv", GFX2D_DIR / "gfx2d_fetch.sv",
+    GFX2D_DIR / "gfx2d_blend.sv", GFX2D_DIR / "gfx2d.sv",
+    TB_RTL_DIR / "axi_ram_model.sv",
+    SIM_RTL_DIR / "gpu_system.sv",
 )
 
 DUTS: dict[str, Dut] = {
@@ -157,6 +187,27 @@ DUTS: dict[str, Dut] = {
                  TB_RTL_DIR / "axi_ram_model.sv", TB_RTL_DIR / "global_mem_wrap.sv"),
         include_dirs=RTL_INCLUDES,
         test_module="tests.mem.test_global_mem",
+    ),
+    # -- 2D fixed-function engine (minimal SET_REG/FILL/FLUSH v0) -----------
+    #: Full SoC smoke: CP commands -> gfx2d -> axi_arb -> DDR.
+    "soc_2d": Dut(
+        name="soc_2d",
+        essential=False,
+        toplevel="gpu_system",
+        sources=SOC_SOURCES,
+        include_dirs=RTL_INCLUDES,
+        parameters={"DDR_WORDS": 1 << 19},
+        test_module="tests.gfx2d.test_soc_2d",
+    ),
+    "gfx2d": Dut(
+        name="gfx2d",
+        toplevel="gfx2d_wrap",
+        sources=(GFX2D_DIR / "gfx2d_regs.sv", GFX2D_DIR / "gfx2d_rop.sv",
+                 GFX2D_DIR / "gfx2d_cmd.sv", GFX2D_DIR / "gfx2d_fetch.sv",
+    GFX2D_DIR / "gfx2d_blend.sv", GFX2D_DIR / "gfx2d.sv",
+                 TB_RTL_DIR / "axi_ram_model.sv", TB_RTL_DIR / "gfx2d_wrap.sv"),
+        include_dirs=RTL_INCLUDES + (GFX2D_DIR,),
+        test_module="tests.gfx2d.test_gfx2d",
     ),
     "wcb": Dut(
         name="wcb",

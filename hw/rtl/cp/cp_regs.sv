@@ -51,6 +51,7 @@ module cp_regs import cp_pkg::*; #(
     output logic [31:0] queue_base_o     ,
     output logic [31:0] queue_size_o     ,
     output logic [31:0] sem_base_o       ,
+    output logic [31:0] fb_base_o        ,
     output logic [31:0] timeout_o        ,
     output logic [ 1:0] kernel_mask_o    ,
     output logic [31:0] img_entry_o [0:1],
@@ -93,6 +94,7 @@ module cp_regs import cp_pkg::*; #(
     assign queue_base_o    = queue_base;
     assign queue_size_o    = queue_size;
     assign sem_base_o      = sem_base;
+    assign fb_base_o       = fb_base;
     assign timeout_o       = timeout_cycles;
     assign kernel_mask_o   = kernel_mask;
     assign img_entry_o     = img_entry;

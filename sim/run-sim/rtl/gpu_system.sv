@@ -92,10 +92,14 @@ module gpu_system #(
     logic [31:0] cp_sram_load_data;
 
     logic        cp_eng_valid, cp_eng_wvalid, cp_eng_wlast;
+    logic        cp_eng_ready;
     logic [1:0]  cp_eng_engine, cp_eng_err_clr;
     logic [7:0]  cp_eng_opcode;
     logic [15:0] cp_eng_len;
     logic [31:0] cp_eng_wdata;
+    logic [2:0]  cp_twod_status;
+    logic [7:0]  cp_twod_error;
+    logic [31:0] cp_fb_base;
 
     cp u_cp (
         .clk(clk), 
@@ -171,12 +175,13 @@ module gpu_system #(
         .eng_wdata  (cp_eng_wdata  ),
         .eng_wlast  (cp_eng_wlast  ), 
 
-        `ZERO_PIN(eng_ready   ),
+        .eng_ready   (cp_eng_ready   ),
         `ZERO_PIN(gemm_status ),
         `ZERO_PIN(gemm_error  ),
-        `ZERO_PIN(twod_status ),
-        `ZERO_PIN(twod_error  ),
-        .eng_err_clr(cp_eng_err_clr)
+        .twod_status (cp_twod_status ),
+        .twod_error  (cp_twod_error  ),
+        .eng_err_clr (cp_eng_err_clr ),
+        .fb_base_o   (cp_fb_base     )
     );
 
     assign dbg_mem_ctl = {2'(u_gm0.rst_r), 2'(u_core0.u_sched.gm_owner),
@@ -188,8 +193,10 @@ module gpu_system #(
                           u_core0.u_sched.fl_busy, u_core0.u_sched.gm_busy};
 
     /* verilator lint_off UNUSEDSIGNAL */
+    logic [3:0] gfx2d_rop_max_used;
     logic unused_eng = cp_eng_valid | cp_eng_wvalid | cp_eng_wlast | (|cp_eng_engine) |
-                       (|cp_eng_opcode) | (|cp_eng_len) | (|cp_eng_wdata) | (|cp_eng_err_clr);
+                       (|cp_eng_opcode) | (|cp_eng_len) | (|cp_eng_wdata) | (|cp_eng_err_clr) |
+                       (|gfx2d_rop_max_used);
     /* verilator lint_on UNUSEDSIGNAL */
 
     //  两个 SM
@@ -305,15 +312,15 @@ module gpu_system #(
                              (|cp_sm_err_clr) | (|sm_core_busy) | (|sm_gm_busy);
     /* verilator lint_on UNUSEDSIGNAL */
 
-    // 0 = CP, 1 = SM0, 2 = SM1
-    logic [2:0]        a_arvalid, a_arready, a_rvalid, a_rready, a_rlast;
-    logic [2:0]        a_awvalid, a_awready, a_wvalid, a_wready, a_wlast;
-    logic [2:0]        a_bvalid, a_bready;
-    logic [2:0][31:0]  a_araddr, a_awaddr, a_rdata, a_wdata;
-    logic [2:0][7:0]   a_arlen, a_awlen;
-    logic [2:0][2:0]   a_arsize, a_awsize;
-    logic [2:0][1:0]   a_arburst, a_awburst, a_rresp, a_bresp;
-    logic [2:0][3:0]   a_wstrb;
+    // 0 = CP, 1 = SM0, 2 = SM1, 3 = 2D
+    logic [3:0]        a_arvalid, a_arready, a_rvalid, a_rready, a_rlast;
+    logic [3:0]        a_awvalid, a_awready, a_wvalid, a_wready, a_wlast;
+    logic [3:0]        a_bvalid, a_bready;
+    logic [3:0][31:0]  a_araddr, a_awaddr, a_rdata, a_wdata;
+    logic [3:0][7:0]   a_arlen, a_awlen;
+    logic [3:0][2:0]   a_arsize, a_awsize;
+    logic [3:0][1:0]   a_arburst, a_awburst, a_rresp, a_bresp;
+    logic [3:0][3:0]   a_wstrb;
 
     // CP 适配器 → 主 0
     cp_mem_adapter u_cp_ad (
@@ -464,7 +471,52 @@ module gpu_system #(
         .m_bid     (gm1_bid         )
     );
 
-    axi_arb #(.NUM_M(3), .ADDR_W(32), .DATA_W(32), .ID_W(4), .LEN_W(8)) u_arb (
+    // 2D 固定功能引擎: CP 命令流 + 独立 AXI4 写 master (主 3)
+    gfx2d u_gfx2d (
+        .clk         (clk             ),
+        .rst         (rst             ),
+        .cmd_valid   (cp_eng_valid    ),
+        .cmd_ready   (cp_eng_ready    ),
+        .cmd_opcode  (cp_eng_opcode   ),
+        .cmd_len     (cp_eng_len      ),
+        .cmd_wvalid  (cp_eng_wvalid   ),
+        .cmd_wdata   (cp_eng_wdata    ),
+        .cmd_wlast   (cp_eng_wlast    ),
+        .status      (cp_twod_status  ),
+        .error       (cp_twod_error[3:0]),
+        .err_clr     (cp_eng_err_clr[1]),
+        .fb_base     (cp_fb_base      ),
+        .rop_max_used(gfx2d_rop_max_used),
+        .m_awvalid   (a_awvalid[3]    ),
+        .m_awready   (a_awready[3]    ),
+        .m_awaddr    (a_awaddr[3]     ),
+        .m_awlen     (a_awlen[3]      ),
+        .m_awsize    (a_awsize[3]     ),
+        .m_awburst   (a_awburst[3]    ),
+        .m_wvalid    (a_wvalid[3]     ),
+        .m_wready    (a_wready[3]     ),
+        .m_wdata     (a_wdata[3]      ),
+        .m_wstrb     (a_wstrb[3]      ),
+        .m_wlast     (a_wlast[3]      ),
+        .m_bvalid    (a_bvalid[3]     ),
+        .m_bready    (a_bready[3]     ),
+        .m_bresp     (a_bresp[3]      ),
+        .m_arvalid   (a_arvalid[3]    ),
+        .m_arready   (a_arready[3]    ),
+        .m_araddr    (a_araddr[3]     ),
+        .m_arlen     (a_arlen[3]      ),
+        .m_arsize    (a_arsize[3]     ),
+        .m_arburst   (a_arburst[3]    ),
+        .m_rvalid    (a_rvalid[3]     ),
+        .m_rready    (a_rready[3]     ),
+        .m_rdata     (a_rdata[3]      ),
+        .m_rresp     (a_rresp[3]      ),
+        .m_rlast     (a_rlast[3]      )
+    );
+
+    assign cp_twod_error[7:4] = 4'h0;
+
+    axi_arb #(.NUM_M(4), .ADDR_W(32), .DATA_W(32), .ID_W(4), .LEN_W(8)) u_arb (
         .clk(clk), .rst(rst),
         .s_arvalid(a_arvalid), .s_arready(a_arready), .s_araddr(a_araddr),
         .s_arlen(a_arlen), .s_arsize(a_arsize), .s_arburst(a_arburst),

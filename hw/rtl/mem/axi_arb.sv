@@ -11,7 +11,7 @@
 // ============================================================================
 
 module axi_arb #(
-    parameter int NUM_M  = 3,               // CP / SM0 / SM1(2D、GEMM 暂无 RTL)
+    parameter int NUM_M  = 3,               // CP / SM0 / SM1(2D 在 SoC 里接第 4 个;GEMM 暂无 RTL)
     parameter int ADDR_W = 32,
     parameter int DATA_W = 32,
     parameter int ID_W   = 4,

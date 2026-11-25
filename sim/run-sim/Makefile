@@ -1,6 +1,6 @@
 ROOT      := $(abspath ../..)
 BUILD     := build
-VERILATOR := $(ROOT)/tb/.tools/pytools/verilator/bin/verilator
+VERILATOR := verilator
 CXX       ?= g++
 CXXFLAGS  ?= -O3 -std=c++17
 DEFS      :=
@@ -35,7 +35,7 @@ endif
 
 RTL_INC := -I$(ROOT)/hw/rtl -I$(ROOT)/hw/rtl/core -I$(ROOT)/hw/rtl/mem \
            -I$(ROOT)/hw/rtl/cp -I$(ROOT)/hw/rtl/fpu -I$(ROOT)/hw/rtl/cache \
-           -I$(ROOT)/tb/harness/rtl
+           -I$(ROOT)/hw/rtl/gfx2d -I$(ROOT)/tb/harness/rtl
 
 SRCS := \
   $(ROOT)/hw/rtl/core/core_pkg.sv \
@@ -57,6 +57,9 @@ SRCS := \
   $(ROOT)/hw/rtl/cp/cp_pkg.sv $(ROOT)/hw/rtl/cp/axil_slave.sv \
   $(ROOT)/hw/rtl/cp/cp_regs.sv $(ROOT)/hw/rtl/cp/cmd_decode.sv \
   $(ROOT)/hw/rtl/cp/crc32_word.sv $(ROOT)/hw/rtl/cp/cp.sv \
+  $(ROOT)/hw/rtl/gfx2d/gfx2d_regs.sv $(ROOT)/hw/rtl/gfx2d/gfx2d_rop.sv \
+  $(ROOT)/hw/rtl/gfx2d/gfx2d_cmd.sv $(ROOT)/hw/rtl/gfx2d/gfx2d_fetch.sv \
+  $(ROOT)/hw/rtl/gfx2d/gfx2d_blend.sv $(ROOT)/hw/rtl/gfx2d/gfx2d.sv \
   $(ROOT)/tb/harness/rtl/axi_ram_model.sv \
   rtl/gpu_system.sv
 

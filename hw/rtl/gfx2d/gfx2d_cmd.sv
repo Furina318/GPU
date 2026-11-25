@@ -1,0 +1,885 @@
+// ============================================================================
+//  gfx2d_cmd —— 2D 命令 FSM + FILL/BLIT 像素生成
+//
+//  v1 实现 GFX.md 的最小可验证子集:
+//    2D_SET_REG(0x13) / 2D_FILL(0x10) / 2D_BLIT(0x11) / 2D_FLUSH(0x14)
+//  DRAW(0x12) 以及 0x15..0x17 会收完 payload 后报 BAD_PARAM,
+//  这样 CP 的 ST_WAIT_ENG 能正常看到 ERROR，而不是永远等不到 DONE。
+//
+//  坐标/裁剪/地址语义严格按 GFX.md:
+//    * dst_addr 是 (x,y) 像素锚点，不是行首;
+//    * x/y 只用于校验/裁剪，实际地址由 dst_addr + dy*stride + dx*bpp 推;
+//    * scissor 只裁剪，不改变命令的 x+w/y+h 越界规则;
+//    * BLIT 的翻转发生在目标坐标，源地址按目标 dx/dy 反推。
+// ============================================================================
+
+module gfx2d_cmd (
+    input  wire        clk,
+    input  wire        rst,
+
+    // CP engine command interface
+    input  wire        cmd_valid,
+    output logic       cmd_ready,
+    input  wire [7:0]  cmd_opcode,
+    input  wire [15:0] cmd_len,
+    input  wire        cmd_wvalid,
+    input  wire [31:0] cmd_wdata,
+    input  wire        cmd_wlast,
+
+    output logic [2:0] status,
+    output logic [3:0] error,
+    input  wire        err_clr,
+
+    // 2D registers
+    output logic        regs_wr_en,
+    output logic [15:0] regs_wr_off,
+    output logic [31:0] regs_wr_val,
+    input  wire         regs_wr_ok,
+    input  wire [3:0]   regs_wr_err,
+    input  wire [15:0]  fb_width,
+    input  wire [15:0]  fb_height,
+    input  wire [15:0]  fb_stride,
+    input  wire [7:0]   fb_format,
+    input  wire [31:0]  fb_base,
+    input  wire [15:0]  scissor_x,
+    input  wire [15:0]  scissor_y,
+    input  wire [15:0]  scissor_w,
+    input  wire [15:0]  scissor_h,
+    input  wire [1:0]   blend_mode,
+
+    // ROP
+    output logic        rop_wr_valid,
+    output logic [31:0] rop_wr_addr,
+    output logic [31:0] rop_wr_data,
+    output logic [3:0]  rop_wr_strb,
+    input  wire         rop_wr_ready,
+    output logic        rop_flush,
+    input  wire         rop_flush_done,
+    input  wire         rop_err,
+
+    // ROP 目标读转发(混合用)
+    output logic [31:2] rop_rd_addr,
+    input  wire         rop_rd_hit,
+    input  wire [31:0]  rop_rd_data,
+    input  wire [3:0]   rop_rd_be,
+
+    // AXI 读取数(BLIT 源像素)
+    output logic        fetch_req,
+    output logic        fetch_invalidate,
+    output logic [31:0] fetch_addr,
+    input  wire         fetch_ready,
+    input  wire         fetch_rsp_valid,
+    input  wire [31:0]  fetch_rsp_data,
+    input  wire         fetch_err
+);
+
+    localparam logic [7:0] OP_FILL    = 8'h10;
+    localparam logic [7:0] OP_BLIT    = 8'h11;
+    localparam logic [7:0] OP_DRAW    = 8'h12;
+    localparam logic [7:0] OP_SET_REG = 8'h13;
+    localparam logic [7:0] OP_FLUSH   = 8'h14;
+
+    localparam logic [3:0] ERR_NONE          = 4'd0;
+    localparam logic [3:0] ERR_BAD_FORMAT    = 4'd1;
+    localparam logic [3:0] ERR_BAD_REG       = 4'd2;
+    localparam logic [3:0] ERR_BAD_ALIGN     = 4'd3;
+    localparam logic [3:0] ERR_OUT_OF_RANGE  = 4'd4;
+    localparam logic [3:0] ERR_BAD_PARAM     = 4'd6;
+    localparam logic [31:0] MMIO_END         = 32'h0000_1000;
+
+    typedef enum logic [4:0] {
+        S_IDLE,
+        S_COLLECT,
+        S_EXEC_SET,
+        S_EXEC_FILL,
+        S_FILL_PIX,
+        S_FILL_TGT,
+        S_FILL_BLEND,
+        S_FILL_FLUSH,
+        S_EXEC_BLIT,
+        S_BLIT_FETCH,
+        S_BLIT_WAIT,
+        S_BLIT_TGT,
+        S_BLIT_WRITE,
+        S_BLIT_BLEND,
+        S_BLIT_ADV,
+        S_BLIT_FLUSH,
+        S_FLUSH,
+        S_DONE,
+        S_ERROR
+    } state_e;
+
+    state_e state;
+
+    logic [7:0]  op_q;
+    logic [15:0] len_q;
+    logic [3:0]  expected;
+    logic [3:0]  param_cnt;
+    logic [31:0] param_mem [0:7];
+    logic        unsupported;
+
+    logic [31:0] error_q;
+    logic [31:0] fill_color;
+    logic [7:0]  fill_format;
+    logic [31:0] fill_x0, fill_x1, fill_y1;
+    logic [31:0] cur_x, cur_y;
+    logic [31:0] row_addr, cur_addr;
+
+    logic [31:0] bpp_bytes;
+    logic [31:0] stride_eff32;
+    logic [63:0] fb_bytes64;
+
+    assign bpp_bytes   = (fb_format == 8'd1) ? 32'd2 : 32'd4;
+    assign stride_eff32 = (fb_stride != 16'h0)
+                        ? {16'h0, fb_stride}
+                        : ({16'h0, fb_width} * bpp_bytes);
+    assign fb_bytes64   = {32'h0, stride_eff32} * {48'h0, fb_height};
+
+    always_comb begin
+        cmd_ready = (state == S_IDLE) || (state == S_COLLECT) || (state == S_DONE);
+    end
+
+    always_comb begin
+        regs_wr_en  = (state == S_EXEC_SET) && (param_mem[0][31:16] == 16'h0);
+        regs_wr_off = param_mem[0][15:0];
+        regs_wr_val = param_mem[1];
+    end
+
+    // ------------------------------------------------------------------
+    // FILL 的几何/格式校验与裁剪框计算(组合)
+    // ------------------------------------------------------------------
+    logic [31:0] f_x, f_y, f_w, f_h;
+    logic [31:0] f_x1, f_y1;
+    logic [31:0] sx, sy, sw, sh;
+    logic        scissor_en;
+    logic        in_scissor;
+    logic [3:0]  fill_err;
+    logic        fill_has_pixels;
+    logic [31:0] clip_x0, clip_x1, clip_y0, clip_y1;
+    logic [31:0] row_init;
+
+    // BLIT 参数/循环状态
+    logic [31:0] b_src, b_dst, b_x, b_y, b_w, b_h, b_colkey;
+    logic [15:0] b_sstride_raw;
+    logic [3:0]  b_flags;
+    logic [31:0] b_sbpp, b_dbpp, b_sstride_eff;
+    logic [31:0] b_src_start, b_x1, b_y1;
+    logic [3:0]  b_err;
+    logic        b_has_pixels, b_in_scissor, b_scissor_ok;
+    logic        b_fx, b_fy, b_ckey_en;
+    logic [7:0]  b_sfmt;
+
+    logic [31:0] blit_x, blit_y, blit_w, blit_h;
+    logic [31:0] blit_colkey, blit_dbpp;
+    logic [31:0] blit_src_step, blit_src_row_step;
+    logic        blit_ckey_en;
+    logic [7:0]  blit_sfmt;
+    logic [31:0] blit_cx, blit_cy;
+    logic [31:0] blit_row_dst, blit_row_src, blit_cur_dst, blit_cur_src;
+    logic [31:0] blit_sbits;
+    logic [31:0] blit_out_data;
+    logic [3:0]  blit_out_strb;
+
+    logic [7:0]  cvt_r8, cvt_g8, cvt_b8;
+    logic [4:0]  cvt_r5, cvt_b5;
+    logic [5:0]  cvt_g6;
+
+    function automatic logic [31:0] max_u32(input logic [31:0] a, input logic [31:0] b);
+        max_u32 = (a > b) ? a : b;
+    endfunction
+    function automatic logic [31:0] min_u32(input logic [31:0] a, input logic [31:0] b);
+        min_u32 = (a < b) ? a : b;
+    endfunction
+
+    function automatic logic [4:0] u8_to_u5(input logic [7:0] v);
+        u8_to_u5 = 5'((int'(v) * 31 + 127) / 255);
+    endfunction
+    function automatic logic [5:0] u8_to_u6(input logic [7:0] v);
+        u8_to_u6 = 6'((int'(v) * 63 + 127) / 255);
+    endfunction
+    function automatic logic [7:0] u5_to_u8(input logic [4:0] v);
+        u5_to_u8 = 8'((int'(v) * 255 + 15) / 31);
+    endfunction
+    function automatic logic [7:0] u6_to_u8(input logic [5:0] v);
+        u6_to_u8 = 8'((int'(v) * 255 + 31) / 63);
+    endfunction
+
+    // ------------------------------------------------------------------
+    // 目标读 + 混合
+    // ------------------------------------------------------------------
+    logic [1:0]  blend_q;
+    logic [31:0] tgt_addr, tgt_word;
+    logic [3:0]  tgt_mask;
+    logic        tgt_rd_full;
+    logic [31:0] tgt_merge_mask;
+    logic [7:0]  blend_sr, blend_sg, blend_sb, blend_sa;
+    logic [31:0] blend_8888;
+    logic [15:0] blend_565;
+    logic [31:0] blend_word;
+    logic [3:0]  blend_strb;
+
+    assign rop_rd_addr = tgt_addr[31:2];
+    assign tgt_mask    = (fb_format == 8'd1)
+                       ? (tgt_addr[1] ? 4'b1100 : 4'b0011)
+                       : 4'hf;
+    assign tgt_rd_full = rop_rd_hit && ((rop_rd_be & tgt_mask) == tgt_mask);
+    assign tgt_merge_mask = {{8{rop_rd_be[3]}}, {8{rop_rd_be[2]}},
+                             {8{rop_rd_be[1]}}, {8{rop_rd_be[0]}}};
+
+    always_comb begin
+        if (fill_format == 8'd1) begin
+            blend_sr = u5_to_u8(fill_color[15:11]);
+            blend_sg = u6_to_u8(fill_color[10:5]);
+            blend_sb = u5_to_u8(fill_color[4:0]);
+            blend_sa = 8'd255;
+        end else begin
+            blend_sr = fill_color[23:16];
+            blend_sg = fill_color[15:8];
+            blend_sb = fill_color[7:0];
+            blend_sa = fill_color[31:24];
+        end
+        if (state == S_BLIT_WAIT || state == S_BLIT_TGT ||
+            state == S_BLIT_WRITE || state == S_BLIT_BLEND) begin
+            if (blit_sfmt == 8'd1) begin
+                blend_sr = u5_to_u8(blit_sbits[15:11]);
+                blend_sg = u6_to_u8(blit_sbits[10:5]);
+                blend_sb = u5_to_u8(blit_sbits[4:0]);
+                blend_sa = 8'd255;
+            end else begin
+                blend_sr = blit_sbits[23:16];
+                blend_sg = blit_sbits[15:8];
+                blend_sb = blit_sbits[7:0];
+                blend_sa = blit_sbits[31:24];
+            end
+        end
+    end
+
+    gfx2d_blend u_blend (
+        .mode     (blend_q),
+        .src_r    (blend_sr),
+        .src_g    (blend_sg),
+        .src_b    (blend_sb),
+        .src_a    (blend_sa),
+        .dst_word (tgt_word),
+        .dst_upper(tgt_addr[1]),
+        .pix_8888 (blend_8888),
+        .pix_565  (blend_565)
+    );
+
+    always_comb begin
+        if (fb_format == 8'd1) begin
+            blend_word = tgt_addr[1] ? {blend_565, 16'h0}
+                                     : {16'h0, blend_565};
+            blend_strb = tgt_addr[1] ? 4'b1100 : 4'b0011;
+        end else begin
+            blend_word = blend_8888;
+            blend_strb = 4'hf;
+        end
+    end
+
+    always_comb begin
+        f_x  = {16'h0, param_mem[2][15:0]};
+        f_y  = {16'h0, param_mem[2][31:16]};
+        f_w  = {16'h0, param_mem[3][15:0]};
+        f_h  = {16'h0, param_mem[3][31:16]};
+        f_x1 = f_x + f_w;
+        f_y1 = f_y + f_h;
+
+        sx = {16'h0, scissor_x};
+        sy = {16'h0, scissor_y};
+        sw = {16'h0, scissor_w};
+        sh = {16'h0, scissor_h};
+
+        scissor_en = (scissor_w != 16'h0) && (scissor_h != 16'h0);
+        in_scissor = scissor_en &&
+                     (f_x >= sx) && (f_y >= sy) &&
+                     (f_x1 <= (sx + sw)) && (f_y1 <= (sy + sh));
+
+        fill_err        = ERR_NONE;
+        fill_has_pixels = 1'b0;
+        clip_x0 = 32'h0;
+        clip_x1 = 32'h0;
+        clip_y0 = 32'h0;
+        clip_y1 = 32'h0;
+        row_init = 32'h0;
+
+        if (fb_width == 16'h0 || fb_height == 16'h0 || fb_format > 8'd1) begin
+            fill_err = ERR_BAD_FORMAT;
+        end else if (f_w == 32'h0 || f_h == 32'h0) begin
+            fill_err = ERR_BAD_PARAM;
+        end else if ((bpp_bytes == 32'd4) ? (param_mem[0][1:0] != 2'b00)
+                                          : (param_mem[0][0] != 1'b0)) begin
+            fill_err = ERR_BAD_ALIGN;
+        end else if ((fb_stride != 16'h0) &&
+                     ((fb_stride[1:0] != 2'b00) ||
+                      ({16'h0, fb_stride} < ({16'h0, fb_width} * bpp_bytes)))) begin
+            fill_err = ERR_BAD_REG;
+        end else if (({32'h0, param_mem[0]} < {32'h0, fb_base}) ||
+                     (({32'h0, param_mem[0]} - {32'h0, fb_base}) +
+                      {32'h0, bpp_bytes} > fb_bytes64)) begin
+            fill_err = ERR_OUT_OF_RANGE;
+        end else if ((f_x1 > {16'h0, fb_width}) ||
+                     (f_y1 > {16'h0, fb_height})) begin
+            if (!in_scissor) fill_err = ERR_OUT_OF_RANGE;
+        end
+
+        if (fill_err == ERR_NONE) begin
+            if (scissor_en) begin
+                clip_x0 = max_u32(f_x, sx);
+                clip_x1 = min_u32(f_x1, sx + sw);
+                clip_y0 = max_u32(f_y, sy);
+                clip_y1 = min_u32(f_y1, sy + sh);
+            end else begin
+                clip_x0 = f_x;
+                clip_x1 = f_x1;
+                clip_y0 = f_y;
+                clip_y1 = f_y1;
+            end
+
+            fill_has_pixels = (clip_x1 > clip_x0) && (clip_y1 > clip_y0);
+            row_init = param_mem[0]
+                     + ((clip_y0 - f_y) * stride_eff32)
+                     + ((clip_x0 - f_x) * bpp_bytes);
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // BLIT 的几何/格式校验与起始地址(组合)
+    // ------------------------------------------------------------------
+    always_comb begin
+        b_src         = param_mem[0];
+        b_dst         = param_mem[1];
+        b_sstride_raw = param_mem[2][15:0];
+        b_x           = {16'h0, param_mem[3][15:0]};
+        b_y           = {16'h0, param_mem[3][31:16]};
+        b_w           = {16'h0, param_mem[4][15:0]};
+        b_h           = {16'h0, param_mem[4][31:16]};
+        b_flags       = param_mem[5][3:0];
+        b_colkey      = param_mem[6];
+        b_fx          = b_flags[1];
+        b_fy          = b_flags[2];
+        b_ckey_en     = b_flags[0];
+        b_sfmt        = {7'h0, b_flags[3]};
+        b_sbpp        = b_flags[3] ? 32'd2 : 32'd4;
+        b_dbpp        = bpp_bytes;
+        b_sstride_eff = (b_sstride_raw != 16'h0)
+                      ? {16'h0, b_sstride_raw}
+                      : (b_w * b_sbpp);
+
+        b_err        = ERR_NONE;
+        b_has_pixels = 1'b0;
+        b_src_start  = 32'h0;
+        b_x1         = b_x + b_w;
+        b_y1         = b_y + b_h;
+        b_scissor_ok = 1'b0;
+
+        if (param_mem[2][31:16] != 16'h0) begin
+            b_err = ERR_BAD_PARAM;                      // src_stride 保留位
+        end else if (param_mem[5][31:4] != 28'h0) begin
+            b_err = ERR_BAD_PARAM;                      // flags 保留位
+        end else if (fb_width == 16'h0 || fb_height == 16'h0 || fb_format > 8'd1) begin
+            b_err = ERR_BAD_FORMAT;
+        end else if (b_w == 32'h0 || b_h == 32'h0) begin
+            b_err = ERR_BAD_PARAM;
+        end else if ((b_sbpp == 32'd4) ? (b_src[1:0] != 2'b00)
+                                        : (b_src[0] != 1'b0)) begin
+            b_err = ERR_BAD_ALIGN;
+        end else if ((b_dbpp == 32'd4) ? (b_dst[1:0] != 2'b00)
+                                        : (b_dst[0] != 1'b0)) begin
+            b_err = ERR_BAD_ALIGN;
+        end else if (b_sstride_raw[1:0] != 2'b00) begin
+            b_err = ERR_BAD_ALIGN;
+        end else if ((b_sstride_raw != 16'h0) &&
+                     ({16'h0, b_sstride_raw} < (b_w * b_sbpp))) begin
+            b_err = ERR_BAD_PARAM;
+        end else if ((b_dst < fb_base) ||
+                     (({32'h0, b_dst} - {32'h0, fb_base}) +
+                      {32'h0, b_dbpp} > fb_bytes64)) begin
+            b_err = ERR_OUT_OF_RANGE;
+        end else if (b_src < MMIO_END) begin
+            b_err = ERR_OUT_OF_RANGE;
+        end else if ((b_x1 > {16'h0, fb_width}) ||
+                     (b_y1 > {16'h0, fb_height})) begin
+            b_err = ERR_OUT_OF_RANGE;
+        end else begin
+            b_scissor_ok = !scissor_en ||
+                           ((b_x < (sx + sw)) && (b_x1 > sx) &&
+                            (b_y < (sy + sh)) && (b_y1 > sy));
+            b_has_pixels = b_scissor_ok;
+            b_src_start  = b_src
+                         + (b_fy ? ((b_h - 32'd1) * b_sstride_eff) : 32'h0)
+                         + (b_fx ? ((b_w - 32'd1) * b_sbpp) : 32'h0);
+        end
+    end
+
+    // 当前 BLIT 像素是否落在 scissor 内(组合, 用于省掉被裁像素的读)
+    always_comb begin
+        b_in_scissor = !scissor_en ||
+                       (((blit_x + blit_cx) >= sx) &&
+                        ((blit_x + blit_cx) < (sx + sw)) &&
+                        ((blit_y + blit_cy) >= sy) &&
+                        ((blit_y + blit_cy) < (sy + sh)));
+    end
+
+    // 源格式 -> 目标格式; 同格式直接透传, 保证与参考模型的 round-trip 一致。
+    always_comb begin
+        cvt_r5 = u8_to_u5(blit_sbits[23:16]);
+        cvt_g6 = u8_to_u6(blit_sbits[15:8]);
+        cvt_b5 = u8_to_u5(blit_sbits[7:0]);
+        cvt_r8 = u5_to_u8(blit_sbits[15:11]);
+        cvt_g8 = u6_to_u8(blit_sbits[10:5]);
+        cvt_b8 = u5_to_u8(blit_sbits[4:0]);
+
+        if (blit_sfmt == fb_format) begin
+            blit_out_data = blit_sbits;
+        end else if (blit_sfmt == 8'd0) begin
+            blit_out_data = {16'h0, cvt_r5, cvt_g6, cvt_b5};
+        end else begin
+            blit_out_data = {8'hFF, cvt_r8, cvt_g8, cvt_b8};
+        end
+    end
+
+    logic [31:0] fetch_sbits;
+    logic        fetch_ckey_hit;
+    always_comb begin
+        fetch_sbits = (blit_sfmt == 8'd0)
+                    ? fetch_rsp_data
+                    : (blit_cur_src[1] ? {16'h0, fetch_rsp_data[31:16]}
+                                       : {16'h0, fetch_rsp_data[15:0]});
+        fetch_ckey_hit = blit_ckey_en &&
+                         ((blit_sfmt == 8'd0)
+                          ? (fetch_sbits == blit_colkey)
+                          : (fetch_sbits[15:0] == blit_colkey[15:0]));
+    end
+
+    always_comb begin
+        fetch_invalidate = (state == S_EXEC_FILL) || (state == S_EXEC_BLIT);
+        fetch_req  = ((state == S_BLIT_FETCH) && b_in_scissor) ||
+                     ((state == S_FILL_TGT || state == S_BLIT_TGT) && !tgt_rd_full);
+        fetch_addr = (state == S_FILL_TGT || state == S_BLIT_TGT)
+                   ? tgt_addr : blit_cur_src;
+    end
+
+    always_comb begin
+        rop_wr_valid = ((state == S_FILL_PIX) && (blend_q == 2'h0)) ||
+                       (state == S_FILL_BLEND) ||
+                       ((state == S_BLIT_WRITE) && (blend_q == 2'h0)) ||
+                       (state == S_BLIT_BLEND);
+        rop_wr_addr  = cur_addr;
+        rop_wr_data  = fill_color;
+        rop_wr_strb  = 4'hf;
+
+        if (state == S_BLIT_WRITE || state == S_BLIT_BLEND) begin
+            rop_wr_addr = blit_cur_dst;
+            rop_wr_data = (blend_q != 2'h0)
+                        ? blend_word
+                        : ((fb_format == 8'd1)
+                           ? (blit_cur_dst[1] ? {blit_out_data[15:0], 16'h0}
+                                              : {16'h0, blit_out_data[15:0]})
+                           : blit_out_data);
+            rop_wr_strb = (blend_q != 2'h0) ? blend_strb : blit_out_strb;
+        end else if (state == S_FILL_BLEND) begin
+            rop_wr_data = blend_word;
+            rop_wr_strb = blend_strb;
+        end else if (fill_format == 8'd1) begin
+            if (cur_addr[1]) begin
+                rop_wr_data = {fill_color[15:0], 16'h0};
+                rop_wr_strb = 4'b1100;
+            end else begin
+                rop_wr_data = {16'h0, fill_color[15:0]};
+                rop_wr_strb = 4'b0011;
+            end
+        end
+    end
+
+    always_comb begin
+        blit_out_strb = 4'hf;
+        if (fb_format == 8'd1) begin
+            blit_out_strb = blit_cur_dst[1] ? 4'b1100 : 4'b0011;
+        end
+    end
+
+
+
+    always_comb begin
+        rop_flush = (state == S_FILL_FLUSH) || (state == S_BLIT_FLUSH) ||
+                    (state == S_FLUSH);
+    end
+
+    always_comb begin
+        status[0] = (state == S_COLLECT) || (state == S_EXEC_SET) ||
+                    (state == S_EXEC_FILL) || (state == S_FILL_PIX) ||
+                    (state == S_FILL_TGT) || (state == S_FILL_BLEND) ||
+                    (state == S_FILL_FLUSH) || (state == S_EXEC_BLIT) ||
+                    (state == S_BLIT_FETCH) || (state == S_BLIT_WAIT) ||
+                    (state == S_BLIT_TGT) || (state == S_BLIT_WRITE) ||
+                    (state == S_BLIT_BLEND) || (state == S_BLIT_ADV) ||
+                    (state == S_BLIT_FLUSH) || (state == S_FLUSH);
+        status[1] = (state == S_DONE);
+        status[2] = (state == S_ERROR) || (error_q != 32'h0);
+    end
+
+    assign error = error_q[3:0];
+
+    // ------------------------------------------------------------------
+    // 主 FSM
+    // ------------------------------------------------------------------
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            state       <= S_IDLE;
+            op_q        <= 8'h0;
+            len_q       <= 16'h0;
+            expected    <= 4'h0;
+            param_cnt   <= 4'h0;
+            unsupported <= 1'b0;
+            error_q     <= 32'h0;
+            fill_color  <= 32'h0;
+            fill_format <= 8'h0;
+            fill_x0 <= 32'h0;
+            fill_x1 <= 32'h0;
+            fill_y1 <= 32'h0;
+            cur_x   <= 32'h0;
+            cur_y   <= 32'h0;
+            row_addr <= 32'h0;
+            cur_addr <= 32'h0;
+            blit_x <= 32'h0;
+            blit_y <= 32'h0;
+            blit_w <= 32'h0;
+            blit_h <= 32'h0;
+            blit_colkey <= 32'h0;
+            blit_dbpp <= 32'd4;
+            blit_src_step <= 32'd4;
+            blit_src_row_step <= 32'h0;
+            blit_ckey_en <= 1'b0;
+            blit_sfmt <= 8'h0;
+            blit_cx <= 32'h0;
+            blit_cy <= 32'h0;
+            blit_row_dst <= 32'h0;
+            blit_row_src <= 32'h0;
+            blit_cur_dst <= 32'h0;
+            blit_cur_src <= 32'h0;
+            blit_sbits <= 32'h0;
+            blend_q   <= 2'h0;
+            tgt_addr  <= 32'h0;
+            tgt_word  <= 32'h0;
+            for (int i = 0; i < 8; i++) param_mem[i] <= 32'h0;
+        end else begin
+            if (err_clr) begin
+                if (state == S_ERROR) state <= S_IDLE;
+                error_q <= 32'h0;
+            end
+
+            if (cmd_valid && cmd_ready) begin
+                op_q        <= cmd_opcode;
+                len_q       <= cmd_len;
+                param_cnt   <= 4'h0;
+                unsupported <= 1'b0;
+                error_q     <= 32'h0;
+
+                if (cmd_len < 16'd2) begin
+                    error_q <= {28'h0, ERR_BAD_PARAM};
+                    state   <= S_ERROR;
+                end else begin
+                    unique case (cmd_opcode)
+                        OP_FILL: begin
+                            if (cmd_len == 16'd6) begin
+                                expected <= 4'd4;
+                                state    <= S_COLLECT;
+                            end else begin
+                                error_q <= {28'h0, ERR_BAD_PARAM};
+                                state   <= S_ERROR;
+                            end
+                        end
+                        OP_SET_REG: begin
+                            if (cmd_len == 16'd4) begin
+                                expected <= 4'd2;
+                                state    <= S_COLLECT;
+                            end else begin
+                                error_q <= {28'h0, ERR_BAD_PARAM};
+                                state   <= S_ERROR;
+                            end
+                        end
+                        OP_FLUSH: begin
+                            if (cmd_len == 16'd2) state <= S_FLUSH;
+                            else begin
+                                error_q <= {28'h0, ERR_BAD_PARAM};
+                                state   <= S_ERROR;
+                            end
+                        end
+                        OP_BLIT: begin
+                            if (cmd_len == 16'd9) begin
+                                expected <= 4'd7;
+                                state    <= S_COLLECT;
+                            end else begin
+                                error_q <= {28'h0, ERR_BAD_PARAM};
+                                state   <= S_ERROR;
+                            end
+                        end
+                        OP_DRAW,
+                        8'h15, 8'h16, 8'h17: begin
+                            if (cmd_len == 16'd2 || cmd_len > 16'd18) begin
+                                error_q <= {28'h0, ERR_BAD_PARAM};
+                                state   <= S_ERROR;
+                            end else begin
+                                unsupported <= 1'b1;
+                                expected    <= cmd_len[3:0] - 4'd2;
+                                state       <= S_COLLECT;
+                            end
+                        end
+                        default: begin
+                            if (cmd_len == 16'd2 || cmd_len > 16'd18) begin
+                                error_q <= {28'h0, ERR_BAD_PARAM};
+                                state   <= S_ERROR;
+                            end else begin
+                                unsupported <= 1'b1;
+                                expected    <= cmd_len[3:0] - 4'd2;
+                                state       <= S_COLLECT;
+                            end
+                        end
+                    endcase
+                end
+            end else begin
+                unique case (state)
+                    S_IDLE: ;
+                    S_COLLECT: begin
+                        if (cmd_wvalid) begin
+                            if (cmd_wlast && (param_cnt != (expected - 4'd1))) begin
+                                error_q <= {28'h0, ERR_BAD_PARAM};
+                                state   <= S_ERROR;
+                            end else begin
+                                if (!unsupported && param_cnt < 4'd8)
+                                    param_mem[param_cnt[2:0]] <= cmd_wdata;
+                                if (param_cnt == (expected - 4'd1)) begin
+                                    if (unsupported) begin
+                                        error_q <= {28'h0, ERR_BAD_PARAM};
+                                        state   <= S_ERROR;
+                                    end else if (op_q == OP_FILL) begin
+                                        state <= S_EXEC_FILL;
+                                    end else if (op_q == OP_BLIT) begin
+                                        state <= S_EXEC_BLIT;
+                                    end else if (op_q == OP_SET_REG) begin
+                                        state <= S_EXEC_SET;
+                                    end else begin
+                                        error_q <= {28'h0, ERR_BAD_PARAM};
+                                        state   <= S_ERROR;
+                                    end
+                                end else begin
+                                    param_cnt <= param_cnt + 4'd1;
+                                end
+                            end
+                        end
+                    end
+                    S_EXEC_SET: begin
+                        if (param_mem[0][31:16] != 16'h0) begin
+                            error_q <= {28'h0, ERR_BAD_REG};  // reg_off[31:16] 保留位
+                            state   <= S_ERROR;
+                        end else if (regs_wr_ok) state <= S_DONE;
+                        else begin
+                            error_q <= {28'h0, regs_wr_err};
+                            state   <= S_ERROR;
+                        end
+                    end
+                    S_EXEC_FILL: begin
+                        if (fill_err != ERR_NONE) begin
+                            error_q <= {28'h0, fill_err};
+                            state   <= S_ERROR;
+                        end else begin
+                            fill_color  <= param_mem[1];
+                            fill_format <= fb_format;
+                            blend_q     <= blend_mode;
+                            fill_x0     <= clip_x0;
+                            fill_x1     <= clip_x1;
+                            fill_y1     <= clip_y1;
+                            cur_x       <= clip_x0;
+                            cur_y       <= clip_y0;
+                            row_addr    <= row_init;
+                            cur_addr    <= row_init;
+                            if (fill_has_pixels) state <= S_FILL_PIX;
+                            else                 state <= S_FILL_FLUSH;
+                        end
+                    end
+                    S_EXEC_BLIT: begin
+                        if (b_err != ERR_NONE) begin
+                            error_q <= {28'h0, b_err};
+                            state   <= S_ERROR;
+                        end else begin
+                            blit_x            <= b_x;
+                            blit_y            <= b_y;
+                            blit_w            <= b_w;
+                            blit_h            <= b_h;
+                            blit_colkey       <= b_colkey;
+                            blit_dbpp         <= b_dbpp;
+                            blit_src_step     <= b_fx ? (32'h0 - b_sbpp) : b_sbpp;
+                            blit_src_row_step <= b_fy ? (32'h0 - b_sstride_eff)
+                                                      : b_sstride_eff;
+                            blit_ckey_en      <= b_ckey_en;
+                            blit_sfmt         <= b_sfmt;
+                            blend_q           <= blend_mode;
+                            blit_cx           <= 32'h0;
+                            blit_cy           <= 32'h0;
+                            blit_row_dst      <= b_dst;
+                            blit_row_src      <= b_src_start;
+                            blit_cur_dst      <= b_dst;
+                            blit_cur_src      <= b_src_start;
+                            blit_sbits        <= 32'h0;
+                            if (b_has_pixels) state <= S_BLIT_FETCH;
+                            else              state <= S_BLIT_FLUSH;
+                        end
+                    end
+                    S_BLIT_FETCH: begin
+                        if (!b_in_scissor) begin
+                            state <= S_BLIT_ADV;
+                        end else if (fetch_ready) begin
+                            state <= S_BLIT_WAIT;
+                        end
+                    end
+                    S_BLIT_WAIT: begin
+                        if (fetch_err) begin
+                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            state   <= S_ERROR;
+                        end else if (fetch_rsp_valid) begin
+                            blit_sbits <= fetch_sbits;
+                            if (fetch_ckey_hit) begin
+                                state <= S_BLIT_ADV;
+                            end else if (blend_q != 2'h0) begin
+                                tgt_addr <= blit_cur_dst;
+                                state    <= S_BLIT_TGT;
+                            end else begin
+                                state <= S_BLIT_WRITE;
+                            end
+                        end
+                    end
+                    S_BLIT_TGT: begin
+                        if (tgt_rd_full) begin
+                            tgt_word <= rop_rd_data;
+                            state    <= S_BLIT_BLEND;
+                        end else if (fetch_err) begin
+                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            state   <= S_ERROR;
+                        end else if (fetch_rsp_valid) begin
+                            tgt_word <= (fetch_rsp_data & ~tgt_merge_mask) |
+                                        (rop_rd_data & tgt_merge_mask);
+                            state    <= S_BLIT_BLEND;
+                        end
+                    end
+                    S_BLIT_WRITE: begin
+                        if (rop_err) begin
+                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            state   <= S_ERROR;
+                        end else if (rop_wr_ready) begin
+                            state <= S_BLIT_ADV;
+                        end
+                    end
+                    S_BLIT_BLEND: begin
+                        if (rop_err) begin
+                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            state   <= S_ERROR;
+                        end else if (rop_wr_ready) begin
+                            state <= S_BLIT_ADV;
+                        end
+                    end
+                    S_BLIT_ADV: begin
+                        if (blit_cx == (blit_w - 32'd1)) begin
+                            if (blit_cy == (blit_h - 32'd1)) begin
+                                state <= S_BLIT_FLUSH;
+                            end else begin
+                                blit_cx      <= 32'h0;
+                                blit_cy      <= blit_cy + 32'd1;
+                                blit_row_dst <= blit_row_dst + stride_eff32;
+                                blit_row_src <= blit_row_src + blit_src_row_step;
+                                blit_cur_dst <= blit_row_dst + stride_eff32;
+                                blit_cur_src <= blit_row_src + blit_src_row_step;
+                                state        <= S_BLIT_FETCH;
+                            end
+                        end else begin
+                            blit_cx      <= blit_cx + 32'd1;
+                            blit_cur_dst <= blit_cur_dst + blit_dbpp;
+                            blit_cur_src <= blit_cur_src + blit_src_step;
+                            state        <= S_BLIT_FETCH;
+                        end
+                    end
+                    S_BLIT_FLUSH: begin
+                        if (rop_err) begin
+                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            state   <= S_ERROR;
+                        end else if (rop_flush_done) begin
+                            state <= S_DONE;
+                        end
+                    end
+                    S_FILL_PIX: begin
+                        if (rop_err) begin
+                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            state   <= S_ERROR;
+                        end else if (blend_q != 2'h0) begin
+                            tgt_addr <= cur_addr;
+                            state    <= S_FILL_TGT;
+                        end else if (rop_wr_ready) begin
+                            if (cur_x == (fill_x1 - 32'd1)) begin
+                                if (cur_y == (fill_y1 - 32'd1)) begin
+                                    state <= S_FILL_FLUSH;
+                                end else begin
+                                    cur_x    <= fill_x0;
+                                    cur_y    <= cur_y + 32'd1;
+                                    row_addr <= row_addr + stride_eff32;
+                                    cur_addr <= row_addr + stride_eff32;
+                                end
+                            end else begin
+                                cur_x    <= cur_x + 32'd1;
+                                cur_addr <= cur_addr + bpp_bytes;
+                            end
+                        end
+                    end
+                    S_FILL_TGT: begin
+                        if (tgt_rd_full) begin
+                            tgt_word <= rop_rd_data;
+                            state    <= S_FILL_BLEND;
+                        end else if (fetch_err) begin
+                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            state   <= S_ERROR;
+                        end else if (fetch_rsp_valid) begin
+                            tgt_word <= (fetch_rsp_data & ~tgt_merge_mask) |
+                                        (rop_rd_data & tgt_merge_mask);
+                            state    <= S_FILL_BLEND;
+                        end
+                    end
+                    S_FILL_BLEND: begin
+                        if (rop_err) begin
+                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            state   <= S_ERROR;
+                        end else if (rop_wr_ready) begin
+                            if (cur_x == (fill_x1 - 32'd1)) begin
+                                if (cur_y == (fill_y1 - 32'd1)) begin
+                                    state <= S_FILL_FLUSH;
+                                end else begin
+                                    cur_x    <= fill_x0;
+                                    cur_y    <= cur_y + 32'd1;
+                                    row_addr <= row_addr + stride_eff32;
+                                    cur_addr <= row_addr + stride_eff32;
+                                end
+                            end else begin
+                                cur_x    <= cur_x + 32'd1;
+                                cur_addr <= cur_addr + bpp_bytes;
+                            end
+                        end
+                    end
+                    S_FILL_FLUSH, S_FLUSH: begin
+                        if (rop_err) begin
+                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            state   <= S_ERROR;
+                        end else if (rop_flush_done) begin
+                            state <= S_DONE;
+                        end
+                    end
+                    S_DONE: ;
+                    S_ERROR: ;
+                    default: state <= S_IDLE;
+                endcase
+            end
+        end
+    end
+
+    // 保持 len_q 被使用(调试/未来扩展), 避免 lint 误报。
+    logic unused_len;
+    assign unused_len = ^len_q;
+
+endmodule

@@ -773,14 +773,14 @@ HEAD"，`CP_ERROR` + `CMD_HEAD` 两个寄存器就能定位到出错的命令。
 
 ### 15.3 顶层示例里的接线（`sim/run-sim/rtl/gpu_system.sv`）
 
-- `eng_ready` / `gemm_status` / `gemm_error` / `twod_status` / `twod_error` 被
-  `` `ZERO_PIN `` 接 0（该示例没接引擎）。所以任何 `GEMM` / `2D_*` 命令都会卡在
-  `ST_ENG_SEND` 直到 `TIMEOUT`，这是**预期**行为，不是 CP 死锁。要测引擎路径得把
-  这五个信号接到真的引擎，或者接一个最小桩（`eng_ready=1`、`status` 在 payload
-  收完后置 `DONE`）。
-- SM 侧接线是对的：`u_core0 → cp_sm0_{error,fault_pc}`、`u_core1 →
-  cp_sm1_{error,fault_pc}`，`sm_done[0]/[1]` 分别回 CP。该文件当前有未提交改动
-  （`git status` 里的 `M`），核对接线时以 working tree 为准。
+- `eng_ready` / `twod_status` / `twod_error` 已接到真的 `u_gfx2d`，`2D_SET_REG` /
+  `2D_FILL` / `2D_BLIT` / `2D_FLUSH` 会真正执行；`DRAW`、`0x15–0x17` 由 2D 在收完
+  payload 后报 `BAD_PARAM`，不会卡死。`gemm_status` / `gemm_error` 仍接 0，所以
+  `GEMM` 命令会停在 `ST_ENG_SEND` 直到 `TIMEOUT`，这是示例未接矩阵引擎的预期行为。
+- CP 的 `fb_base_o` 作为只读侧带接到 `u_gfx2d.fb_base`，2D 用它做 FILL/BLIT 目标
+  窗口校验；`fb_base` 本身仍只有 `cp_regs` 一份，2D 没有第二份可写副本。
+- SM 侧接线：`u_core0 → cp_sm0_{error,fault_pc}`、`u_core1 →
+  cp_sm1_{error,fault_pc}`，`sm_done[0]/[1]` 分别回 CP。
 
 ### 15.4 与旧版 cp.md 的勘误
 

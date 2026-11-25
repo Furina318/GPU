@@ -84,7 +84,9 @@ module gfx2d_cmd (
     localparam logic [3:0] ERR_BAD_REG       = 4'd2;
     localparam logic [3:0] ERR_BAD_ALIGN     = 4'd3;
     localparam logic [3:0] ERR_OUT_OF_RANGE  = 4'd4;
+    localparam logic [3:0] ERR_BAD_PRIM      = 4'd5;
     localparam logic [3:0] ERR_BAD_PARAM     = 4'd6;
+    localparam logic [3:0] ERR_BUS_ERROR     = 4'd7;
     localparam logic [31:0] MMIO_END         = 32'h0000_1000;
 
     typedef enum logic [4:0] {
@@ -104,6 +106,17 @@ module gfx2d_cmd (
         S_BLIT_BLEND,
         S_BLIT_ADV,
         S_BLIT_FLUSH,
+        S_EXEC_DRAW,
+        S_DRAW_VTX,
+        S_DRAW_VTX_WAIT,
+        S_DRAW_SETUP,
+        S_DRAW_PIX,
+        S_DRAW_TGT,
+        S_DRAW_WRITE,
+        S_DRAW_BLEND,
+        S_DRAW_ADV,
+        S_DRAW_NEXT,
+        S_DRAW_FLUSH,
         S_FLUSH,
         S_DONE,
         S_ERROR
@@ -164,6 +177,7 @@ module gfx2d_cmd (
     logic [3:0]  b_flags;
     logic [31:0] b_sbpp, b_dbpp, b_sstride_eff;
     logic [31:0] b_src_start, b_x1, b_y1;
+    logic [31:0] b_src_hi, b_dst_hi;
     logic [3:0]  b_err;
     logic        b_has_pixels, b_in_scissor, b_scissor_ok;
     logic        b_fx, b_fy, b_ckey_en;
@@ -183,6 +197,75 @@ module gfx2d_cmd (
     logic [7:0]  cvt_r8, cvt_g8, cvt_b8;
     logic [4:0]  cvt_r5, cvt_b5;
     logic [5:0]  cvt_g6;
+
+    // DRAW 顶点/光栅/像素状态
+    logic [31:0] d_vtx_addr, d_tri_left;
+    logic [15:0] d_word_idx;
+    logic [31:0] vbuf [0:17];
+    logic [31:0] d_px, d_py;
+    logic [31:0] d_bx0, d_bx1, d_by0, d_by1;
+    logic [31:0] d_cur_addr;
+    logic [31:0] d_pix_rgba;
+    logic [3:0]  d_pix_strb;
+    logic [7:0]  d_r0, d_g0, d_b0, d_a0;
+    logic [7:0]  d_r1, d_g1, d_b1, d_a1;
+    logic [7:0]  d_r2, d_g2, d_b2, d_a2;
+    logic signed [31:0] d_x0, d_y0, d_x1, d_y1, d_x2, d_y2;
+    logic signed [63:0] d_area, d_e0, d_e1, d_e2, d_num;
+    logic signed [63:0] d_sgn;
+    logic        d_tl0, d_tl1, d_tl2;
+    logic        d_clip_en;
+    logic [3:0]  d_err;
+    logic signed [31:0] d_cx, d_cy;
+
+    function automatic logic signed [31:0] f32_to_q16(input logic [31:0] bits);
+        logic        sign;
+        logic [7:0]  exp;
+        logic [23:0] mant;
+        logic [31:0] sig;
+        int          shf;
+        begin
+            sign = bits[31];
+            exp  = bits[30:23];
+            mant = {1'b1, bits[22:0]};
+            if (exp == 8'h0) begin
+                f32_to_q16 = 32'sd0;
+            end else if (exp < 8'd112) begin
+                f32_to_q16 = 32'sd0;
+            end else if (exp >= 8'd150) begin
+                f32_to_q16 = sign ? 32'sh8000_0000 : 32'sh7fff_ffff;
+            end else begin
+                shf = int'(exp) - 134;
+                if (shf > 7) begin
+                    f32_to_q16 = sign ? 32'sh8000_0000 : 32'sh7fff_ffff;
+                end else if (shf >= 0) begin
+                    sig = {8'h0, mant} << shf;
+                    f32_to_q16 = sign ? -$signed(sig) : $signed(sig);
+                end else begin
+                    sig = ({8'h0, mant} + (32'd1 << (-shf - 1))) >> (-shf);
+                    f32_to_q16 = sign ? -$signed(sig) : $signed(sig);
+                end
+            end
+        end
+    endfunction
+
+    function automatic logic [7:0] q16_to_u8(input logic signed [31:0] q);
+        int v;
+        begin
+            v = (int'(q) * 255 + 32768) >>> 16;
+            if (v < 0)        q16_to_u8 = 8'd0;
+            else if (v > 255) q16_to_u8 = 8'd255;
+            else              q16_to_u8 = v[7:0];
+        end
+    endfunction
+
+    function automatic logic signed [63:0] edge64(
+        input logic signed [31:0] ax, ay, bx, by, px, py);
+        begin
+            edge64 = (64'(bx) - 64'(ax)) * (64'(py) - 64'(ay))
+                   - (64'(by) - 64'(ay)) * (64'(px) - 64'(ax));
+        end
+    endfunction
 
     function automatic logic [31:0] max_u32(input logic [31:0] a, input logic [31:0] b);
         max_u32 = (a > b) ? a : b;
@@ -251,6 +334,13 @@ module gfx2d_cmd (
                 blend_sb = blit_sbits[7:0];
                 blend_sa = blit_sbits[31:24];
             end
+        end
+        if (state == S_DRAW_TGT || state == S_DRAW_WRITE ||
+            state == S_DRAW_BLEND) begin
+            blend_sr = d_pix_rgba[23:16];
+            blend_sg = d_pix_rgba[15:8];
+            blend_sb = d_pix_rgba[7:0];
+            blend_sa = d_pix_rgba[31:24];
         end
     end
 
@@ -344,6 +434,120 @@ module gfx2d_cmd (
     end
 
     // ------------------------------------------------------------------
+    // DRAW 校验/顶点/光栅化(组合)
+    // ------------------------------------------------------------------
+    logic signed [31:0] d_minx, d_maxx, d_miny, d_maxy;
+    logic signed [31:0] d_sx, d_sy, d_sw, d_sh;
+    logic        d_bbox_valid;
+
+    always_comb begin
+        d_err       = ERR_NONE;
+        d_clip_en   = param_mem[3][0];
+
+        if (param_mem[2][31:16] != 16'h0 || param_mem[4] != 32'h0 ||
+            param_mem[5] != 32'h0) begin
+            d_err = ERR_BAD_PARAM;
+        end else if (param_mem[3][31:1] != 31'h0) begin
+            d_err = ERR_BAD_PARAM;
+        end else if (fb_width == 16'h0 || fb_height == 16'h0 || fb_format > 8'd1) begin
+            d_err = ERR_BAD_FORMAT;
+        end else if (param_mem[2][15:8] != 8'h0) begin
+            d_err = ERR_BAD_PRIM;
+        end else if (param_mem[2][7:0] != 8'h0) begin
+            d_err = ERR_BAD_FORMAT;
+        end else if ((param_mem[1] < 32'd3) || ((param_mem[1] % 32'd3) != 32'd0)) begin
+            d_err = ERR_BAD_PRIM;
+        end else if (param_mem[0][1:0] != 2'b00) begin
+            d_err = ERR_BAD_ALIGN;
+        end else if (param_mem[0] < MMIO_END) begin
+            d_err = ERR_OUT_OF_RANGE;
+        end
+    end
+
+    // 每三角形 3×6×f32 = 72B = 18 个 32b 字；vbuf 保持原始位型。
+    always_comb begin
+        d_x0 = f32_to_q16(vbuf[0]);
+        d_y0 = f32_to_q16(vbuf[1]);
+        d_r0 = q16_to_u8(f32_to_q16(vbuf[2]));
+        d_g0 = q16_to_u8(f32_to_q16(vbuf[3]));
+        d_b0 = q16_to_u8(f32_to_q16(vbuf[4]));
+        d_a0 = q16_to_u8(f32_to_q16(vbuf[5]));
+        d_x1 = f32_to_q16(vbuf[6]);
+        d_y1 = f32_to_q16(vbuf[7]);
+        d_r1 = q16_to_u8(f32_to_q16(vbuf[8]));
+        d_g1 = q16_to_u8(f32_to_q16(vbuf[9]));
+        d_b1 = q16_to_u8(f32_to_q16(vbuf[10]));
+        d_a1 = q16_to_u8(f32_to_q16(vbuf[11]));
+        d_x2 = f32_to_q16(vbuf[12]);
+        d_y2 = f32_to_q16(vbuf[13]);
+        d_r2 = q16_to_u8(f32_to_q16(vbuf[14]));
+        d_g2 = q16_to_u8(f32_to_q16(vbuf[15]));
+        d_b2 = q16_to_u8(f32_to_q16(vbuf[16]));
+        d_a2 = q16_to_u8(f32_to_q16(vbuf[17]));
+
+        d_area = edge64(d_x0, d_y0, d_x1, d_y1, d_x2, d_y2);
+        d_sgn  = (d_area < 0) ? -64'sd1 : 64'sd1;
+        d_area = (d_area < 0) ? -d_area : d_area;
+        d_tl0  = ((d_sgn * (64'(d_y1) - 64'(d_y0))) > 0) ||
+                 (((d_sgn * (64'(d_y1) - 64'(d_y0))) == 0) &&
+                  ((d_sgn * (64'(d_x1) - 64'(d_x0))) < 0));
+        d_tl1  = ((d_sgn * (64'(d_y2) - 64'(d_y1))) > 0) ||
+                 (((d_sgn * (64'(d_y2) - 64'(d_y1))) == 0) &&
+                  ((d_sgn * (64'(d_x2) - 64'(d_x1))) < 0));
+        d_tl2  = ((d_sgn * (64'(d_y0) - 64'(d_y2))) > 0) ||
+                 (((d_sgn * (64'(d_y0) - 64'(d_y2))) == 0) &&
+                  ((d_sgn * (64'(d_x0) - 64'(d_x2))) < 0));
+
+        d_minx = (d_x0 < d_x1) ? ((d_x0 < d_x2) ? d_x0 : d_x2)
+                               : ((d_x1 < d_x2) ? d_x1 : d_x2);
+        d_maxx = (d_x0 > d_x1) ? ((d_x0 > d_x2) ? d_x0 : d_x2)
+                               : ((d_x1 > d_x2) ? d_x1 : d_x2);
+        d_miny = (d_y0 < d_y1) ? ((d_y0 < d_y2) ? d_y0 : d_y2)
+                               : ((d_y1 < d_y2) ? d_y1 : d_y2);
+        d_maxy = (d_y0 > d_y1) ? ((d_y0 > d_y2) ? d_y0 : d_y2)
+                               : ((d_y1 > d_y2) ? d_y1 : d_y2);
+
+        d_bx0 = (d_minx <= 0) ? 32'h0 : (d_minx >>> 16);
+        d_by0 = (d_miny <= 0) ? 32'h0 : (d_miny >>> 16);
+        d_bx1 = ((d_maxx + 32'sd65535) >>> 16);
+        d_by1 = ((d_maxy + 32'sd65535) >>> 16);
+        if (d_bx1 >= {16'h0, fb_width})  d_bx1 = {16'h0, fb_width} - 32'd1;
+        if (d_by1 >= {16'h0, fb_height}) d_by1 = {16'h0, fb_height} - 32'd1;
+        d_bbox_valid = (d_bx0 <= d_bx1) && (d_by0 <= d_by1) && (d_maxx >= 0) &&
+                       (d_maxy >= 0) && (d_area != 0);
+
+        d_sx = {16'h0, scissor_x};
+        d_sy = {16'h0, scissor_y};
+        d_sw = {16'h0, scissor_w};
+        d_sh = {16'h0, scissor_h};
+    end
+
+    // 当前像素的覆盖/插值；d_px/d_py 由 FSM 维护。
+    always_comb begin
+        d_cx = d_px * 32'sd65536 + 32'sd32768;
+        d_cy = d_py * 32'sd65536 + 32'sd32768;
+        d_e0 = d_sgn * edge64(d_x0, d_y0, d_x1, d_y1, d_cx, d_cy);
+        d_e1 = d_sgn * edge64(d_x1, d_y1, d_x2, d_y2, d_cx, d_cy);
+        d_e2 = d_sgn * edge64(d_x2, d_y2, d_x0, d_y0, d_cx, d_cy);
+
+        d_cur_addr = fb_base
+                   + (d_py * stride_eff32)
+                   + (d_px * bpp_bytes);
+
+        d_num = d_e1 * 64'(d_r0) + d_e2 * 64'(d_r1) + d_e0 * 64'(d_r2);
+        d_pix_rgba[23:16] = 8'((d_num + (d_area / 2)) / d_area);
+        d_num = d_e1 * 64'(d_g0) + d_e2 * 64'(d_g1) + d_e0 * 64'(d_g2);
+        d_pix_rgba[15:8]  = 8'((d_num + (d_area / 2)) / d_area);
+        d_num = d_e1 * 64'(d_b0) + d_e2 * 64'(d_b1) + d_e0 * 64'(d_b2);
+        d_pix_rgba[7:0]   = 8'((d_num + (d_area / 2)) / d_area);
+        d_num = d_e1 * 64'(d_a0) + d_e2 * 64'(d_a1) + d_e0 * 64'(d_a2);
+        d_pix_rgba[31:24] = 8'((d_num + (d_area / 2)) / d_area);
+
+        d_pix_strb = (fb_format == 8'd1)
+                   ? (d_cur_addr[1] ? 4'b1100 : 4'b0011) : 4'hf;
+    end
+
+    // ------------------------------------------------------------------
     // BLIT 的几何/格式校验与起始地址(组合)
     // ------------------------------------------------------------------
     always_comb begin
@@ -372,6 +576,8 @@ module gfx2d_cmd (
         b_x1         = b_x + b_w;
         b_y1         = b_y + b_h;
         b_scissor_ok = 1'b0;
+        b_src_hi     = b_src + ((b_h - 32'd1) * b_sstride_eff) + (b_w * b_sbpp);
+        b_dst_hi     = b_dst + ((b_h - 32'd1) * stride_eff32) + (b_w * b_dbpp);
 
         if (param_mem[2][31:16] != 16'h0) begin
             b_err = ERR_BAD_PARAM;                      // src_stride 保留位
@@ -396,6 +602,8 @@ module gfx2d_cmd (
                      (({32'h0, b_dst} - {32'h0, fb_base}) +
                       {32'h0, b_dbpp} > fb_bytes64)) begin
             b_err = ERR_OUT_OF_RANGE;
+        end else if ((b_src < b_dst_hi) && (b_dst < b_src_hi)) begin
+            b_err = ERR_BAD_PARAM;                      // 源/目标重叠不支持
         end else if (b_src < MMIO_END) begin
             b_err = ERR_OUT_OF_RANGE;
         end else if ((b_x1 > {16'h0, fb_width}) ||
@@ -452,19 +660,29 @@ module gfx2d_cmd (
                           : (fetch_sbits[15:0] == blit_colkey[15:0]));
     end
 
+    logic [31:0] d_fetch_addr;
+    assign d_fetch_addr = d_vtx_addr + ({16'h0, d_word_idx} * 32'd4);
+
     always_comb begin
-        fetch_invalidate = (state == S_EXEC_FILL) || (state == S_EXEC_BLIT);
+        fetch_invalidate = (state == S_EXEC_FILL) || (state == S_EXEC_BLIT) ||
+                           (state == S_EXEC_DRAW);
         fetch_req  = ((state == S_BLIT_FETCH) && b_in_scissor) ||
-                     ((state == S_FILL_TGT || state == S_BLIT_TGT) && !tgt_rd_full);
-        fetch_addr = (state == S_FILL_TGT || state == S_BLIT_TGT)
-                   ? tgt_addr : blit_cur_src;
+                     ((state == S_FILL_TGT || state == S_BLIT_TGT ||
+                       state == S_DRAW_TGT) && !tgt_rd_full) ||
+                     (state == S_DRAW_VTX);
+        fetch_addr = (state == S_FILL_TGT || state == S_BLIT_TGT ||
+                      state == S_DRAW_TGT)
+                   ? tgt_addr
+                   : ((state == S_DRAW_VTX) ? d_fetch_addr : blit_cur_src);
     end
 
     always_comb begin
         rop_wr_valid = ((state == S_FILL_PIX) && (blend_q == 2'h0)) ||
                        (state == S_FILL_BLEND) ||
                        ((state == S_BLIT_WRITE) && (blend_q == 2'h0)) ||
-                       (state == S_BLIT_BLEND);
+                       (state == S_BLIT_BLEND) ||
+                       ((state == S_DRAW_WRITE) && (blend_q == 2'h0)) ||
+                       (state == S_DRAW_BLEND);
         rop_wr_addr  = cur_addr;
         rop_wr_data  = fill_color;
         rop_wr_strb  = 4'hf;
@@ -478,6 +696,14 @@ module gfx2d_cmd (
                                               : {16'h0, blit_out_data[15:0]})
                            : blit_out_data);
             rop_wr_strb = (blend_q != 2'h0) ? blend_strb : blit_out_strb;
+        end else if (state == S_DRAW_WRITE || state == S_DRAW_BLEND) begin
+            rop_wr_addr = d_cur_addr;
+            rop_wr_data = (blend_q != 2'h0) ? blend_word
+                        : ((fb_format == 8'd1)
+                           ? (d_cur_addr[1] ? {d_pix_rgba[15:0], 16'h0}
+                                            : {16'h0, d_pix_rgba[15:0]})
+                           : d_pix_rgba);
+            rop_wr_strb = (blend_q != 2'h0) ? blend_strb : d_pix_strb;
         end else if (state == S_FILL_BLEND) begin
             rop_wr_data = blend_word;
             rop_wr_strb = blend_strb;
@@ -503,7 +729,7 @@ module gfx2d_cmd (
 
     always_comb begin
         rop_flush = (state == S_FILL_FLUSH) || (state == S_BLIT_FLUSH) ||
-                    (state == S_FLUSH);
+                    (state == S_DRAW_FLUSH) || (state == S_FLUSH);
     end
 
     always_comb begin
@@ -514,7 +740,13 @@ module gfx2d_cmd (
                     (state == S_BLIT_FETCH) || (state == S_BLIT_WAIT) ||
                     (state == S_BLIT_TGT) || (state == S_BLIT_WRITE) ||
                     (state == S_BLIT_BLEND) || (state == S_BLIT_ADV) ||
-                    (state == S_BLIT_FLUSH) || (state == S_FLUSH);
+                    (state == S_BLIT_FLUSH) ||
+                    (state == S_EXEC_DRAW) || (state == S_DRAW_VTX) ||
+                    (state == S_DRAW_VTX_WAIT) || (state == S_DRAW_SETUP) ||
+                    (state == S_DRAW_PIX) || (state == S_DRAW_TGT) ||
+                    (state == S_DRAW_WRITE) || (state == S_DRAW_BLEND) ||
+                    (state == S_DRAW_ADV) || (state == S_DRAW_NEXT) ||
+                    (state == S_DRAW_FLUSH) || (state == S_FLUSH);
         status[1] = (state == S_DONE);
         status[2] = (state == S_ERROR) || (error_q != 32'h0);
     end
@@ -559,10 +791,16 @@ module gfx2d_cmd (
             blit_cur_dst <= 32'h0;
             blit_cur_src <= 32'h0;
             blit_sbits <= 32'h0;
+            d_vtx_addr <= 32'h0;
+            d_tri_left <= 32'h0;
+            d_word_idx <= 16'h0;
+            d_px       <= 32'h0;
+            d_py       <= 32'h0;
             blend_q   <= 2'h0;
             tgt_addr  <= 32'h0;
             tgt_word  <= 32'h0;
             for (int i = 0; i < 8; i++) param_mem[i] <= 32'h0;
+            for (int i = 0; i < 18; i++) vbuf[i] <= 32'h0;
         end else begin
             if (err_clr) begin
                 if (state == S_ERROR) state <= S_IDLE;
@@ -615,7 +853,15 @@ module gfx2d_cmd (
                                 state   <= S_ERROR;
                             end
                         end
-                        OP_DRAW,
+                        OP_DRAW: begin
+                            if (cmd_len == 16'd8) begin
+                                expected <= 4'd6;
+                                state    <= S_COLLECT;
+                            end else begin
+                                error_q <= {28'h0, ERR_BAD_PARAM};
+                                state   <= S_ERROR;
+                            end
+                        end
                         8'h15, 8'h16, 8'h17: begin
                             if (cmd_len == 16'd2 || cmd_len > 16'd18) begin
                                 error_q <= {28'h0, ERR_BAD_PARAM};
@@ -657,6 +903,8 @@ module gfx2d_cmd (
                                         state <= S_EXEC_FILL;
                                     end else if (op_q == OP_BLIT) begin
                                         state <= S_EXEC_BLIT;
+                                    end else if (op_q == OP_DRAW) begin
+                                        state <= S_EXEC_DRAW;
                                     end else if (op_q == OP_SET_REG) begin
                                         state <= S_EXEC_SET;
                                     end else begin
@@ -726,6 +974,122 @@ module gfx2d_cmd (
                             else              state <= S_BLIT_FLUSH;
                         end
                     end
+                    S_EXEC_DRAW: begin
+                        if (d_err != ERR_NONE) begin
+                            error_q <= {28'h0, d_err};
+                            state   <= S_ERROR;
+                        end else begin
+                            d_vtx_addr <= param_mem[0];
+                            d_tri_left <= param_mem[1];
+                            d_word_idx <= 16'h0;
+                            blend_q    <= blend_mode;
+                            state      <= S_DRAW_VTX;
+                        end
+                    end
+                    S_DRAW_VTX: begin
+                        if (fetch_ready) state <= S_DRAW_VTX_WAIT;
+                    end
+                    S_DRAW_VTX_WAIT: begin
+                        if (fetch_err) begin
+                            error_q <= {28'h0, ERR_BUS_ERROR};
+                            state   <= S_ERROR;
+                        end else if (fetch_rsp_valid) begin
+                            vbuf[d_word_idx[4:0]] <= fetch_rsp_data;
+                            if (d_word_idx == 16'd17) begin
+                                state <= S_DRAW_SETUP;
+                            end else begin
+                                d_word_idx <= d_word_idx + 16'd1;
+                                state      <= S_DRAW_VTX;
+                            end
+                        end
+                    end
+                    S_DRAW_SETUP: begin
+                        if (!d_bbox_valid || d_area == 64'sd0) begin
+                            state <= S_DRAW_NEXT;
+                        end else begin
+                            d_px <= d_bx0;
+                            d_py <= d_by0;
+                            state <= S_DRAW_PIX;
+                        end
+                    end
+                    S_DRAW_PIX: begin
+                        if (!((d_e0 > 0) || ((d_e0 == 0) && d_tl0)) ||
+                            !((d_e1 > 0) || ((d_e1 == 0) && d_tl1)) ||
+                            !((d_e2 > 0) || ((d_e2 == 0) && d_tl2))) begin
+                            state <= S_DRAW_ADV;
+                        end else if (d_clip_en && (scissor_w != 16'h0) &&
+                                     (scissor_h != 16'h0) &&
+                                     ((d_px < d_sx) || (d_px >= d_sx + d_sw) ||
+                                      (d_py < d_sy) || (d_py >= d_sy + d_sh))) begin
+                            state <= S_DRAW_ADV;
+                        end else if (blend_q != 2'h0) begin
+                            tgt_addr <= d_cur_addr;
+                            state    <= S_DRAW_TGT;
+                        end else begin
+                            state <= S_DRAW_WRITE;
+                        end
+                    end
+                    S_DRAW_TGT: begin
+                        if (tgt_rd_full) begin
+                            tgt_word <= rop_rd_data;
+                            state    <= S_DRAW_BLEND;
+                        end else if (fetch_err) begin
+                            error_q <= {28'h0, ERR_BUS_ERROR};
+                            state   <= S_ERROR;
+                        end else if (fetch_rsp_valid) begin
+                            tgt_word <= (fetch_rsp_data & ~tgt_merge_mask) |
+                                        (rop_rd_data & tgt_merge_mask);
+                            state    <= S_DRAW_BLEND;
+                        end
+                    end
+                    S_DRAW_WRITE: begin
+                        if (rop_err) begin
+                            error_q <= {28'h0, ERR_BUS_ERROR};
+                            state   <= S_ERROR;
+                        end else if (rop_wr_ready) begin
+                            state <= S_DRAW_ADV;
+                        end
+                    end
+                    S_DRAW_BLEND: begin
+                        if (rop_err) begin
+                            error_q <= {28'h0, ERR_BUS_ERROR};
+                            state   <= S_ERROR;
+                        end else if (rop_wr_ready) begin
+                            state <= S_DRAW_ADV;
+                        end
+                    end
+                    S_DRAW_ADV: begin
+                        if (d_px == d_bx1) begin
+                            if (d_py == d_by1) begin
+                                state <= S_DRAW_NEXT;
+                            end else begin
+                                d_px <= d_bx0;
+                                d_py <= d_py + 32'd1;
+                                state <= S_DRAW_PIX;
+                            end
+                        end else begin
+                            d_px <= d_px + 32'd1;
+                            state <= S_DRAW_PIX;
+                        end
+                    end
+                    S_DRAW_NEXT: begin
+                        if (d_tri_left > 32'd3) begin
+                            d_vtx_addr <= d_vtx_addr + 32'd72;
+                            d_tri_left <= d_tri_left - 32'd3;
+                            d_word_idx <= 16'h0;
+                            state      <= S_DRAW_VTX;
+                        end else begin
+                            state <= S_DRAW_FLUSH;
+                        end
+                    end
+                    S_DRAW_FLUSH: begin
+                        if (rop_err) begin
+                            error_q <= {28'h0, ERR_BUS_ERROR};
+                            state   <= S_ERROR;
+                        end else if (rop_flush_done) begin
+                            state <= S_DONE;
+                        end
+                    end
                     S_BLIT_FETCH: begin
                         if (!b_in_scissor) begin
                             state <= S_BLIT_ADV;
@@ -735,7 +1099,7 @@ module gfx2d_cmd (
                     end
                     S_BLIT_WAIT: begin
                         if (fetch_err) begin
-                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (fetch_rsp_valid) begin
                             blit_sbits <= fetch_sbits;
@@ -754,7 +1118,7 @@ module gfx2d_cmd (
                             tgt_word <= rop_rd_data;
                             state    <= S_BLIT_BLEND;
                         end else if (fetch_err) begin
-                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (fetch_rsp_valid) begin
                             tgt_word <= (fetch_rsp_data & ~tgt_merge_mask) |
@@ -764,7 +1128,7 @@ module gfx2d_cmd (
                     end
                     S_BLIT_WRITE: begin
                         if (rop_err) begin
-                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (rop_wr_ready) begin
                             state <= S_BLIT_ADV;
@@ -772,7 +1136,7 @@ module gfx2d_cmd (
                     end
                     S_BLIT_BLEND: begin
                         if (rop_err) begin
-                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (rop_wr_ready) begin
                             state <= S_BLIT_ADV;
@@ -800,7 +1164,7 @@ module gfx2d_cmd (
                     end
                     S_BLIT_FLUSH: begin
                         if (rop_err) begin
-                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (rop_flush_done) begin
                             state <= S_DONE;
@@ -808,7 +1172,7 @@ module gfx2d_cmd (
                     end
                     S_FILL_PIX: begin
                         if (rop_err) begin
-                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (blend_q != 2'h0) begin
                             tgt_addr <= cur_addr;
@@ -834,7 +1198,7 @@ module gfx2d_cmd (
                             tgt_word <= rop_rd_data;
                             state    <= S_FILL_BLEND;
                         end else if (fetch_err) begin
-                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (fetch_rsp_valid) begin
                             tgt_word <= (fetch_rsp_data & ~tgt_merge_mask) |
@@ -844,7 +1208,7 @@ module gfx2d_cmd (
                     end
                     S_FILL_BLEND: begin
                         if (rop_err) begin
-                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (rop_wr_ready) begin
                             if (cur_x == (fill_x1 - 32'd1)) begin
@@ -864,7 +1228,7 @@ module gfx2d_cmd (
                     end
                     S_FILL_FLUSH, S_FLUSH: begin
                         if (rop_err) begin
-                            error_q <= {28'h0, ERR_BAD_PARAM};
+                            error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (rop_flush_done) begin
                             state <= S_DONE;

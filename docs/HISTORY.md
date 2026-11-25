@@ -83,6 +83,7 @@
 | v0.12 | P0 收口:①`gfx2d_rop` 扩到 8×32B,entry 保持到 AW 握手后再释放,`max_used` 可观测到 8;②CP 的 `FB_BASE` 以只读侧带 `fb_base_o` 送 2D,FILL 增加目标窗口校验;③新增 `soc_2d` CP→2D 端到端 FILL smoke(host 命令环→CP→gfx2d→axi_arb→DDR,查像素/SEM/IRQ/状态);④`cp.sv` 注释精简(1555→1452 行,纯注释 200→97),逻辑不变。回归 `gfx2d` 11、essential 12 DUT/119、全量 25 DUT/154;四内核复跑通过(1226/5706/115480/54636) |
 | v0.13 | P1 读通路 + `2D_BLIT`:①新增 `gfx2d_fetch`(AXI4 读 master、4×32B 行 cache、1 outstanding);②`gfx2d_cmd` 增加 BLIT 状态机、源/目标格式转换、FLIP_X/Y、颜色键、非紧凑 stride、scissor;v1 仅 `BLEND_MODE=0`;③ROP 在 BLIT fetch 气泡期间保持 entry 到 flush/full,避免同一 32B 行拆成多次 AW;④`gfx2d`/`gfx2d_wrap`/`gpu_system` 接 AXI 读口;⑤新增 9 个 gfx2d BLIT 用例与 1 个 `soc_2d` BLIT smoke。回归 `gfx2d` 20、`soc_2d` 2;essential 12 DUT/128、全量 25 DUT/164;四内核复跑通过(1226/5706/115480/54636) |
 | v0.14 | P2 目标读 + 混合：①`gfx2d_rop` 增加 `rd_addr/rd_hit/rd_data/rd_be` 读转发，目标行命中且字节完整时直接读 pending 数据；②新增 `gfx2d_blend`，用整数公式精确实现 `SRC_OVER`/`ADD`（ARGB 8 位分母 255，RGB565 5/6 位分母 65025）；③`gfx2d_cmd` 增加 FILL/BLIT 的 target-read/blend 状态，支持 ARGB8888/RGB565 目标读、RGB565 半字读改写、`gfx2d_fetch` 命令级 invalidate；④`gfx2d` 接 ROP 读口；BLIT 仍仅 v1 功能，DRAW 仍未实现。回归 `gfx2d` 20/20、`soc_2d` 2/2；用例 128/164 |
+| v0.15 | P3 `2D_DRAW` + 重叠/AXI 错误：①`gfx2d_cmd` 增加 DRAW 状态机，顶点经 `gfx2d_fetch` 读取，s32.16 边方程/top-left/bbox/重心颜色插值；②DRAW 复用 FILL/BLIT 的目标读/混合/ROP 路径，car 高光几何与常量/渐变三角形对拍；③BLIT 源/目标矩形重叠 ⇒ `BAD_PARAM`；④AXI 读/写错误统一映射 `BUS_ERROR(7)`；⑤新增 5 个 gfx2d 用例与 1 个 `soc_2d` DRAW smoke，`gfx2d` 25/25、`soc_2d` 3/3，用例 133/170；`sim/simulator` car demo 118/118 通过 |
 
 ---
 

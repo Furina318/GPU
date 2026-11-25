@@ -8,13 +8,15 @@ host 通过 CP 的 AXI4-Lite 配置 FB_BASE/IRQ, 通过 DDR 旁路写命令环,
 
 from __future__ import annotations
 
+import struct
+
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
 
 from harness.lib.tb import Scoreboard
 from tests.cp.cp_env import (
-    CMD_2D_BLIT, CMD_2D_FILL, CMD_2D_FLUSH, CMD_2D_SET_REG,
+    CMD_2D_BLIT, CMD_2D_DRAW, CMD_2D_FILL, CMD_2D_FLUSH, CMD_2D_SET_REG,
     MMIO_2D_ERROR, MMIO_2D_STATUS, MMIO_CP_STATUS, MMIO_CP_ERROR,
     MMIO_CMD_TAIL, MMIO_DOORBELL, MMIO_FB_BASE, MMIO_IRQ_ENABLE,
     MMIO_IRQ_STATUS, MMIO_SEM_BASE,
@@ -25,6 +27,7 @@ from tests.cp.cp_env import (
 SOC_FB = 0x1000_2000
 SOC_BLIT_SRC = 0x1000_4000
 SOC_BLIT_DST = 0x1000_2400
+SOC_DRAW_VTX = 0x1000_6000
 COLOR = 0x11223344
 IRQ_2D_DONE = 1 << 3
 REG_FB_WIDTH, REG_FB_HEIGHT, REG_FB_FORMAT = 0x00, 0x04, 0x0C
@@ -195,4 +198,51 @@ async def test_cp_2d_blit_smoke(dut):
     sb.check_int(await ram_read(dut, SEM_BASE + 8), 1, "SEM[2]")
     for i, v in enumerate(src_vals):
         sb.check(await ram_read(dut, SOC_BLIT_DST + 4 * i), v, f"px{i}")
+    sb.report()
+
+
+@cocotb.test()
+async def test_cp_2d_draw_smoke(dut):
+    """host → CP → 2D_DRAW 读顶点 → 光栅化 → DDR; 验证 DRAW 路径。"""
+    sb = Scoreboard("soc_2d_draw")
+    await fresh(dut)
+
+    verts = [
+        (0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+        (8.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+        (0.0, 8.0, 1.0, 1.0, 1.0, 1.0),
+    ]
+    for i, v in enumerate(verts):
+        for j, f in enumerate(v):
+            await ram_write(dut, SOC_DRAW_VTX + (i * 6 + j) * 4,
+                            struct.unpack("<I", struct.pack("<f", f))[0])
+
+    words: list[int] = []
+    words += make_cmd(CMD_2D_SET_REG, [REG_FB_WIDTH, 16])
+    words += make_cmd(CMD_2D_SET_REG, [REG_FB_HEIGHT, 16])
+    words += make_cmd(CMD_2D_SET_REG, [REG_FB_FORMAT, 0])
+    words += make_cmd(CMD_2D_DRAW,
+                      [SOC_DRAW_VTX, 3, 0, 0, 0, 0], signal_id=3)
+    words += make_cmd(CMD_2D_FLUSH, [])
+    for i, w in enumerate(words):
+        await ram_write(dut, QUEUE_BASE + 4 * i, w)
+
+    await h_axil_write(dut, MMIO_FB_BASE, SOC_FB)
+    await h_axil_write(dut, MMIO_IRQ_ENABLE, IRQ_2D_DONE)
+    await h_axil_write(dut, MMIO_CMD_TAIL, QUEUE_BASE + 4 * len(words))
+    await h_axil_write(dut, MMIO_DOORBELL, 1)
+    await wait_idle(dut)
+
+    sb.check_int(await h_axil_read(dut, MMIO_CP_ERROR), CPERR_NONE, "CP_ERROR")
+    sb.check_int(await h_axil_read(dut, MMIO_2D_ERROR), 0, "2D_ERROR")
+    st2 = await h_axil_read(dut, MMIO_2D_STATUS)
+    sb.check_int((st2 >> 1) & 1, 1, "2D_STATUS.DONE")
+    sb.check_int((await h_axil_read(dut, MMIO_IRQ_STATUS)) & IRQ_2D_DONE,
+                 IRQ_2D_DONE, "IRQ_STATUS.IRQ_2D_DONE")
+    sb.check_int(await ram_read(dut, SEM_BASE + 12), 1, "SEM[3]")
+    # 16x16 ARGB: 像素 (1,1) 在三角形内, (15,15) 在外。
+    sb.check_int(await ram_read(dut, SOC_FB + (1 * 16 + 1) * 4), 0xFFFFFFFF,
+                 "inside pixel")
+    sb.check_int(await ram_read(dut, SOC_FB + (15 * 16 + 15) * 4), 0,
+                 "outside pixel")
     sb.report()

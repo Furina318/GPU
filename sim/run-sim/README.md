@@ -18,7 +18,7 @@ CP 从命令队列取命令、把内核镜像搬进指令 SRAM、启动 SM;两�
         │ engine_cmd                                             │
         ├────────────────────►┌──────────────┐                   │
         │                     │    gfx2d     │── AXI4 主口 3 ───┤
-        │                     │FILL/BLIT/FLUSH│                   │
+        │                     │FILL/BLIT/DRAW │                   │
         │                     └──────────────┘                   │
         │ launch / sm_done                                       │
         ▼                                                        │
@@ -272,5 +272,5 @@ sim/run-sim/
 
 ## 还没接的部件
 
-2D 引擎的**最小 RTL** 已接入(`hw/rtl/gfx2d/`，`SET_REG`/`FILL`/`BLIT`/`FLUSH`，AXI 第 4 个 master、读/写各一套)；CP→2D 真实 FILL/BLIT 由 `tb/tests/gfx2d/test_soc_2d.py` 的 `soc_2d` smoke 覆盖；
-矩阵引擎与 3D 引擎尚未有独立 RTL，系统顶层只把它们的**状态**接 0；CP 的 engine 命令口目前接 2D，非 2D 的 engine opcode 会由 2D 收完 payload 后报 `BAD_PARAM`。因此走 DRAW 或矩阵/3D 路径的 demo 目前只能在参考模型上跑；BLIT 已有 RTL v1，FILL/BLIT 支持目标读 + 混合 0/1/2。
+2D 引擎的**最小 RTL** 已接入(`hw/rtl/gfx2d/`，`SET_REG`/`FILL`/`BLIT`/`DRAW`/`FLUSH`，AXI 第 4 个 master、读/写各一套)；CP→2D 真实 FILL/BLIT/DRAW 由 `tb/tests/gfx2d/test_soc_2d.py` 的 `soc_2d` smoke 覆盖；
+矩阵引擎与 3D 引擎尚未有独立 RTL，系统顶层只把它们的**状态**接 0；CP 的 engine 命令口目前接 2D，非 2D 的 engine opcode 会由 2D 收完 payload 后报 `BAD_PARAM`。2D 的 FILL/BLIT/DRAW 均已在 RTL 中执行（DRAW 为 s32.16 光栅化，FILL/BLIT/DRAW 支持目标读 + 混合 0/1/2）；矩阵/3D 仍只能在参考模型上跑。

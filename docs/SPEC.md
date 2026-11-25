@@ -1,6 +1,6 @@
 # SPEC.md —— SimpleGPU 系统规格与模块接口
 
-版本 0.13 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
+版本 0.14 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
 
 > **读者指引**
 >
@@ -52,7 +52,7 @@
 | **SM ×2** | 取指/译码/发射(FGMT)、lane 数据通路、谓词、SIMT 栈、访存合并、共享内存、barrier、错误停机 | `ISA.md` | `sim/simulator/shader/{exec,inst,decode,regfie,trace}.cpp` |
 | **FPU**(在 SM 内) | RV32F 语义的加法/乘法/融合乘加/比较/转换;`fdiv`/`fsqrt` 可以存在于 RTL 模块里,**但 ISA 不暴露这两条指令**(ISA §3.3:D6) | `ISA.md` §3.3/§5.2 | `shader/inst.cpp`(`fp_r`/`fp_fma`) |
 | **矩阵引擎** | `C = A×B (+C)`,INT8→INT32,重量化(待定) | `CMDS.md` §6.11 | `sim/simulator/src/cp.cpp`(标量参考版) |
-| **2D 引擎** | 填充/位块传送/三角形光栅化/混合/ROP 写缓冲;RTL 最小版做 FILL/BLIT/SET_REG/FLUSH(含目标读+混合) | `GFX.md` §1–§9 | `sim/simulator/2D-engine/gfx2d.cpp` + **独立 Python 参考模型** `sim/simulator/tests/gfx2d_ref.py`;RTL `hw/rtl/gfx2d/` |
+| **2D 引擎** | 填充/位块传送/三角形光栅化/混合/ROP 写缓冲;RTL 最小版做 FILL/BLIT/DRAW/SET_REG/FLUSH(含目标读+混合) | `GFX.md` §1–§9 | `sim/simulator/2D-engine/gfx2d.cpp` + **独立 Python 参考模型** `sim/simulator/tests/gfx2d_ref.py`;RTL `hw/rtl/gfx2d/` |
 | **3D 引擎**（模型） | 齐次顶点 → 透视除法/视口/背面剔除/深度/透视校正；`0x1A–0x1C` | `GFX.md` §10 | `sim/simulator/3D-engine/gfx3d.cpp` + **独立 Python 参考模型** `sim/simulator/tests/gfx3d_ref.py`；RTL 未实现（§3.6） |
 | **内存子系统** | MMIO 从口、DDR/帧缓冲主口、写合并缓冲 | --- | `sim/simulator/src/memory.cpp` |
 | **host 接口** | MMIO 寄存器表 + 命令环 + 信号量区 | `CMDS.md` §2/§7/§10 | 同上 |
@@ -66,15 +66,14 @@
 |---|---|---|---|---|---|
 | CP 命令/MMIO/信号量 | `CMDS.md` | ✅ | ✅ `sim/simulator/src/cp.cpp` | ✅ | cocotb cp + run-sim |
 | SM ISA | `ISA.md` | ✅ | ✅ | ✅ | cocotb core + run-sim |
-| 2D FILL/BLIT/SET_REG/FLUSH | `GFX.md` §2–§7 | ✅ | ✅ `gfx2d_ref.py` | ✅ ARGB8888/RGB565、翻转/颜色键、非紧凑 stride、scissor、字节 strobe、目标读 + `BLEND_MODE` 0/1/2 | cocotb gfx2d + soc_2d smoke + run-sim 构建 |
-| 2D DRAW | `GFX.md` §2–§7 | ✅ | ✅ `gfx2d_ref.py` | ❌ | run_tests ⑪ + car |
+| 2D FILL/BLIT/DRAW/SET_REG/FLUSH | `GFX.md` §2–§7 | ✅ | ✅ `gfx2d_ref.py` | ✅ ARGB8888/RGB565、翻转/颜色键、非紧凑 stride、scissor、字节 strobe、目标读 + `BLEND_MODE` 0/1/2、DRAW 光栅化、重叠拒绝、`BUS_ERROR` | cocotb gfx2d + soc_2d smoke + car + run-sim 构建 |
 | 2D 纹理 / `0x15–0x17` | `GFX.md` §4.6 | ❌ | ❌ | ❌ | — |
 | 3D 变换/深度/透视校正 | `GFX.md` §10 | ✅ | ✅ `gfx3d_ref.py` | ❌ | run_tests ⑭ + cube/pyramid/blocks/split |
 | 3D 近平面裁剪/纹理/strip/MSAA | `GFX.md` §10.9 | ❌ | ❌ | ❌ | — |
 | 矩阵引擎 INT8 | `CMDS.md` §6.11 | ✅ 标量参考 | — | ❌ | — |
 
 > “3D 的 C++ 模型已实现”指的是 `Gfx3D` 的功能模型（FP32 确定性插值，GFX §10.10），不是 RTL。
-> 2D 引擎已有**最小 RTL**（`hw/rtl/gfx2d/`）：`SET_REG`/`FILL`/`BLIT`/`FLUSH`、ARGB8888/RGB565、字节 strobe、8 项 ROP、AXI4 读/写、目标读 + `BLEND_MODE` 0/1/2；DRAW 仍只有模型。
+> 2D 引擎已有**最小 RTL**（`hw/rtl/gfx2d/`）：`SET_REG`/`FILL`/`BLIT`/`DRAW`/`FLUSH`、ARGB8888/RGB565、字节 strobe、8 项 ROP、AXI4 读/写、目标读 + `BLEND_MODE` 0/1/2、DRAW 光栅化；BLIT 重叠拒绝，AXI 错误映射 `BUS_ERROR`。
 > `axi_arb` 已扩为 **4 个主口**（CP/SM0/SM1/2D）；3D 引擎仍无 RTL。
 
 **规模(定值,来自 `ISA.md` §2.2/§3.2)**:2 SM × 4 warp × 8 lane = 最多 64 线程;
@@ -214,8 +213,8 @@ SIMT 栈 8 深/warp(12B/帧,96B/warp)。
 - 读顶点输出缓冲前必须用 `wait_id` 等对应 LAUNCH 完成(跨引擎无缓存一致性,`CMDS.md` §10.3);
 - **完成/错误**:完成且无错 ⇒ `SEM[id] += 1` + `IRQ_2D_DONE`;引擎错误 ⇒ `2D_ERROR`(权威)+ `CP_ERROR = ENGINE_FAULT`;
 - **成熟度**: **C++ 参考模型已实现**(`2D-engine/gfx2d.cpp`),并有独立 Python 参考模型逐像素对拍
-  (`tests/gfx2d_ref.py`,`make test` 第 ⑪ 节);**RTL 最小版已实现** `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_FLUSH`
-  (`hw/rtl/gfx2d/`，20 个 cocotb 用例 + 2 个 `soc_2d` CP→2D smoke)，FILL/BLIT 支持目标读 + `BLEND_MODE` 0/1/2，DRAW 仍只有模型（§1.1）；v1 不含纹理与 `0x15–0x17`
+  (`tests/gfx2d_ref.py`,`make test` 第 ⑪ 节);**RTL 最小版已实现** `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`
+  (`hw/rtl/gfx2d/`，25 个 cocotb 用例 + 3 个 `soc_2d` CP→2D smoke)，FILL/BLIT/DRAW 支持目标读 + `BLEND_MODE` 0/1/2，DRAW 使用 s32.16 边方程/top-left/bbox；v1 不含纹理与 `0x15–0x17`
   三条保留命令（§7-1）。
 
 host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CMDS.md` §10),三条路径的编码互不重叠。
@@ -326,6 +325,7 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 9 | v0.10 | 2D 最小 RTL 回填:§1 模块表/§1.1 状态矩阵/§3.5 成熟度;`axi_arb` 扩到 4 主(CP/SM0/SM1/2D);明确 RTL v0 只做 SET_REG/FILL/FLUSH,BLIT/DRAW 仍只有模型 |
 | 10 | v0.11 | P0 收口:2D ROP 8×32B;CP `FB_BASE` 侧带;`gfx2d` 增加 FILL 窗口校验;新增 `soc_2d` CP→2D 端到端 smoke;用例 119/154 |
 | 11 | v0.12 | P1 读通路 + `2D_BLIT`:AXI4 读 master/4×32B 行 cache、ARGB↔RGB565、翻转/颜色键/非紧凑 stride/scissor;BLIT v1 仅 `BLEND_MODE=0`;`gfx2d` 20、`soc_2d` 2,用例 128/164 |
-| 12 | v0.13(本次) | P2 目标读 + 混合:ROP 读转发、`gfx2d_blend`(整数精确 SRC_OVER/ADD)、FILL/BLIT 支持 `BLEND_MODE` 0/1/2;DRAW 仍无 RTL;用例数不变 128/164 |
+| 12 | v0.13 | P2 目标读 + 混合:ROP 读转发、`gfx2d_blend`(整数精确 SRC_OVER/ADD)、FILL/BLIT 支持 `BLEND_MODE` 0/1/2;DRAW 仍无 RTL;用例数不变 128/164 |
+| 13 | v0.14(本次) | P3 `2D_DRAW` + 重叠/AXI 错误:s32.16 边方程/top-left/bbox/重心颜色插值;BLIT 源/目标重叠 `BAD_PARAM`;AXI 读/写错误 `BUS_ERROR(7)`;25 个 gfx2d + 3 个 soc_2d,用例 133/170 |
 
 > 每条改动的理由与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

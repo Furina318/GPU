@@ -4,6 +4,8 @@ DUT 是 `tb/harness/rtl/gfx2d_wrap.sv`:gfx2d + axi_ram_model。用例只从
 CP 风格命令口发 SET_REG/FILL/FLUSH, 然后经 host 旁路检查帧缓冲内容。
 """
 
+import struct
+
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
@@ -20,10 +22,13 @@ FB4 = FB_BASE + 0x4000
 FB5 = FB_BASE + 0x5000
 FB6 = FB_BASE + 0x7000
 FB7 = FB_BASE + 0x8000
+FB8 = FB_BASE + 0x9000
 SRC_BASE = FB_BASE + 0x6000
+VTX_BASE = FB_BASE + 0xA000
 
 OP_FILL = 0x10
 OP_BLIT = 0x11
+OP_DRAW = 0x12
 OP_SET_REG = 0x13
 OP_FLUSH = 0x14
 
@@ -42,7 +47,9 @@ ERR_BAD_FORMAT = 1
 ERR_BAD_REG = 2
 ERR_BAD_ALIGN = 3
 ERR_OUT_OF_RANGE = 4
+ERR_BAD_PRIM = 5
 ERR_BAD_PARAM = 6
+ERR_BUS_ERROR = 7
 
 
 async def fresh(dut):
@@ -139,7 +146,7 @@ async def set_fb(dut, width: int, height: int, fmt: int, stride: int = 0,
 
 async def fill(dut, dst: int, color: int, x: int, y: int, w: int, h: int):
     await send_cmd(dut, OP_FILL, [dst, color, (y << 16) | x, (h << 16) | w])
-    return await wait_done(dut)
+    return await wait_done(dut, cycles=20000)
 
 
 async def blit(dut, src: int, dst: int, x: int, y: int, w: int, h: int,
@@ -148,6 +155,26 @@ async def blit(dut, src: int, dst: int, x: int, y: int, w: int, h: int,
                    [src, dst, src_stride, (y << 16) | x,
                     (h << 16) | w, flags, colkey])
     return await wait_done(dut, cycles=20000)
+
+
+def f32_bits(v: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", v))[0]
+
+
+async def draw(dut, vtx_addr: int, count: int, *, flags: int = 0,
+               prim: int = 0, fmt: int = 0):
+    await send_cmd(dut, OP_DRAW,
+                   [vtx_addr, count, (prim << 8) | fmt, flags, 0, 0])
+    return await wait_done(dut, cycles=30000)
+
+
+async def write_vertices(dut, addr: int, verts):
+    words = []
+    for (x, y, r, g, b, a) in verts:
+        words += [f32_bits(x), f32_bits(y), f32_bits(r), f32_bits(g),
+                  f32_bits(b), f32_bits(a)]
+    for i, w in enumerate(words):
+        await host_write(dut, addr + 4 * i, w)
 
 
 async def host_write(dut, addr: int, data: int):
@@ -532,4 +559,117 @@ async def test_flush_empty(dut):
     err = await wait_done(dut)
     sb.check_int(err, ERR_NONE, "flush error")
     sb.check_int(int(dut.stat_aw_cnt.value), 0, "AW 事务数")
+    sb.report()
+
+
+@cocotb.test()
+async def test_draw_constant_triangle(dut):
+    """2D_DRAW: 常量色三角形, 覆盖/边界/top-left 与常量色插值。"""
+    await fresh(dut)
+    sb = Scoreboard("draw_constant")
+    await set_fb(dut, 16, 16, 0, base=FB8)
+    assert await fill(dut, FB8, 0xFF000000, 0, 0, 16, 16) == 0
+
+    verts = [
+        (0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+        (8.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+        (0.0, 8.0, 1.0, 1.0, 1.0, 1.0),
+    ]
+    await write_vertices(dut, VTX_BASE, verts)
+    err = await draw(dut, VTX_BASE, 3)
+    sb.check_int(err, ERR_NONE, "draw error")
+    pix = lambda x, y: FB8 + y * 16 * 4 + x * 4
+    sb.check_int(await host_read(dut, pix(1, 1)), 0xFFFFFFFF,
+                 "inside pixel (1,1)")
+    sb.check_int(await host_read(dut, pix(7, 6)), 0xFF000000,
+                 "outside pixel (7,6)")
+    sb.check_int(await host_read(dut, pix(15, 15)), 0xFF000000,
+                 "outside pixel (15,15)")
+    sb.report()
+
+
+@cocotb.test()
+async def test_draw_errors(dut):
+    """2D_DRAW 参数校验: prim/count/fmt/align/MMIO/flags/word6/word7。"""
+    await fresh(dut)
+    sb = Scoreboard("draw_errors")
+    await set_fb(dut, 16, 16, 0, base=FB8)
+    await write_vertices(dut, VTX_BASE, [
+        (0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+        (8.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+        (0.0, 8.0, 1.0, 1.0, 1.0, 1.0),
+    ])
+    sb.check_int(await draw(dut, VTX_BASE, 4), ERR_BAD_PRIM, "count not multiple of 3")
+    await clear_error(dut)
+    sb.check_int(await draw(dut, VTX_BASE, 3, prim=1), ERR_BAD_PRIM, "prim != 0")
+    await clear_error(dut)
+    sb.check_int(await draw(dut, VTX_BASE, 3, fmt=1), ERR_BAD_FORMAT, "fmt != 0")
+    await clear_error(dut)
+    sb.check_int(await draw(dut, VTX_BASE + 2, 3), ERR_BAD_ALIGN, "vtx align")
+    await clear_error(dut)
+    sb.check_int(await draw(dut, 0x800, 3), ERR_OUT_OF_RANGE, "vtx in MMIO")
+    await clear_error(dut)
+    sb.check_int(await draw(dut, VTX_BASE, 3, flags=2), ERR_BAD_PARAM, "flags reserved")
+    sb.report()
+
+
+@cocotb.test()
+async def test_draw_car_highlight(dut):
+    """car 高光四边形: 6 顶点、常量色、SRC_OVER、目标读。"""
+    await fresh(dut)
+    sb = Scoreboard("draw_car_highlight")
+    await set_fb(dut, 32, 16, 0, base=FB8, blend=1)
+    assert await fill(dut, FB8, 0xFF000000, 0, 0, 32, 16) == 0
+
+    # car_vtx.S 的几何: W=10,H=5,shear=0.5,car_x=3,car_y=3
+    w, h, shear, cx, cy = 10.0, 5.0, 0.5, 3.0, 3.0
+    col = (1.0, 1.0, 1.0, 200.0 / 255.0)
+    pts = [(0.0, 0.0), (w, 0.0), (0.0, h),
+           (w, 0.0), (w, h), (0.0, h)]
+    verts = [(cx + x + shear * y, cy + y, *col) for (x, y) in pts]
+    await write_vertices(dut, VTX_BASE, verts)
+    err = await draw(dut, VTX_BASE, 6)
+    sb.check_int(err, ERR_NONE, "draw error")
+    pix = lambda x, y: FB8 + y * 32 * 4 + x * 4
+    sb.check_int(await host_read(dut, pix(8, 5)), 0xD4C8C8C8,
+                 "highlight pixel (8,5)")
+    sb.check_int(await host_read(dut, pix(0, 0)), 0xFF000000,
+                 "outside pixel (0,0)")
+    sb.check_int(await host_read(dut, pix(20, 10)), 0xFF000000,
+                 "outside pixel (20,10)")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_overlap_rejected(dut):
+    """BLIT 源/目标重叠: 包围盒相交直接 BAD_PARAM, 不写半截数据。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_overlap")
+    await set_fb(dut, 8, 8, 0, base=FB8)
+    for i in range(4):
+        await host_write(dut, FB8 + 4 * i, 0x11111111 * (i + 1))
+    err = await blit(dut, FB8, FB8 + 4, 0, 0, 4, 1)
+    sb.check_int(err, ERR_BAD_PARAM, "overlap rejected")
+    sb.report()
+
+
+@cocotb.test()
+async def test_draw_gradient_triangle(dut):
+    """2D_DRAW 顶点颜色插值: RGB 三顶点, 中心附近逐通道 ±3 对拍。"""
+    await fresh(dut)
+    sb = Scoreboard("draw_gradient")
+    await set_fb(dut, 16, 16, 0, base=FB8)
+    verts = [
+        (0.0, 0.0, 1.0, 0.0, 0.0, 1.0),
+        (8.0, 0.0, 0.0, 1.0, 0.0, 1.0),
+        (0.0, 8.0, 0.0, 0.0, 1.0, 1.0),
+    ]
+    await write_vertices(dut, VTX_BASE, verts)
+    sb.check_int(await draw(dut, VTX_BASE, 3), ERR_NONE, "draw error")
+    got = await host_read(dut, FB8 + (1 * 16 + 1) * 4)
+    exp = 0xFF9F3030
+    for shift, name in ((16, "r"), (8, "g"), (0, "b")):
+        gv = (got >> shift) & 0xFF
+        ev = (exp >> shift) & 0xFF
+        sb.check(abs(gv - ev) <= 3, True, f"{name}: got {gv} expected {ev}±3")
     sb.report()

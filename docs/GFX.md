@@ -1,6 +1,6 @@
 # 图形引擎(2D 填充 / 位块传送 / 三角形 + 3D 变换 / 深度 / 透视校正)规格 —— GFX.md
 
-版本 0.9 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ CMDS.md(命令集)· 变更记录见 [附录 B](#附录-b-变更记录)
+版本 0.10 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ CMDS.md(命令集)· 变更记录见 [附录 B](#附录-b-变更记录)
 
 > **读者指引**:本文档是 **2D 引擎(§1–§9)与 3D 引擎(§10)** 的**唯一权威** —— 命令参数编码(§4)、引擎寄存器(§3)、顶点与帧缓冲格式(§2)、光栅化与混合规则(§5/§6)都只在这里定义。
 > 写驱动/内核先读 §2 与 §4;实现引擎先读 §5 与 §6(逐像素可复现的规则);3D 的精度契约见 §10.10,性能设计原则见 §8/§8.1;查"为什么这么定"见 §2.1 与 `docs/HISTORY.md` §2。
@@ -156,7 +156,7 @@ RGB565 只用低 16b(高位忽略)。这样驱动不必做格式转换就能复�
   > **成熟度**:2D 引擎的 **C++ 参考模型已完整实现**（`sim/simulator/2D-engine/gfx2d.cpp`，并有独立
   > Python 参考逐像素对拍）；**RTL 最小版已实现** `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_FLUSH`
   > （`hw/rtl/gfx2d/`，ARGB8888/RGB565、字节 strobe、8 项 ROP、AXI4 读/写、目标读 +
-  > `BLEND_MODE` 0/1/2）；BLIT v1 支持翻转/颜色键/非紧凑 stride/scissor；DRAW 仍只有模型。状态矩阵见 SPEC §1.1，不要把它读成“2D 引擎不存在”。
+  > `BLEND_MODE` 0/1/2、DRAW 光栅化）；BLIT v1 支持翻转/颜色键/非紧凑 stride/scissor，源/目标重叠拒绝；DRAW 支持 s32.16 边方程/top-left/bbox。状态矩阵见 SPEC §1.1，不要把它读成“2D 引擎不存在”。
 - `FB_WIDTH/HEIGHT/STRIDE/FORMAT` 必须在**任何** 2D 命令之前写好(`FB_WIDTH == 0` ⇒ `BAD_FORMAT`)。
   这取代了此前"帧缓冲尺寸/格式由 `FB_BASE` 与 GFX.md 共同描述"的悬空说法(SPEC §7-2 由此关闭)。
 
@@ -201,6 +201,7 @@ word8: colkey[31:0] ; word7.bit0=1 时有效
 - 颜色键:源像素值 == `colkey` ⇒ **丢弃该像素**(目标保持原值),用于精灵透明。比较按**源格式**的位宽
   (`SRC_FMT=ARGB8888` 用 32b、`RGB565` 用低 16b);§2.3 的"按目标格式解释"只针对 `2D_FILL` 的颜色参数
 - `src_stride` 非 0 时必须 ≥ 一行的字节数(`w × 源像素字节数`),否则行会重叠 ⇒ `BAD_PARAM`
+- **源/目标矩形相交 ⇒ `BAD_PARAM`**（当前 RTL 不支持重叠拷贝；驱动需先临时缓冲或拆分）
 - 校验:`w`/`h` ≥ 1,`src_addr`/`dst_addr` 按各自像素字节数对齐,`src_stride` 4B 对齐
 - **本命令不做透明混合**:需要半透明用 `COLKEY_EN=0` + `BLEND_MODE=SRC_OVER`(§6.2)
 
@@ -408,8 +409,9 @@ span 只改变访问范围/顺序，不改变 `e_i`、`l_i` 的定义。
 | 3 | `BAD_ALIGN` | `dst_addr`/`src_addr`/`vtx_addr` 未按像素/顶点字节数对齐 |
 | 4 | `OUT_OF_RANGE` | 矩形或几何超出帧缓冲(且未被裁剪框完全包含) |
 | 5 | `BAD_PRIM` | `vtx_count` 不是 3 的倍数,或 `prim` 未实现 |
-| 6 | `BAD_PARAM` | 尺寸为 0、`length_words` 与命令不符、保留字段非 0、**保留 opcode(0x15–0x17)** |
-| 7–15 | 保留 | |
+| 6 | `BAD_PARAM` | 尺寸为 0、`length_words` 与命令不符、保留字段非 0、**保留 opcode(0x15–0x17)**、BLIT 源/目标矩形重叠 |
+| 7 | `BUS_ERROR` | AXI 读/写响应非 OKAY(错误地址/总线故障) |
+| 8–15 | 保留 | |
 
 引擎出错时:停止处理该命令,**不写信号量**,由 CP 置 `CP_ERROR = ENGINE_FAULT`(CMDS §8.1)并置 IRQ;
 权威细节在 `2D_ERROR`(与"`SM*_ERROR` 权威"同一原则)。
@@ -453,7 +455,7 @@ span 只改变访问范围/顺序，不改变 `e_i`、`l_i` 的定义。
 | 系统 | 驱动 → CP → 2D → 读回帧缓冲 | `shader→2D` 用例(`gouraud` → `2D_DRAW`)与**参考应用 `sw/demo/car.cpp`**: 每帧 `FILL`+`BLIT`+`DRAW`(`wait_id` 等 LAUNCH) |
 | 边界 | 格式与舍入 | ARGB8888/RGB565、颜色键、翻转、裁剪框、`SRC_OVER` 混合、五类引擎错误都各有断言 |
 
-**RTL 最小版(v1)**:`2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_FLUSH` 已实现并有 20 个 cocotb 用例（ARGB8888 整字、RGB565 半字 strobe、ARGB↔RGB565、翻转、颜色键、非紧凑 stride、scissor、目标读 + `BLEND_MODE` 0/1/2、错误码、空 FLUSH）；FILL/BLIT 支持 AXI4 源读与目标读，`DRAW` 在命令层报 `BAD_PARAM`，不静默降级。RTL 已作为 `axi_arb` 第 4 个 master 接入 `sim/run-sim`；CP→2D 的真实 FILL/BLIT 端到端 smoke 已覆盖（`soc_2d`，2 个用例），当前验证是 DUT 直连 + CP→2D smoke + 全系统构建/四内核回归。
+**RTL 最小版(v1)**:`2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH` 已实现并有 25 个 cocotb 用例（ARGB8888 整字、RGB565 半字 strobe、ARGB↔RGB565、翻转、颜色键、非紧凑 stride、scissor、目标读 + `BLEND_MODE` 0/1/2、DRAW 常量/渐变/car 高光、重叠拒绝、错误码、空 FLUSH）；FILL/BLIT/DRAW 支持 AXI4 源读与目标读。RTL 已作为 `axi_arb` 第 4 个 master 接入 `sim/run-sim`；CP→2D 的真实 FILL/BLIT/DRAW 端到端 smoke 已覆盖（`soc_2d`，3 个用例），当前验证是 DUT 直连 + CP→2D smoke + car 参考应用 + 全系统构建/四内核回归。
 
 **未实现(v2)**:纹理路径(`TEX_*` 寄存器可写但引擎不用)、带 uv 的顶点格式、`0x15–0x17` 三条保留命令
 (收到即报 `BAD_PARAM`,**不假装成功**)。CP 对 `0x10–0x17` 只做 CMDS §2.4 的长度校验(GFX.md §4 的固定长度),
@@ -776,7 +778,7 @@ setup(每三角形一次): invA = 1 / A
 ### 10.9 与 RTL 的关系、以及本节刻意留白的东西
 
 - **RTL 侧还没有 3D**:`hw/rtl/gfx2d/` 已有 2D 引擎的最小 RTL(`0x10–0x17` 中只有
-  `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_FLUSH` 执行，`DRAW`/保留 opcode 报错),3D 的 `0x1A–0x1C` 在 RTL 的 CP 译码里仍是保留区。所以当前状态是
+  `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH` 执行，保留 opcode 报错),3D 的 `0x1A–0x1C` 在 RTL 的 CP 译码里仍是保留区。所以当前状态是
   **模拟器先跑通语义、RTL 后继跟进**;`IRQ_3D_DONE`(bit5)与 MMIO `0x70/0x74` 是模拟器的扩展,
   RTL 侧落地时要按 CMDS §7/§7.4 同步那两张表。
 - **2D 与 3D 的寄存器是各自一份**(`FB_WIDTH` 在 `0x00` vs `0x00`,但写入路径不同:`2D_SET_REG` vs
@@ -859,6 +861,7 @@ v1 的 3D 插值**不使用 double 中间量**。参考模型 `tests/gfx3d_ref.p
 | 6 | v0.6 | 回填 2D 最小 RTL:`SET_REG`/`FILL`/`FLUSH`、ARGB8888/RGB565、字节 strobe、4 项 ROP、scissor/错误码;明确 BLIT/DRAW 与混合 1/2 仍只有模型;CP→2D 真实 FILL 端到端用例尚未补;9 个 gfx2d 用例 |
 | 7 | v0.7 | P0 收口:ROP 扩到 8×32B;CP 的 `FB_BASE` 以只读侧带送 2D 做 FILL 目标窗口校验;新增 `soc_2d` CP→2D 端到端 FILL smoke;`gfx2d` 用例 9→11 |
 | 8 | v0.8 | P1 读通路 + `2D_BLIT`:新增 AXI4 读 master/4×32B 行 cache;BLIT 支持 ARGB/RGB565、双向转换、FLIP_X/Y、COLKEY、非紧凑 stride、scissor;v1 仅 `BLEND_MODE=0`;`gfx2d` 用例 11→20,`soc_2d` 1→2 |
-| 9 | v0.9(本次) | P2 目标读 + 混合:`gfx2d_rop` 增加写缓冲读转发,`gfx2d_cmd` 增加 target-read/blend 状态与 `gfx2d_blend`(整数精确 SRC_OVER/ADD),FILL/BLIT 支持 `BLEND_MODE` 0/1/2、ARGB8888/RGB565 目标读;DRAW 仍无 RTL;20 个 gfx2d + 2 个 soc_2d 用例 |
+| 9 | v0.9 | P2 目标读 + 混合:`gfx2d_rop` 增加写缓冲读转发,`gfx2d_cmd` 增加 target-read/blend 状态与 `gfx2d_blend`(整数精确 SRC_OVER/ADD),FILL/BLIT 支持 `BLEND_MODE` 0/1/2、ARGB8888/RGB565 目标读;DRAW 仍无 RTL;20 个 gfx2d + 2 个 soc_2d 用例 |
+| 10 | v0.10(本次) | P3 `2D_DRAW` 光栅化 + 重叠/AXI 错误:`gfx2d_cmd` 增加 DRAW 状态机、s32.16 边方程/top-left/bbox/重心颜色插值;BLIT 源/目标重叠拒绝;AXI 读/写错误映射 `BUS_ERROR(7)`;25 个 gfx2d + 3 个 soc_2d 用例 |
 
 > 每条改动的理由(含被否决的方案,如定点顶点格式)见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

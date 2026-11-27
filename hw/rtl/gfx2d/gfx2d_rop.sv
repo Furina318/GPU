@@ -84,9 +84,14 @@ module gfx2d_rop #(
     logic [26:0]           line_hold;
     logic [WORDS-1:0][31:0] data_hold;
     logic [WORDS-1:0][3:0]  be_hold;
-    logic [2:0]            beat;
+    logic [WORDS-1:0][31:0] data_hold2;
+    logic [WORDS-1:0][3:0]  be_hold2;
+    logic [3:0]            beat;
+    logic [3:0]            beat_max;
     logic                  flush_seen;
     logic [EIDX_W-1:0]     hold_idx;
+    logic [EIDX_W-1:0]     hold2_idx;
+    logic                  pair_mode;
 
     logic [26:0]           wr_line;
     logic [2:0]            word_idx;
@@ -128,6 +133,8 @@ module gfx2d_rop #(
     logic [EIDX_W-1:0]     free_idx;
     logic                  any_free;
     logic                  leave_now;
+    logic                  pair_found;
+    logic [EIDX_W-1:0]     pair_idx;
 
     always_comb begin
         have_out  = 1'b0;
@@ -154,6 +161,20 @@ module gfx2d_rop #(
         leave_now = (state == S_IDLE) && have_out &&
                     (flush_req || (!any_free &&
                      !(any_wr && (any_line == line_mem[out_idx]))));
+
+        // 64-bit 出口把相邻两条 32B 行合成一次 64B INCR, 减少 AW/B 次数。
+        pair_found = 1'b0;
+        pair_idx   = '0;
+        if (DATA_W == 64) begin
+            for (int i = 0; i < ENTRIES; i++) begin
+                if (!pair_found && (EIDX_W'(i) != out_idx) && vld[i] &&
+                    (line_mem[i] == line_mem[out_idx] + 27'd1) &&
+                    !(any_wr && (any_line == line_mem[i]))) begin
+                    pair_found = 1'b1;
+                    pair_idx   = EIDX_W'(i);
+                end
+            end
+        end
 
         for (int i = 0; i < ENTRIES; i++) begin
             // 正在出队的 entry 本拍不能再接写入; 它下一拍就空出来了。
@@ -199,14 +220,19 @@ module gfx2d_rop #(
     always_ff @(posedge clk) begin
         if (rst) begin
             state      <= S_IDLE;
-            beat       <= 3'd0;
+            beat       <= 4'd0;
             flush_seen <= 1'b0;
             wr_err     <= 1'b0;
             max_used   <= 4'd0;
             hold_idx   <= '0;
+            hold2_idx  <= '0;
+            pair_mode  <= 1'b0;
+            beat_max   <= 4'd0;
             line_hold  <= 27'h0;
             data_hold  <= '0;
             be_hold    <= '0;
+            data_hold2 <= '0;
+            be_hold2   <= '0;
             for (int i = 0; i < ENTRIES; i++) begin
                 vld[i]      <= 1'b0;
                 line_mem[i] <= 27'h0;
@@ -257,8 +283,15 @@ module gfx2d_rop #(
                         line_hold <= out_line;
                         data_hold <= out_data;
                         be_hold   <= out_be;
-                        beat      <= 3'd0;
                         hold_idx  <= out_idx;
+                        pair_mode <= pair_found;
+                        if (pair_found) begin
+                            data_hold2 <= data_mem[pair_idx];
+                            be_hold2   <= be_mem[pair_idx];
+                            hold2_idx  <= pair_idx;
+                        end
+                        beat      <= 4'd0;
+                        beat_max  <= (DATA_W == 64) ? (pair_found ? 4'd7 : 4'd3) : 4'd7;
                         state     <= S_AW;
                     end
                 end
@@ -266,13 +299,14 @@ module gfx2d_rop #(
                     // AW 握手后才释放 entry, 这样 8 行可以真正同时驻留。
                     if (m_awready) begin
                         vld[hold_idx] <= 1'b0;
+                        if (pair_mode) vld[hold2_idx] <= 1'b0;
                         state <= S_DATA;
                     end
                 end
                 S_DATA: begin
                     if (m_wready) begin
-                        if (beat == ((DATA_W == 64) ? 3'd3 : 3'd7)) state <= S_RESP;
-                        else beat <= beat + 3'd1;
+                        if (beat == beat_max) state <= S_RESP;
+                        else beat <= beat + 4'd1;
                     end
                 end
                 S_RESP: begin
@@ -288,16 +322,20 @@ module gfx2d_rop #(
 
     assign m_awvalid = (state == S_AW);
     assign m_awaddr  = {line_hold, 5'b0};
-    assign m_awlen   = (DATA_W == 64) ? 8'd3 : 8'd7;
+    assign m_awlen   = (DATA_W == 64) ? (pair_mode ? 8'd7 : 8'd3) : 8'd7;
     assign m_awsize  = (DATA_W == 64) ? 3'b011 : 3'b010;
     assign m_awburst = 2'b01;
 
     assign m_wvalid = (state == S_DATA);
     generate
         if (DATA_W == 64) begin : g_w64
-            assign m_wdata = {data_hold[beat * 2 + 1], data_hold[beat * 2]};
-            assign m_wstrb = {be_hold[beat * 2 + 1], be_hold[beat * 2]};
-            assign m_wlast = (state == S_DATA) && (beat == 3'd3);
+            assign m_wdata = pair_mode && (beat >= 4'd4)
+                           ? {data_hold2[(beat - 4'd4) * 2 + 1], data_hold2[(beat - 4'd4) * 2]}
+                           : {data_hold[beat * 2 + 1], data_hold[beat * 2]};
+            assign m_wstrb = pair_mode && (beat >= 4'd4)
+                           ? {be_hold2[(beat - 4'd4) * 2 + 1], be_hold2[(beat - 4'd4) * 2]}
+                           : {be_hold[beat * 2 + 1], be_hold[beat * 2]};
+            assign m_wlast = (state == S_DATA) && (beat == beat_max);
         end else begin : g_w32
             assign m_wdata = data_hold[beat];
             assign m_wstrb = be_hold[beat];

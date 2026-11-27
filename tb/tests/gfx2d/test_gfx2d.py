@@ -210,7 +210,8 @@ async def test_fill_argb8888(dut):
     sb.check_int(err, ERR_NONE, "fill error")
     for i in range(8 * 4):
         sb.check(await host_read(dut, FB0 + 4 * i), color, f"word{i}")
-    sb.check_int(int(dut.stat_aw_cnt.value), 4, "AW 事务数")
+    aw_exp = 4 if int(dut.DATA_W.value) == 32 else 2
+    sb.check_int(int(dut.stat_aw_cnt.value), aw_exp, "AW 事务数")
     sb.report()
 
 
@@ -354,7 +355,8 @@ async def test_rop_eight_entries_resident(dut):
     dut.hold_aw.value = 0
     err = await wait_done(dut, cycles=4000)
     sb.check_int(err, ERR_NONE, "fill error")
-    sb.check_int(int(dut.stat_aw_cnt.value), 8, "8 行各一次 AW")
+    aw_exp = 8 if int(dut.DATA_W.value) == 32 else 4
+    sb.check_int(int(dut.stat_aw_cnt.value), aw_exp, "8 行各一次 AW")
     sb.report()
 
 
@@ -392,7 +394,8 @@ async def test_blit_multiline_argb(dut):
     for i, v in enumerate(vals):
         sb.check(await host_read(dut, FB7 + 4 * i), v, f"word{i}")
     sb.check_int(int(dut.stat_ar_cnt.value), 2, "源行 AR 数")
-    sb.check_int(int(dut.stat_aw_cnt.value), 2, "目标行 AW 数")
+    aw_exp = 2 if int(dut.DATA_W.value) == 32 else 1
+    sb.check_int(int(dut.stat_aw_cnt.value), aw_exp, "目标行 AW 数")
     sb.report()
 
 

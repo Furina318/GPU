@@ -308,5 +308,6 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 16 | v0.17 | 2D Stage1 行快路径:FILL 32B 整行写、BLIT 整行 fetch+整行写;不改变 AXI 32-bit/8-beat;FILL 1480→1424、BLIT 3424→1634、DRAW 599→579;`gfx2d` 33/33、`soc_2d` 3/3;新增 VFlip 行快路径测试;64-bit AXI 未引入 |
 | 17 | v0.18 | 专用 2D 64-bit 通道:CP/SM 保持 32-bit 3 主,2D 独立 64-bit 端口与双口 DDR;`gfx2d64` 33/33、`axi_width_up` 3/3;hybrid 10500 拍;全量 27 DUT/218 用例 |
 | 18 | v0.19 | 2D 行路径覆盖扩展:BLIT COLKEY/HFlip/VFlip 走 32B 行快路径,FILL 支持任意宽度/非对齐/部分行;`gfx2d` 36/36、`gfx2d64` 36/36、`soc_2d` 3/3;全量 27 DUT/224、essential 148;hybrid 10304 拍,gfx2d_ops 8918 拍 |
+| 19 | v0.20 | 64-bit 2D ROP 相邻 32B 行合并为一次 64B INCR(`awlen=7`);AW/B 事务数减半,FILL 32×32 720、FILL 64×36 1600、BLIT 32×32 1081、DRAW 16×16 527;hybrid 10304→9436、gfx2d_ops 8918→7630;`gfx2d` 36/36、`gfx2d64` 36/36 |
 
 > 每条改动的理由与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

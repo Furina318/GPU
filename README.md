@@ -29,7 +29,7 @@
 | SIMT 栈 | 每 warp 8 级,帧含 fall_pc / mask_pending |
 | 存储 | 每 SM:指令 SRAM **2×16KB 双 bank**(每 bank 4096 条,由 CP 预加载/可预加载下一个 kernel)+ 共享 SRAM 16KB(8 bank) |
 | 命令处理器 | 环形命令队列、256 个信号量、内建 MMIO 从口;21 态 FSM,阻塞式顺序执行 |
-| 2D 引擎 | 5 条命令(填充 / 位块传送 / 三角形光栅化 / 设寄存器 / 冲刷);C++/Python 模型完整,RTL 已实现 **SET_REG/FILL/BLIT/DRAW/FLUSH**(ARGB8888/RGB565、字节 strobe、8 项 ROP、AXI 读/写、目标读 + 混合 0/1/2、s32.16 光栅化、重叠拒绝、`BUS_ERROR`) |
+| 2D 引擎 | 5 条命令(填充 / 位块传送 / 三角形光栅化 / 设寄存器 / 冲刷);C++/Python 模型完整,RTL 已实现 **SET_REG/FILL/BLIT/DRAW/FLUSH**(ARGB8888/RGB565、字节 strobe、8 项 ROP(64-bit 相邻行 64B 合并)、AXI 读/写、目标读 + 混合 0/1/2、s32.16 光栅化、重叠拒绝、`BUS_ERROR`) |
 | 3D 引擎(模型) | 3 条命令(设寄存器 / 清屏 / 绘制);齐次顶点、透视除法、深度、透视校正;FP32 确定性插值;仅模拟器 |
 | 矩阵引擎 | 16×16 INT8 GEMM;命令 `0x18`,完成与错误状态在 CP MMIO |
 

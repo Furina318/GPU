@@ -520,7 +520,7 @@ check  0x10000000 words=3072 file=hybrid_frame.golden
 
 `sw/tests/hybrid_frame/` 用它验证"2D 底 + shader 着色带 + 2D 精灵"的同一帧:两个后端产出
 同一张黄金图。清单只异步填充底部 36 行,顶部 12 行由 `clear` shader 全覆盖(stride=32),随后
-`BLIT` + `FLUSH`;顶部 shader 与底部 2D 写不相交,因此可以重叠。`FLUSH` 是 2D→`check`/CPU 的显式屏障。RTL 实测 10304 拍(相比最初同步全屏 FILL + shader + BLIT 的 14112 拍约 -27.0%;相比 Stage1 32-bit 的 12922 拍约 -20.3%)。要点:
+`BLIT` + `FLUSH`;顶部 shader 与底部 2D 写不相交,因此可以重叠。`FLUSH` 是 2D→`check`/CPU 的显式屏障。RTL 实测 9436 拍(相比最初同步全屏 FILL + shader + BLIT 的 14112 拍约 -33.1%;相比 Stage1 32-bit 的 12922 拍约 -27.0%)。要点:
 
 - 2D 命令带 `cmd_flags[3]=ASYNC_2D` 时 CP 分发后立即推进 `HEAD`;下一条 2D/`WAIT`/`FENCE` 等它完成,
   `LOAD_KERNEL`/`PARAMS`/`LAUNCH` 可继续,所以 2D 填充能与 kernel 加载/着色重叠。
@@ -904,4 +904,5 @@ v1 的 3D 插值**不使用 double 中间量**。参考模型 `tests/gfx3d_ref.p
 | 13 | v0.13 | Stage1 2D 吞吐优化:FILL 增加 32B 整行快路径(ARGB 8 px / RGB565 16 px 一次提交 ROP);BLIT 增加整行源行 fetch + 整行 ROP 写快路径,要求同格式、无翻转/颜色键、32B 对齐、无 scissor,不满足自动回退逐像素;`gfx2d` 32/32、`soc_2d` 3/3;FILL 32×32 1480→1424(-3.8%)、BLIT 32×32 3424→1634(约 -52%)、DRAW 16×16 599→579;hybrid 12922(原 13020,-0.75%);新增 VFlip 行快路径测试;64-bit AXI 未引入 |
 | 14 | v0.14 | 专用 2D 64-bit 通道:CP/SM 保持 32-bit 3 主 AXI,2D 独立 64-bit 端口与双口 DDR;`gfx2d` 64 位 ROP/fetch;hybrid 12922→10500 拍(-18.7%);全量 27 DUT/218 用例 |
 | 15 | v0.15 | 2D 行路径覆盖扩展:BLIT COLKEY/HFlip/VFlip 行快路径(ARGB 整字/RGB565 半字颜色键、行内反转),FILL 支持任意宽度/非对齐/部分行(逐字节 strobe);`gfx2d` 36/36、`gfx2d64` 36/36、`soc_2d` 3/3、全量 27 DUT/224、essential 148;hybrid 10500→10304 拍,gfx2d_ops 9268→8918 拍 |
+| 16 | v0.16 | 64-bit ROP 行合并:2D 64-bit 出口把相邻两条 32B 行合成一次 64B INCR(`awlen=7`、8 beat),减少 AW/B 次数;ARGB FILL 8×4 的 AW 4→2、8×8 的 8→4,BLIT 8×2 的目标 AW 2→1;FILL 32×32 1424→720 拍、FILL 64×36 3184→1600、BLIT 32×32 1634→1081、DRAW 16×16 579→527;hybrid 10304→9436 拍、gfx2d_ops 8918→7630 拍;`gfx2d` 36/36、`gfx2d64` 36/36 |
 > 每条改动的理由(含被否决的方案,如定点顶点格式)见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

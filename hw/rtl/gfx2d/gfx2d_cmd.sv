@@ -247,6 +247,7 @@ module gfx2d_cmd (
     logic [7:0]  d_r2, d_g2, d_b2, d_a2;
     logic signed [31:0] d_x0, d_y0, d_x1, d_y1, d_x2, d_y2;
     logic signed [63:0] d_area, d_e0, d_e1, d_e2, d_num;
+    logic [63:0] d_inv_area;
     logic signed [63:0] d_row_e0, d_row_e1, d_row_e2;
     logic signed [63:0] d_dx0, d_dy0, d_dx1, d_dy1, d_dx2, d_dy2;
     logic signed [63:0] d_sgn;
@@ -524,6 +525,7 @@ module gfx2d_cmd (
         d_area = edge64(d_x0, d_y0, d_x1, d_y1, d_x2, d_y2);
         d_sgn  = (d_area < 0) ? -64'sd1 : 64'sd1;
         d_area = (d_area < 0) ? -d_area : d_area;
+        d_inv_area = (64'd1 << 48) / d_area;
         d_tl0  = ((d_sgn * (64'(d_y1) - 64'(d_y0))) > 0) ||
                  (((d_sgn * (64'(d_y1) - 64'(d_y0))) == 0) &&
                   ((d_sgn * (64'(d_x1) - 64'(d_x0))) < 0));
@@ -572,13 +574,13 @@ module gfx2d_cmd (
                    + (d_px * bpp_bytes);
 
         d_num = d_e1 * 64'(d_r0) + d_e2 * 64'(d_r1) + d_e0 * 64'(d_r2);
-        d_pix_rgba[23:16] = 8'((d_num + (d_area / 2)) / d_area);
+        d_pix_rgba[23:16] = 8'((d_num * d_inv_area + 64'sd140737488355328) >> 48);
         d_num = d_e1 * 64'(d_g0) + d_e2 * 64'(d_g1) + d_e0 * 64'(d_g2);
-        d_pix_rgba[15:8]  = 8'((d_num + (d_area / 2)) / d_area);
+        d_pix_rgba[15:8]  = 8'((d_num * d_inv_area + 64'sd140737488355328) >> 48);
         d_num = d_e1 * 64'(d_b0) + d_e2 * 64'(d_b1) + d_e0 * 64'(d_b2);
-        d_pix_rgba[7:0]   = 8'((d_num + (d_area / 2)) / d_area);
+        d_pix_rgba[7:0]   = 8'((d_num * d_inv_area + 64'sd140737488355328) >> 48);
         d_num = d_e1 * 64'(d_a0) + d_e2 * 64'(d_a1) + d_e0 * 64'(d_a2);
-        d_pix_rgba[31:24] = 8'((d_num + (d_area / 2)) / d_area);
+        d_pix_rgba[31:24] = 8'((d_num * d_inv_area + 64'sd140737488355328) >> 48);
 
         d_pix_strb = (fb_format == 8'd1)
                    ? (d_cur_addr[1] ? 4'b1100 : 4'b0011) : 4'hf;

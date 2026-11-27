@@ -189,7 +189,7 @@
 - **完成/错误**:完成且无错 ⇒ `SEM[id] += 1` + `IRQ_2D_DONE`;引擎错误 ⇒ `2D_ERROR`(权威)+ `CP_ERROR = ENGINE_FAULT`;
 - **成熟度**: **C++ 参考模型已实现**(`2D-engine/gfx2d.cpp`),并有独立 Python 参考模型逐像素对拍
   (`tests/gfx2d_ref.py`,`make test` 第 ⑪ 节);**RTL 最小版已实现** `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`
-  (`hw/rtl/gfx2d/`，33 个 cocotb 用例 + 33 个 `gfx2d64` + 3 个 `soc_2d` CP→2D smoke)，FILL/BLIT/DRAW 支持目标读 + `BLEND_MODE` 0/1/2，DRAW 使用 s32.16 边方程/top-left/bbox；v1 不含纹理与 `0x15–0x17`
+  (`hw/rtl/gfx2d/`，36 个 cocotb 用例 + 36 个 `gfx2d64` + 3 个 `soc_2d` CP→2D smoke)，FILL/BLIT/DRAW 支持目标读 + `BLEND_MODE` 0/1/2，DRAW 使用 s32.16 边方程/top-left/bbox；v1 不含纹理与 `0x15–0x17`
   三条保留命令（§7-1）。
 
 host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CMDS.md` §10),三条路径的编码互不重叠。
@@ -307,5 +307,6 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 15 | v0.16 | 异步 2D:CP 新增 `CFLAG_ASYNC_2D=3`,2D 分发后不阻塞,完成监视器补 `SEM`/`IRQ_2D_DONE`,错误/超时置 `CP_ERROR`;下一条 2D/`WAIT`/`FENCE` gate,`2D_FLUSH` 必须同步;`hybrid_frame` 改为顶部同步 FILL + 底部异步 FILL 与顶部 shader 重叠,前端 `cmd ... async` 支持;CP 用例 24、`gfx2d` 33、`soc_2d` 3 |
 | 16 | v0.17 | 2D Stage1 行快路径:FILL 32B 整行写、BLIT 整行 fetch+整行写;不改变 AXI 32-bit/8-beat;FILL 1480→1424、BLIT 3424→1634、DRAW 599→579;`gfx2d` 33/33、`soc_2d` 3/3;新增 VFlip 行快路径测试;64-bit AXI 未引入 |
 | 17 | v0.18 | 专用 2D 64-bit 通道:CP/SM 保持 32-bit 3 主,2D 独立 64-bit 端口与双口 DDR;`gfx2d64` 33/33、`axi_width_up` 3/3;hybrid 10500 拍;全量 27 DUT/218 用例 |
+| 18 | v0.19 | 2D 行路径覆盖扩展:BLIT COLKEY/HFlip/VFlip 走 32B 行快路径,FILL 支持任意宽度/非对齐/部分行;`gfx2d` 36/36、`gfx2d64` 36/36、`soc_2d` 3/3;全量 27 DUT/224、essential 148;hybrid 10304 拍,gfx2d_ops 8918 拍 |
 
 > 每条改动的理由与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

@@ -472,6 +472,27 @@ async def test_blit_flip_y_line_path(dut):
     sb.report()
 
 @cocotb.test()
+async def test_blit_colkey_line_path(dut):
+    """BLIT 颜色键仍走 32B 行快路径: 透明像素用 strobe 保留目标。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_colkey_line")
+    await set_fb(dut, 8, 1, 0, base=FB6)
+    src = SRC_BASE + 0x440
+    vals = [0x10203040 + i for i in range(8)]
+    for i, v in enumerate(vals):
+        await host_write(dut, src + 4 * i, v)
+        await host_write(dut, FB6 + 4 * i, 0xDEADBEEF)
+    key = vals[3]
+    err = await blit(dut, src, FB6, 0, 0, 8, 1, flags=0x1, colkey=key)
+    sb.check_int(err, ERR_NONE, "blit error")
+    for i, v in enumerate(vals):
+        sb.check(await host_read(dut, FB6 + 4 * i),
+                 0xDEADBEEF if i == 3 else v, f"word{i}")
+    sb.check_int(int(dut.stat_ar_cnt.value), 1, "源行 AR 数")
+    sb.check_int(int(dut.stat_aw_cnt.value), 1, "目标行 AW 数")
+    sb.report()
+
+@cocotb.test()
 async def test_blit_colkey(dut):
     """BLIT 颜色键: 命中像素不写目标, 其余照常。"""
     await fresh(dut)
@@ -877,4 +898,47 @@ async def test_blit_flip_x_unaligned_dst(dut):
         for x in range(8):
             got = await host_read(dut, dst + 4 * (y * 16 + x))
             sb.check_int(got, vals[(7 - x, y)], f"({x},{y})")
+    sb.report()
+
+
+@cocotb.test()
+async def test_fill_unaligned_partial_lines(dut):
+    """任意 x/y/w/h 的 FILL: 非 32B 对齐行首、跨 32B 行、窄矩形。"""
+    await fresh(dut)
+    sb = Scoreboard("fill_unaligned")
+    base = FB_BASE + 0xB000
+    await set_fb(dut, 16, 8, 0, base=base)
+    sentinel = 0xDEADBEEF
+    for i in range(16 * 8):
+        await host_write(dut, base + 4 * i, sentinel)
+    color = 0x11223344
+    # 行首偏移 24B、6 像素(24B), 覆盖同一行的 24..31 与下一 32B 行的 0..15
+    err = await fill(dut, base + 2 * 16 * 4 + 6 * 4, color, 6, 2, 6, 2)
+    sb.check_int(err, ERR_NONE, "fill error")
+    for y in range(8):
+        for x in range(16):
+            got = await host_read(dut, base + 4 * (y * 16 + x))
+            want = color if (2 <= y < 4 and 6 <= x < 12) else sentinel
+            sb.check_int(got, want, f"({x},{y})")
+    sb.report()
+
+
+@cocotb.test()
+async def test_fill_single_pixel_unaligned(dut):
+    """单像素 FILL: 行首非 32B 对齐、只写一个 4B word。"""
+    await fresh(dut)
+    sb = Scoreboard("fill_single")
+    base = FB_BASE + 0xC000
+    await set_fb(dut, 16, 8, 0, base=base)
+    sentinel = 0xCAFEBABE
+    for i in range(16 * 8):
+        await host_write(dut, base + 4 * i, sentinel)
+    color = 0x55667788
+    err = await fill(dut, base + 3 * 16 * 4 + 5 * 4, color, 5, 3, 1, 1)
+    sb.check_int(err, ERR_NONE, "fill error")
+    for y in range(8):
+        for x in range(16):
+            got = await host_read(dut, base + 4 * (y * 16 + x))
+            want = color if (x == 5 and y == 3) else sentinel
+            sb.check_int(got, want, f"({x},{y})")
     sb.report()

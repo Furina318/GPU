@@ -4,6 +4,7 @@
 
 需要追溯取舍过程、被否掉的方案、跨文档冲突的处置时查这里。逐条提交历史见 `git log`。
 
+| v0.27 | 2D 行路径覆盖扩展：①BLIT 行快路径允许 COLKEY 与 HFlip/VFlip，ARGB 整字/RGB565 半字颜色键、行内 32B 反转；②FILL 支持任意宽度、非对齐和部分行，按逐字节 strobe 合并，不再要求 x/w/stride 32B 对齐；③新增 `test_blit_colkey_line_path`、`test_fill_unaligned_partial_lines`、`test_fill_single_pixel_unaligned`，`gfx2d` 36/36、`gfx2d64` 36/36、`soc_2d` 3/3；④全量 27 DUT/224、essential 148，lint 58 modules；⑤hybrid 10500→10304 拍、gfx2d_ops 9268→8918 拍；HFlip 多行用例 5356→4346ns |
 | v0.26 | 专用 2D 64-bit 通道：CP/SM 保持 32-bit 3 主 AXI，2D 独立 64-bit 端口；新增 `axi_ram_dual`（A 32-bit / B 64-bit 共享 DDR）与 `gfx2d DATA_W=64`；hybrid 12922→10500 拍（-18.7%）；全量 27 DUT/218 用例，lint 58 modules |
 | v0.25 | 64-bit AXI 评估:①新增 `hw/rtl/mem/axi_width_up.sv`(32↔64 位宽转换,读 FIFO/写合并)与 `axi_ram_model.DATA_W`;②`gfx2d`/`gfx2d_rop`/`gfx2d_fetch` 增加 `DATA_W`,`gfx2d64` 33/33、`axi_width_up` 3/3;③全总线 64-bit 接入 SoC 后标量内核回退约 7–13%(clear 1862→2002、matmul 115480→127554),原因是 32B 行请求经适配器增加握手/FIFO 延迟且 shader 访存不受益;④已回退默认 SoC 到 32-bit,64-bit 适配器保留为独立可测 RTL,后续若启用应只给 2D 专用端口/通道,不做全总线升级 |
 | v0.24 | 2D Stage1 行快路径:①`gfx2d_rop` 增加 32B 整行写口(`line_wr_*`),FILL 在 ARGB 8 px/RGB565 16 px 对齐时每行一次提交;②BLIT 增加 `S_BLIT_LINE_FETCH/S_BLIT_LINE_WRITE`,`gfx2d_fetch` 输出整行 `rsp_line_data`,同格式/无翻转/无颜色键/32B 对齐/无 scissor 时整行搬运,否则回退逐像素;③FILL 32×32 1480→1424(-3.8%),BLIT 32×32 3424→1634(约 -52%),DRAW 16×16 599→579;④新增 VFlip 行快路径回归(`test_blit_flip_y_line_path`),`gfx2d` 33/33、`soc_2d` 3/3、全量 25 DUT 通过;hybrid 13020→12922(-0.75%,SoC AXI/CP 开销占比高);64-bit AXI 未引入 |

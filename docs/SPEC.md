@@ -1,6 +1,6 @@
 # SPEC.md —— SimpleGPU 系统规格与模块接口
 
-版本 0.22 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
+版本 0.23 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
 
 > **读者指引**
 >
@@ -189,7 +189,7 @@
 - **完成/错误**:完成且无错 ⇒ `SEM[id] += 1` + `IRQ_2D_DONE`;引擎错误 ⇒ `2D_ERROR`(权威)+ `CP_ERROR = ENGINE_FAULT`;
 - **成熟度**: **C++ 参考模型已实现**(`2D-engine/gfx2d.cpp`),并有独立 Python 参考模型逐像素对拍
   (`tests/gfx2d_ref.py`,`make test` 第 ⑪ 节);**RTL 最小版已实现** `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`
-  (`hw/rtl/gfx2d/`，39 个 cocotb 用例 + 39 个 `gfx2d64` + 3 个 `soc_2d` CP→2D smoke)，FILL/BLIT/DRAW 支持目标读 + `BLEND_MODE` 0/1/2，DRAW 使用 s32.16 边方程/top-left/bbox；v1 不含纹理与 `0x15–0x17`
+  (`hw/rtl/gfx2d/`，40 个 cocotb 用例 + 40 个 `gfx2d64` + 3 个 `soc_2d` CP→2D smoke)，FILL/BLIT/DRAW 支持目标读 + `BLEND_MODE` 0/1/2，DRAW 使用 s32.16 边方程/top-left/bbox；v1 不含纹理与 `0x15–0x17`
   三条保留命令（§7-1）。
 
 host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CMDS.md` §10),三条路径的编码互不重叠。
@@ -311,5 +311,6 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 19 | v0.20 | 64-bit 2D ROP 相邻 32B 行合并为一次 64B INCR(`awlen=7`);AW/B 事务数减半,FILL 32×32 720、FILL 64×36 1600、BLIT 32×32 1081、DRAW 16×16 527;hybrid 10304→9436、gfx2d_ops 8918→7630;`gfx2d` 36/36、`gfx2d64` 36/36 |
 | 20 | v0.21 | BLIT 行预取:行写期间提前读下一段/下一行,4 行 cache 命中直通;修正多段 BLIT 行尾步进(非 HFlip 减 `(per_row-1)*32`);`gfx2d` 38/38、`gfx2d64` 38/38、`soc_2d` 3/3;BLIT 32×32 1634→1507、64-bit 1081→954;hybrid 9436→9422、gfx2d_ops 7630→7616;全量 27 DUT/228、essential 150 |
 | 21 | v0.22 | BLIT ARGB8888→RGB565 行快路径:每 8 像素转 4 个 16b 目标,放入目标 32B 行的低/高半并逐字 strobe;`gfx2d` 39/39、`gfx2d64` 39/39、`soc_2d` 3/3;全量 27 DUT/230、essential 151 |
+| 22 | v0.23 | BLIT RGB565→ARGB 行快路径:16B 源 chunk(8 px)→32B 目标行,按源 32B 行内偏移选低/高半,565→888 用 `(v*255+15)/31` / `(v*255+31)/63` 精确扩展;`gfx2d` 40/40、`gfx2d64` 40/40、`soc_2d` 3/3;全量 27 DUT/232、essential 152 |
 
 > 每条改动的理由与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

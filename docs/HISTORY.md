@@ -4,6 +4,7 @@
 
 需要追溯取舍过程、被否掉的方案、跨文档冲突的处置时查这里。逐条提交历史见 `git log`。
 
+| v0.35 | 2D 优化阶段总结：①基线（Stage1 前，32-bit 单口）FILL 32×32 1480、BLIT 32×32 3424、DRAW 16×16 873、hybrid 14112、gfx2d_ops 9268；②当前（2D 专用 64-bit + 行快路径 + ROP 64B 合并 + 顶点行取数）FILL 1424（-3.8%）、BLIT 1507（-56.0%）、DRAW 549（-37.1%）、hybrid 9422（-33.3%）、gfx2d_ops 7616（-17.8%）；③普通 BLIT chunk 由 `S_BLIT_LINE_*` 的 8/16 px 行 chunk 覆盖，剩余逐像素路径只用于 blend/非对齐/scissor，避免重复实现与面积；④Fetch 采用 4×32B 行 cache + 行预取 + DRAW 顶点 32B 行取数，单 outstanding 已能覆盖顺序访问，真正多 outstanding 需改 AXI 队列，当前不是瓶颈；⑤全部 gfx2d 40/40、gfx2d64 40/40、soc_2d 3/3、全量 27 DUT/232、全部六内核/清单、lint 58 modules、doc consistency 通过 |
 | v0.34 | DRAW 顶点行取数：①顶点读取从每 word 一次请求改为按 32B 行取回，`S_DRAW_VTX_WAIT` 一次搬 8 个 word；②按 `(vtx_addr[4:2]+word_idx[2:0])&7` 处理行内偏移，18 word 通常 3–4 次请求；③修正跨 32B 行时 `vbuf` 错位；④DRAW 16×16 579→549 拍（-5.2%）；`gfx2d` 40/40、`gfx2d64` 40/40、`soc_2d` 3/3 |
 | v0.33 | DRAW 颜色插值倒数化：①每个三角形在 `S_DRAW_SETUP` 计算一次 `d_inv_area=(1<<48)/d_area`；②每像素四通道由 `(num + area/2)/area` 的 4 次 64 位除法改为 `(num*inv + 2^47)>>48` 的 4 次乘法；③常量/渐变/共享边/car 高光用例全过；`gfx2d` 40/40、`gfx2d64` 40/40、`soc_2d` 3/3；DRAW 16×16 仍 579 拍，收益主要在去掉每像素 4 个 64 位除法器/组合深度 |
 | v0.32 | DRAW 边方程增量化：①`gfx2d_cmd` 在 `S_DRAW_SETUP` 用 `edge64` 计算 bbox 首像素的 e0/e1/e2 并保存 `d_row_e*`；②`draw_advance` 行内用 `e -= dy*65536`、行首用 `e = row_e + dx*65536` 更新，去掉每像素 3 次 64 位乘法；③新增 64 位 `d_dx*/d_dy*` 步进与行首寄存器，面积换组合深度；④`test_draw_constant_triangle`、gradient、shared-edge、car highlight 全过；`gfx2d` 40/40、`gfx2d64` 40/40、`soc_2d` 3/3；DRAW 16×16 仍 579 拍，收益主要在关键路径/乘法器数量，需综合确认面积 |

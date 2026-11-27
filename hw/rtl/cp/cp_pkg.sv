@@ -58,6 +58,9 @@ package cp_pkg;
     localparam int CFLAG_IRQ_ON_DONE = 1;
     // LAUNCH 专用: 发起后不阻塞 CP, 由完成监视器在 SM_DONE 时补信号量/IRQ。
     localparam int CFLAG_ASYNC_LAUNCH = 2;
+    // 2D 专用: 分发后不阻塞 CP; 完成监视器在 2D DONE 时补信号量/IRQ。
+    // 2D_FLUSH 必须同步(它是显式屏障), 不允许带此位。
+    localparam int CFLAG_ASYNC_2D = 3;
 
     // IRQ 位
     localparam int IRQ_BIT_CP_ERROR    = 0;

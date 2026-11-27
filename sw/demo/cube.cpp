@@ -7,7 +7,7 @@
 //   透视校正插值          颜色按 c/w 与 1/w 一起插
 //   RGB565 / 混合          复用 2D 的规则(本 demo 用 ARGB8888 + 不混合)
 //
-// 与 `car.cpp` 的 2D 路径同一个道理: 像素工作完全不占 SM 的发射槽。demo 里 CPU 只做
+// 与 2D 引擎同一个道理: 像素工作完全不占 SM 的发射槽。demo 里 CPU 只做
 // "8 个角点的模型/相机/投影变换"(36 个顶点), 剩下的每像素工作全在 3D 引擎里。
 //
 // 用法:
@@ -240,7 +240,7 @@ int main(int argc, char** argv) {
     if (!parse(argc, argv, o)) return 1;
 
     // 引擎的每条命令都打 LogI(便于 --log 追), 但 demo 只关心自己的进度:
-    // 把控制台压到 WARN(与 demo.hpp 的 anim/car 一致), --quiet 则彻底关掉。
+    // 把控制台压到 WARN(与 demo.hpp 的其它 demo 一致), --quiet 则彻底关掉。
     simu::logger().set_console_level(o.quiet ? simu::LogLevel::OFF : simu::LogLevel::WARN);
 
     if (!o.ppm_dir.empty()) {                      // 免去手工 mkdir
@@ -363,7 +363,7 @@ int main(int argc, char** argv) {
                     (unsigned long long)s.tris, (unsigned long long)s.tris_culled,
                     (unsigned long long)s.tris_rejected, (unsigned long long)s.px_draw,
                     (unsigned long long)s.px_zfail);
-        std::printf("host 提交 %llu 条 3D 命令; 引擎工作不占 SM 发射槽(与 car.cpp 的 2D 路径同一结论)\n",
+        std::printf("host 提交 %llu 条 3D 命令; 引擎工作不占 SM 发射槽(与 2D 引擎同一结论)\n",
                     (unsigned long long)s.commands);
         std::printf("machine 周期 %llu(参考模型里引擎是即时的, 所以这几乎是 0)\n",
                     (unsigned long long)(gpu.stats.cycles - c0));

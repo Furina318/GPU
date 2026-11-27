@@ -11,7 +11,8 @@
 // ============================================================================
 
 module gfx2d_rop #(
-    parameter int ENTRIES = 8
+    parameter int ENTRIES = 8,
+    parameter int DATA_W  = 32
 ) (
     input  wire        clk,
     input  wire        rst,
@@ -23,6 +24,13 @@ module gfx2d_rop #(
     input  wire [31:0] wr_data,
     input  wire [3:0]  wr_strb,
 
+    // 整行写入: FILL 行快路径一次提交 32B, 免去 8 次字写入.
+    input  wire        line_wr_valid,
+    output logic       line_wr_ready,
+    input  wire [26:0] line_wr_line,
+    input  wire [WORDS-1:0][31:0] line_wr_data,
+    input  wire [WORDS-1:0][3:0]  line_wr_strb,
+
     // 目标像素读转发(用于 SRC_OVER/ADD 读目标)
     input  wire [31:2] rd_addr,
     output logic       rd_hit,
@@ -31,6 +39,7 @@ module gfx2d_rop #(
 
     // 命令级冲刷
     input  wire        flush_req,
+    input  wire        err_clr,
     output logic       flush_done,
     output logic       busy,
     output logic       wr_err,
@@ -46,8 +55,8 @@ module gfx2d_rop #(
 
     output logic        m_wvalid,
     input  wire         m_wready,
-    output logic [31:0] m_wdata,
-    output logic [3:0]  m_wstrb,
+    output logic [DATA_W-1:0]   m_wdata,
+    output logic [DATA_W/8-1:0] m_wstrb,
     output logic        m_wlast,
 
     input  wire         m_bvalid,
@@ -81,11 +90,15 @@ module gfx2d_rop #(
 
     logic [26:0]           wr_line;
     logic [2:0]            word_idx;
+    logic                  any_wr;
+    logic [26:0]           any_line;
     logic                  empty;
     logic [3:0]            used_count;
 
     assign wr_line  = wr_addr[31:5];
     assign word_idx = wr_addr[4:2];
+    assign any_wr   = wr_valid || line_wr_valid;
+    assign any_line = line_wr_valid ? line_wr_line : wr_line;
 
     logic [26:0] rd_line;
     logic [2:0]  rd_word;
@@ -127,7 +140,9 @@ module gfx2d_rop #(
 
         // 先选第一个有效 entry, 再算"本拍是否出队"。
         for (int i = 0; i < ENTRIES; i++) begin
-            if (vld[i] && !have_out) begin
+            // 出队行不能是本拍正在写的行, 否则 BLIT 的 fetch 气泡会在
+            // 一行还没收齐时把它快照出去。
+            if (vld[i] && !have_out && (flush_req || (line_mem[i] != any_line))) begin
                 have_out = 1'b1;
                 out_idx  = EIDX_W'(i);
             end
@@ -138,16 +153,17 @@ module gfx2d_rop #(
         // 只有 flush 或 8 项全满且当前写不同行时才推进。
         leave_now = (state == S_IDLE) && have_out &&
                     (flush_req || (!any_free &&
-                     !(wr_valid && (wr_line == line_mem[out_idx]))));
+                     !(any_wr && (any_line == line_mem[out_idx]))));
 
         for (int i = 0; i < ENTRIES; i++) begin
             // 正在出队的 entry 本拍不能再接写入; 它下一拍就空出来了。
-            if (!(leave_now && (out_idx == EIDX_W'(i))) && vld[i] &&
-                (line_mem[i] == wr_line)) begin
+            if (!hit_found && !(leave_now && (out_idx == EIDX_W'(i))) &&
+                vld[i] && (line_mem[i] == any_line)) begin
                 hit_found = 1'b1;
                 hit_idx   = EIDX_W'(i);
             end
-            if (!vld[i] && !(leave_now && (out_idx == EIDX_W'(i)))) begin
+            if (!free_found && !vld[i] &&
+                !(leave_now && (out_idx == EIDX_W'(i)))) begin
                 free_found = 1'b1;
                 free_idx   = EIDX_W'(i);
             end
@@ -155,6 +171,7 @@ module gfx2d_rop #(
     end
 
     assign wr_ready = hit_found || free_found;
+    assign line_wr_ready = hit_found || free_found;
 
     logic [26:0]           out_line;
     logic [WORDS-1:0][31:0] out_data;
@@ -197,27 +214,39 @@ module gfx2d_rop #(
                 be_mem[i]   <= '0;
             end
         end else begin
-            wr_err <= 1'b0;
+            if (err_clr) wr_err <= 1'b0;
             if (used_count > max_used) max_used <= used_count;
 
             if (!flush_req) flush_seen <= 1'b0;
             else if (flush_done) flush_seen <= 1'b1;
 
             // 字地址命中: 按字节 strobe 合并到已有行。
-            if (wr_valid && wr_ready && (|wr_strb)) begin
+            if (any_wr && (hit_found || free_found) &&
+                (line_wr_valid || (|wr_strb))) begin
                 if (hit_found) begin
-                    for (int b = 0; b < 4; b++) begin
-                        if (wr_strb[b]) begin
-                            data_mem[hit_idx][word_idx][8*b +: 8] <= wr_data[8*b +: 8];
-                            be_mem[hit_idx][word_idx][b] <= 1'b1;
+                    for (int w = 0; w < WORDS; w++) begin
+                        if (line_wr_valid || (3'(w) == word_idx)) begin
+                            for (int b = 0; b < 4; b++) begin
+                                if (line_wr_valid ? line_wr_strb[w][b] : wr_strb[b]) begin
+                                    data_mem[hit_idx][w][8*b +: 8] <=
+                                        line_wr_valid ? line_wr_data[w][8*b +: 8]
+                                                      : wr_data[8*b +: 8];
+                                    be_mem[hit_idx][w][b] <= 1'b1;
+                                end
+                            end
                         end
                     end
                 end else if (free_found) begin
                     vld[free_idx]      <= 1'b1;
-                    line_mem[free_idx] <= wr_line;
+                    line_mem[free_idx] <= any_line;
                     for (int w = 0; w < WORDS; w++) begin
-                        data_mem[free_idx][w] <= (3'(w) == word_idx) ? wr_data : 32'h0;
-                        be_mem[free_idx][w]   <= (3'(w) == word_idx) ? wr_strb : 4'h0;
+                        if (line_wr_valid) begin
+                            data_mem[free_idx][w] <= line_wr_data[w];
+                            be_mem[free_idx][w]   <= line_wr_strb[w];
+                        end else begin
+                            data_mem[free_idx][w] <= (3'(w) == word_idx) ? wr_data : 32'h0;
+                            be_mem[free_idx][w]   <= (3'(w) == word_idx) ? wr_strb : 4'h0;
+                        end
                     end
                 end
             end
@@ -242,7 +271,7 @@ module gfx2d_rop #(
                 end
                 S_DATA: begin
                     if (m_wready) begin
-                        if (beat == 3'd7) state <= S_RESP;
+                        if (beat == ((DATA_W == 64) ? 3'd3 : 3'd7)) state <= S_RESP;
                         else beat <= beat + 3'd1;
                     end
                 end
@@ -259,14 +288,22 @@ module gfx2d_rop #(
 
     assign m_awvalid = (state == S_AW);
     assign m_awaddr  = {line_hold, 5'b0};
-    assign m_awlen   = 8'd7;
-    assign m_awsize  = 3'b010;
+    assign m_awlen   = (DATA_W == 64) ? 8'd3 : 8'd7;
+    assign m_awsize  = (DATA_W == 64) ? 3'b011 : 3'b010;
     assign m_awburst = 2'b01;
 
     assign m_wvalid = (state == S_DATA);
-    assign m_wdata  = data_hold[beat];
-    assign m_wstrb  = be_hold[beat];
-    assign m_wlast  = (state == S_DATA) && (beat == 3'd7);
+    generate
+        if (DATA_W == 64) begin : g_w64
+            assign m_wdata = {data_hold[beat * 2 + 1], data_hold[beat * 2]};
+            assign m_wstrb = {be_hold[beat * 2 + 1], be_hold[beat * 2]};
+            assign m_wlast = (state == S_DATA) && (beat == 3'd3);
+        end else begin : g_w32
+            assign m_wdata = data_hold[beat];
+            assign m_wstrb = be_hold[beat];
+            assign m_wlast = (state == S_DATA) && (beat == 3'd7);
+        end
+    endgenerate
 
     assign m_bready = (state == S_RESP);
 

@@ -44,21 +44,22 @@ module fpu_arbiter #(
     endfunction
 
     integer j;
+    localparam IDX_W = (NUM_PORTS > 1) ? $clog2(NUM_PORTS) : 1;
     reg         best_valid;
     reg [ID_WIDTH-1:0] best_id;
-    reg [2:0]   best_idx;
+    reg [IDX_W-1:0] best_idx;
 
     always @(*) begin
         best_valid = 1'b0;
         best_id    = {ID_WIDTH{1'b0}};
-        best_idx   = 3'b0;
+        best_idx   = {IDX_W{1'b0}};
 
         for (j = 0; j < NUM_PORTS; j = j + 1) begin
             if (req[j]) begin
                 if (!best_valid || is_older(req_id_i[ID_WIDTH*j +: ID_WIDTH], best_id)) begin
                     best_valid = 1'b1;
                     best_id    = req_id_i[ID_WIDTH*j +: ID_WIDTH];
-                    best_idx   = j[2:0];
+                    best_idx   = j[IDX_W-1:0];
                 end
             end
         end

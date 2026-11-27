@@ -1,14 +1,14 @@
 // ============================================================================
-//  gfx2d —— 最小 2D 引擎顶层
+//  gfx2d —— 2D 引擎顶层
 //
-//  v0: CP 命令流 -> gfx2d_cmd -> FILL 像素流 -> gfx2d_rop -> AXI4 写
-//      -> axi_arb 第 4 个 master -> 全局内存/帧缓冲。
-//
-//  只实现 SET_REG/FILL/FLUSH; 读通道尚未使用(BLIT/DRAW 的目标读/顶点读
-//  留给后续版本)，因此这里不暴露 AXI 读口。
+//  CP 命令流 -> gfx2d_cmd -> FILL/BLIT/DRAW 像素流 -> gfx2d_rop
+//  -> AXI4 写；BLIT 源、DRAW 顶点与混合目标读经 gfx2d_fetch 走 AXI4 读。
+//  8 项 x 32B 写合并，最终接 axi_arb 第 4 个 master。
 // ============================================================================
 
-module gfx2d (
+module gfx2d #(
+    parameter int DATA_W = 32
+) (
     input  wire        clk,
     input  wire        rst,
 
@@ -37,8 +37,8 @@ module gfx2d (
 
     output logic        m_wvalid,
     input  wire         m_wready,
-    output logic [31:0] m_wdata,
-    output logic [3:0]  m_wstrb,
+    output logic [DATA_W-1:0]   m_wdata,
+    output logic [DATA_W/8-1:0] m_wstrb,
     output logic        m_wlast,
 
     input  wire         m_bvalid,
@@ -55,7 +55,7 @@ module gfx2d (
 
     input  wire         m_rvalid,
     output logic        m_rready,
-    input  wire [31:0]  m_rdata,
+    input  wire [DATA_W-1:0] m_rdata,
     input  wire [1:0]   m_rresp,
     input  wire         m_rlast
 );
@@ -80,6 +80,11 @@ module gfx2d (
 
     logic        rop_wr_valid;
     logic        rop_wr_ready;
+    logic        rop_line_wr_valid;
+    logic        rop_line_wr_ready;
+    logic [26:0] rop_line_wr_line;
+    logic [7:0][31:0] rop_line_wr_data;
+    logic [7:0][3:0]  rop_line_wr_strb;
     logic [31:0] rop_wr_addr;
     logic [31:0] rop_wr_data;
     logic [3:0]  rop_wr_strb;
@@ -98,6 +103,9 @@ module gfx2d (
     logic        fetch_ready;
     logic        fetch_rsp_valid;
     logic [31:0] fetch_rsp_data;
+    logic        fetch_hit;
+    logic [31:0] fetch_hit_data;
+    logic [7:0][31:0] fetch_line_data;
     logic        fetch_err;
     logic        fetch_busy;
 
@@ -158,6 +166,11 @@ module gfx2d (
         .rop_wr_data  (rop_wr_data),
         .rop_wr_strb  (rop_wr_strb),
         .rop_wr_ready (rop_wr_ready),
+        .line_wr_valid (rop_line_wr_valid),
+        .line_wr_ready (rop_line_wr_ready),
+        .line_wr_line  (rop_line_wr_line),
+        .line_wr_data  (rop_line_wr_data),
+        .line_wr_strb  (rop_line_wr_strb),
         .rop_flush    (rop_flush),
         .rop_flush_done (rop_flush_done),
         .rop_err      (rop_err),
@@ -171,11 +184,15 @@ module gfx2d (
         .fetch_ready  (fetch_ready),
         .fetch_rsp_valid (fetch_rsp_valid),
         .fetch_rsp_data  (fetch_rsp_data),
+        .fetch_hit    (fetch_hit),
+        .fetch_hit_data (fetch_hit_data),
+        .fetch_line_data (fetch_line_data),
         .fetch_err    (fetch_err)
     );
 
     gfx2d_fetch #(
-        .LINES (4)
+        .LINES  (4),
+        .DATA_W (DATA_W)
     ) u_fetch (
         .clk         (clk),
         .rst         (rst),
@@ -185,6 +202,9 @@ module gfx2d (
         .req_addr    (fetch_addr[31:2]),
         .rsp_valid   (fetch_rsp_valid),
         .rsp_data    (fetch_rsp_data),
+        .rsp_hit     (fetch_hit),
+        .rsp_hit_data (fetch_hit_data),
+        .rsp_line_data (fetch_line_data),
         .rsp_err     (fetch_err),
         .busy        (fetch_busy),
         .m_arvalid   (m_arvalid),
@@ -200,7 +220,7 @@ module gfx2d (
         .m_rlast     (m_rlast)
     );
 
-    gfx2d_rop u_rop (
+    gfx2d_rop #(.DATA_W(DATA_W)) u_rop (
         .clk           (clk),
         .rst           (rst),
         .wr_valid      (rop_wr_valid),
@@ -208,11 +228,17 @@ module gfx2d (
         .wr_addr       (rop_wr_addr[31:2]),
         .wr_data       (rop_wr_data),
         .wr_strb       (rop_wr_strb),
+        .line_wr_valid (rop_line_wr_valid),
+        .line_wr_ready (rop_line_wr_ready),
+        .line_wr_line  (rop_line_wr_line),
+        .line_wr_data  (rop_line_wr_data),
+        .line_wr_strb  (rop_line_wr_strb),
         .rd_addr       (rop_rd_addr),
         .rd_hit        (rop_rd_hit),
         .rd_data       (rop_rd_data),
         .rd_be         (rop_rd_be),
         .flush_req     (rop_flush),
+        .err_clr       (err_clr),
         .flush_done    (rop_flush_done),
         .busy          (rop_busy),
         .wr_err        (rop_err),

@@ -1,10 +1,10 @@
 // ============================================================================
-//  gfx2d_cmd —— 2D 命令 FSM + FILL/BLIT 像素生成
+//  gfx2d_cmd —— 2D 命令 FSM + 固定功能像素生成/光栅化
 //
-//  v1 实现 GFX.md 的最小可验证子集:
-//    2D_SET_REG(0x13) / 2D_FILL(0x10) / 2D_BLIT(0x11) / 2D_FLUSH(0x14)
-//  DRAW(0x12) 以及 0x15..0x17 会收完 payload 后报 BAD_PARAM,
-//  这样 CP 的 ST_WAIT_ENG 能正常看到 ERROR，而不是永远等不到 DONE。
+//  支持 GFX.md 的 2D_SET_REG / 2D_FILL / 2D_BLIT / 2D_DRAW / 2D_FLUSH。
+//  BLIT 支持 ARGB8888/RGB565、翻转、颜色键、非紧凑 stride 和重叠拒绝；
+//  DRAW 支持 vtx_format=0、prim=0、top-left 覆盖、scissor 和 BLEND 0/1/2。
+//  0x15..0x17 保留，收完 payload 后报 BAD_PARAM。
 //
 //  坐标/裁剪/地址语义严格按 GFX.md:
 //    * dst_addr 是 (x,y) 像素锚点，不是行首;
@@ -53,6 +53,11 @@ module gfx2d_cmd (
     output logic [31:0] rop_wr_data,
     output logic [3:0]  rop_wr_strb,
     input  wire         rop_wr_ready,
+    output logic        line_wr_valid,
+    input  wire         line_wr_ready,
+    output logic [26:0] line_wr_line,
+    output logic [7:0][31:0] line_wr_data,
+    output logic [7:0][3:0]  line_wr_strb,
     output logic        rop_flush,
     input  wire         rop_flush_done,
     input  wire         rop_err,
@@ -70,6 +75,9 @@ module gfx2d_cmd (
     input  wire         fetch_ready,
     input  wire         fetch_rsp_valid,
     input  wire [31:0]  fetch_rsp_data,
+    input  wire         fetch_hit,
+    input  wire [31:0]  fetch_hit_data,
+    input  wire [7:0][31:0] fetch_line_data,
     input  wire         fetch_err
 );
 
@@ -89,12 +97,13 @@ module gfx2d_cmd (
     localparam logic [3:0] ERR_BUS_ERROR     = 4'd7;
     localparam logic [31:0] MMIO_END         = 32'h0000_1000;
 
-    typedef enum logic [4:0] {
+    typedef enum logic [5:0] {
         S_IDLE,
         S_COLLECT,
         S_EXEC_SET,
         S_EXEC_FILL,
         S_FILL_PIX,
+        S_FILL_LINE,
         S_FILL_TGT,
         S_FILL_BLEND,
         S_FILL_FLUSH,
@@ -105,6 +114,9 @@ module gfx2d_cmd (
         S_BLIT_WRITE,
         S_BLIT_BLEND,
         S_BLIT_ADV,
+        S_BLIT_LINE_FETCH,
+        S_BLIT_LINE_WRITE,
+        S_BLIT_ROW_FLUSH,
         S_BLIT_FLUSH,
         S_EXEC_DRAW,
         S_DRAW_VTX,
@@ -137,12 +149,17 @@ module gfx2d_cmd (
     logic [31:0] fill_x0, fill_x1, fill_y1;
     logic [31:0] cur_x, cur_y;
     logic [31:0] row_addr, cur_addr;
+    logic [31:0] fill_line_addr;
+    logic [31:0] fill_line_left;
+    logic [31:0] fill_line_per_row;
+    logic [31:0] fill_lpx;
 
     logic [31:0] bpp_bytes;
     logic [31:0] stride_eff32;
     logic [63:0] fb_bytes64;
 
     assign bpp_bytes   = (fb_format == 8'd1) ? 32'd2 : 32'd4;
+    assign fill_lpx    = (fb_format == 8'd1) ? 32'd16 : 32'd8;
     assign stride_eff32 = (fb_stride != 16'h0)
                         ? {16'h0, fb_stride}
                         : ({16'h0, fb_width} * bpp_bytes);
@@ -184,6 +201,7 @@ module gfx2d_cmd (
     logic [7:0]  b_sfmt;
 
     logic [31:0] blit_x, blit_y, blit_w, blit_h;
+    logic        blit_row_flush_en;
     logic [31:0] blit_colkey, blit_dbpp;
     logic [31:0] blit_src_step, blit_src_row_step;
     logic        blit_ckey_en;
@@ -193,6 +211,9 @@ module gfx2d_cmd (
     logic [31:0] blit_sbits;
     logic [31:0] blit_out_data;
     logic [3:0]  blit_out_strb;
+    logic [31:0] blit_line_src, blit_line_dst;
+    logic [31:0] blit_line_left, blit_line_per_row, blit_line_y;
+    logic [7:0][31:0] blit_line_data;
 
     logic [7:0]  cvt_r8, cvt_g8, cvt_b8;
     logic [4:0]  cvt_r5, cvt_b5;
@@ -648,12 +669,14 @@ module gfx2d_cmd (
     end
 
     logic [31:0] fetch_sbits;
+    logic [31:0] fetch_word;
     logic        fetch_ckey_hit;
     always_comb begin
+        fetch_word = fetch_hit ? fetch_hit_data : fetch_rsp_data;
         fetch_sbits = (blit_sfmt == 8'd0)
-                    ? fetch_rsp_data
-                    : (blit_cur_src[1] ? {16'h0, fetch_rsp_data[31:16]}
-                                       : {16'h0, fetch_rsp_data[15:0]});
+                    ? fetch_word
+                    : (blit_cur_src[1] ? {16'h0, fetch_word[31:16]}
+                                       : {16'h0, fetch_word[15:0]});
         fetch_ckey_hit = blit_ckey_en &&
                          ((blit_sfmt == 8'd0)
                           ? (fetch_sbits == blit_colkey)
@@ -667,13 +690,15 @@ module gfx2d_cmd (
         fetch_invalidate = (state == S_EXEC_FILL) || (state == S_EXEC_BLIT) ||
                            (state == S_EXEC_DRAW);
         fetch_req  = ((state == S_BLIT_FETCH) && b_in_scissor) ||
+                     (state == S_BLIT_LINE_FETCH) ||
                      ((state == S_FILL_TGT || state == S_BLIT_TGT ||
                        state == S_DRAW_TGT) && !tgt_rd_full) ||
                      (state == S_DRAW_VTX);
         fetch_addr = (state == S_FILL_TGT || state == S_BLIT_TGT ||
                       state == S_DRAW_TGT)
                    ? tgt_addr
-                   : ((state == S_DRAW_VTX) ? d_fetch_addr : blit_cur_src);
+                   : ((state == S_DRAW_VTX) ? d_fetch_addr
+                   : ((state == S_BLIT_LINE_FETCH) ? blit_line_src : blit_cur_src));
     end
 
     always_comb begin
@@ -725,21 +750,37 @@ module gfx2d_cmd (
         end
     end
 
+    // FILL 行快路径: 一行 32B(ARGB:8 px, RGB565:16 px) 一次提交给 ROP.
+    always_comb begin
+        line_wr_valid = (state == S_FILL_LINE) || (state == S_BLIT_LINE_WRITE);
+        line_wr_line  = (state == S_BLIT_LINE_WRITE) ? blit_line_dst[31:5]
+                                                    : fill_line_addr[31:5];
+        line_wr_strb  = '1;
+        for (int w = 0; w < 8; w++) begin
+            line_wr_data[w] = (state == S_BLIT_LINE_WRITE) ? blit_line_data[w]
+                            : ((fill_format == 8'd1)
+                               ? {fill_color[15:0], fill_color[15:0]}
+                               : fill_color);
+        end
+    end
+
 
 
     always_comb begin
-        rop_flush = (state == S_FILL_FLUSH) || (state == S_BLIT_FLUSH) ||
+        rop_flush = (state == S_FILL_FLUSH) || (state == S_BLIT_ROW_FLUSH) ||
+                    (state == S_BLIT_FLUSH) ||
                     (state == S_DRAW_FLUSH) || (state == S_FLUSH);
     end
 
     always_comb begin
         status[0] = (state == S_COLLECT) || (state == S_EXEC_SET) ||
                     (state == S_EXEC_FILL) || (state == S_FILL_PIX) ||
-                    (state == S_FILL_TGT) || (state == S_FILL_BLEND) ||
+                    (state == S_FILL_LINE) || (state == S_FILL_TGT) || (state == S_FILL_BLEND) ||
                     (state == S_FILL_FLUSH) || (state == S_EXEC_BLIT) ||
                     (state == S_BLIT_FETCH) || (state == S_BLIT_WAIT) ||
                     (state == S_BLIT_TGT) || (state == S_BLIT_WRITE) ||
                     (state == S_BLIT_BLEND) || (state == S_BLIT_ADV) ||
+                    (state == S_BLIT_LINE_FETCH) || (state == S_BLIT_LINE_WRITE) ||
                     (state == S_BLIT_FLUSH) ||
                     (state == S_EXEC_DRAW) || (state == S_DRAW_VTX) ||
                     (state == S_DRAW_VTX_WAIT) || (state == S_DRAW_SETUP) ||
@@ -752,6 +793,45 @@ module gfx2d_cmd (
     end
 
     assign error = error_q[3:0];
+
+    // 正常像素完成后直接推进, 省掉每个像素一次 S_BLIT_ADV 空拍。
+    task automatic blit_advance;
+        if (blit_cx == (blit_w - 32'd1)) begin
+            if (blit_cy == (blit_h - 32'd1)) begin
+                state <= S_BLIT_FLUSH;
+            end else if (blit_row_flush_en) begin
+                state <= S_BLIT_ROW_FLUSH;
+            end else begin
+                blit_cx      <= 32'h0;
+                blit_cy      <= blit_cy + 32'd1;
+                blit_row_dst <= blit_row_dst + stride_eff32;
+                blit_row_src <= blit_row_src + blit_src_row_step;
+                blit_cur_dst <= blit_row_dst + stride_eff32;
+                blit_cur_src <= blit_row_src + blit_src_row_step;
+                state        <= S_BLIT_FETCH;
+            end
+        end else begin
+            blit_cx      <= blit_cx + 32'd1;
+            blit_cur_dst <= blit_cur_dst + blit_dbpp;
+            blit_cur_src <= blit_cur_src + blit_src_step;
+            state        <= S_BLIT_FETCH;
+        end
+    endtask
+
+    task automatic draw_advance;
+        if (d_px == d_bx1) begin
+            if (d_py == d_by1) begin
+                state <= S_DRAW_NEXT;
+            end else begin
+                d_px <= d_bx0;
+                d_py <= d_py + 32'd1;
+                state <= S_DRAW_PIX;
+            end
+        end else begin
+            d_px <= d_px + 32'd1;
+            state <= S_DRAW_PIX;
+        end
+    endtask
 
     // ------------------------------------------------------------------
     // 主 FSM
@@ -778,6 +858,7 @@ module gfx2d_cmd (
             blit_y <= 32'h0;
             blit_w <= 32'h0;
             blit_h <= 32'h0;
+            blit_row_flush_en <= 1'b0;
             blit_colkey <= 32'h0;
             blit_dbpp <= 32'd4;
             blit_src_step <= 32'd4;
@@ -942,8 +1023,20 @@ module gfx2d_cmd (
                             cur_y       <= clip_y0;
                             row_addr    <= row_init;
                             cur_addr    <= row_init;
-                            if (fill_has_pixels) state <= S_FILL_PIX;
-                            else                 state <= S_FILL_FLUSH;
+                            fill_line_per_row <= f_w / fill_lpx;
+                            fill_line_left    <= f_w / fill_lpx;
+                            fill_line_addr    <= row_init;
+                            // 注意非阻塞赋值: 这里必须用组合条件判分支, 不能读刚写的 fill_fast.
+                            if (fill_has_pixels &&
+                                (blend_mode == 2'h0) &&
+                                (clip_x0 == f_x) && (clip_x1 == f_x1) &&
+                                ((f_x % fill_lpx) == 32'd0) &&
+                                ((f_w % fill_lpx) == 32'd0) &&
+                                (row_init[4:0] == 5'h0) &&
+                                (stride_eff32[4:0] == 5'h0))
+                                state <= S_FILL_LINE;
+                            else if (fill_has_pixels) state <= S_FILL_PIX;
+                            else                      state <= S_FILL_FLUSH;
                         end
                     end
                     S_EXEC_BLIT: begin
@@ -961,6 +1054,7 @@ module gfx2d_cmd (
                             blit_src_row_step <= b_fy ? (32'h0 - b_sstride_eff)
                                                       : b_sstride_eff;
                             blit_ckey_en      <= b_ckey_en;
+                            blit_row_flush_en <= (b_dst[4:0] != 5'h0);
                             blit_sfmt         <= b_sfmt;
                             blend_q           <= blend_mode;
                             blit_cx           <= 32'h0;
@@ -970,8 +1064,21 @@ module gfx2d_cmd (
                             blit_cur_dst      <= b_dst;
                             blit_cur_src      <= b_src_start;
                             blit_sbits        <= 32'h0;
-                            if (b_has_pixels) state <= S_BLIT_FETCH;
-                            else              state <= S_BLIT_FLUSH;
+                            blit_line_src     <= b_fy ? (b_src + (b_h - 32'd1) * b_sstride_eff) : b_src;
+                            blit_line_dst     <= b_dst;
+                            blit_line_per_row <= b_w / fill_lpx;
+                            blit_line_left    <= b_w / fill_lpx;
+                            blit_line_y       <= 32'd0;
+                            if (b_has_pixels && (blend_mode == 2'h0) &&
+                                (b_flags[1:0] == 2'h0) && (b_sfmt == fb_format) &&
+                                ((b_x % fill_lpx) == 32'd0) &&
+                                ((b_w % fill_lpx) == 32'd0) &&
+                                (b_src[4:0] == 5'h0) && (b_dst[4:0] == 5'h0) &&
+                                (b_sstride_eff[4:0] == 5'h0) &&
+                                (stride_eff32[4:0] == 5'h0) && !scissor_en)
+                                state <= S_BLIT_LINE_FETCH;
+                            else if (b_has_pixels) state <= S_BLIT_FETCH;
+                            else                   state <= S_BLIT_FLUSH;
                         end
                     end
                     S_EXEC_DRAW: begin
@@ -1016,12 +1123,12 @@ module gfx2d_cmd (
                         if (!((d_e0 > 0) || ((d_e0 == 0) && d_tl0)) ||
                             !((d_e1 > 0) || ((d_e1 == 0) && d_tl1)) ||
                             !((d_e2 > 0) || ((d_e2 == 0) && d_tl2))) begin
-                            state <= S_DRAW_ADV;
+                            draw_advance();
                         end else if (d_clip_en && (scissor_w != 16'h0) &&
                                      (scissor_h != 16'h0) &&
                                      ((d_px < d_sx) || (d_px >= d_sx + d_sw) ||
                                       (d_py < d_sy) || (d_py >= d_sy + d_sh))) begin
-                            state <= S_DRAW_ADV;
+                            draw_advance();
                         end else if (blend_q != 2'h0) begin
                             tgt_addr <= d_cur_addr;
                             state    <= S_DRAW_TGT;
@@ -1047,7 +1154,7 @@ module gfx2d_cmd (
                             error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (rop_wr_ready) begin
-                            state <= S_DRAW_ADV;
+                            draw_advance();
                         end
                     end
                     S_DRAW_BLEND: begin
@@ -1055,22 +1162,11 @@ module gfx2d_cmd (
                             error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (rop_wr_ready) begin
-                            state <= S_DRAW_ADV;
+                            draw_advance();
                         end
                     end
                     S_DRAW_ADV: begin
-                        if (d_px == d_bx1) begin
-                            if (d_py == d_by1) begin
-                                state <= S_DRAW_NEXT;
-                            end else begin
-                                d_px <= d_bx0;
-                                d_py <= d_py + 32'd1;
-                                state <= S_DRAW_PIX;
-                            end
-                        end else begin
-                            d_px <= d_px + 32'd1;
-                            state <= S_DRAW_PIX;
-                        end
+                        draw_advance();
                     end
                     S_DRAW_NEXT: begin
                         if (d_tri_left > 32'd3) begin
@@ -1093,6 +1189,16 @@ module gfx2d_cmd (
                     S_BLIT_FETCH: begin
                         if (!b_in_scissor) begin
                             state <= S_BLIT_ADV;
+                        end else if (fetch_hit) begin
+                            blit_sbits <= fetch_sbits;
+                            if (fetch_ckey_hit) begin
+                                state <= S_BLIT_ADV;
+                            end else if (blend_q != 2'h0) begin
+                                tgt_addr <= blit_cur_dst;
+                                state    <= S_BLIT_TGT;
+                            end else begin
+                                state <= S_BLIT_WRITE;
+                            end
                         end else if (fetch_ready) begin
                             state <= S_BLIT_WAIT;
                         end
@@ -1131,7 +1237,7 @@ module gfx2d_cmd (
                             error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (rop_wr_ready) begin
-                            state <= S_BLIT_ADV;
+                            blit_advance();
                         end
                     end
                     S_BLIT_BLEND: begin
@@ -1139,27 +1245,60 @@ module gfx2d_cmd (
                             error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (rop_wr_ready) begin
-                            state <= S_BLIT_ADV;
+                            blit_advance();
                         end
                     end
                     S_BLIT_ADV: begin
-                        if (blit_cx == (blit_w - 32'd1)) begin
-                            if (blit_cy == (blit_h - 32'd1)) begin
-                                state <= S_BLIT_FLUSH;
-                            end else begin
-                                blit_cx      <= 32'h0;
-                                blit_cy      <= blit_cy + 32'd1;
-                                blit_row_dst <= blit_row_dst + stride_eff32;
-                                blit_row_src <= blit_row_src + blit_src_row_step;
-                                blit_cur_dst <= blit_row_dst + stride_eff32;
-                                blit_cur_src <= blit_row_src + blit_src_row_step;
-                                state        <= S_BLIT_FETCH;
-                            end
-                        end else begin
-                            blit_cx      <= blit_cx + 32'd1;
-                            blit_cur_dst <= blit_cur_dst + blit_dbpp;
-                            blit_cur_src <= blit_cur_src + blit_src_step;
+                        blit_advance();
+                    end
+                    S_BLIT_ROW_FLUSH: begin
+                        if (rop_err) begin
+                            error_q <= {28'h0, ERR_BUS_ERROR};
+                            state   <= S_ERROR;
+                        end else if (rop_flush_done) begin
+                            blit_cx      <= 32'h0;
+                            blit_cy      <= blit_cy + 32'd1;
+                            blit_row_dst <= blit_row_dst + stride_eff32;
+                            blit_row_src <= blit_row_src + blit_src_row_step;
+                            blit_cur_dst <= blit_row_dst + stride_eff32;
+                            blit_cur_src <= blit_row_src + blit_src_row_step;
                             state        <= S_BLIT_FETCH;
+                        end
+                    end
+                    S_BLIT_LINE_FETCH: begin
+                        if (fetch_rsp_valid) begin
+                            if (fetch_err) begin
+                                error_q <= {28'h0, ERR_BUS_ERROR};
+                                state   <= S_ERROR;
+                            end else begin
+                                blit_line_data <= fetch_line_data;
+                                state          <= S_BLIT_LINE_WRITE;
+                            end
+                        end
+                    end
+                    S_BLIT_LINE_WRITE: begin
+                        if (rop_err) begin
+                            error_q <= {28'h0, ERR_BUS_ERROR};
+                            state   <= S_ERROR;
+                        end else if (line_wr_ready) begin
+                            if (blit_line_left == 32'd1) begin
+                                if (blit_line_y == (b_h - 32'd1)) begin
+                                    state <= S_BLIT_FLUSH;
+                                end else begin
+                                    blit_line_y   <= blit_line_y + 32'd1;
+                                    blit_line_src <= blit_line_src + (b_fy ? -b_sstride_eff : b_sstride_eff)
+                                                   - (blit_line_per_row - 32'd1) * 32'd32;
+                                    blit_line_dst <= blit_line_dst + stride_eff32
+                                                   - (blit_line_per_row - 32'd1) * 32'd32;
+                                    blit_line_left<= blit_line_per_row;
+                                    state         <= S_BLIT_LINE_FETCH;
+                                end
+                            end else begin
+                                blit_line_src  <= blit_line_src + 32'd32;
+                                blit_line_dst  <= blit_line_dst + 32'd32;
+                                blit_line_left <= blit_line_left - 32'd1;
+                                state          <= S_BLIT_LINE_FETCH;
+                            end
                         end
                     end
                     S_BLIT_FLUSH: begin
@@ -1168,6 +1307,26 @@ module gfx2d_cmd (
                             state   <= S_ERROR;
                         end else if (rop_flush_done) begin
                             state <= S_DONE;
+                        end
+                    end
+                    S_FILL_LINE: begin
+                        if (rop_err) begin
+                            error_q <= {28'h0, ERR_BUS_ERROR};
+                            state   <= S_ERROR;
+                        end else if (line_wr_ready) begin
+                            if (fill_line_left == 32'd1) begin
+                                if (cur_y == (fill_y1 - 32'd1)) begin
+                                    state <= S_FILL_FLUSH;
+                                end else begin
+                                    cur_y         <= cur_y + 32'd1;
+                                    row_addr      <= row_addr + stride_eff32;
+                                    fill_line_addr<= row_addr + stride_eff32;
+                                    fill_line_left<= fill_line_per_row;
+                                end
+                            end else begin
+                                fill_line_addr <= fill_line_addr + 32'd32;
+                                fill_line_left <= fill_line_left - 32'd1;
+                            end
                         end
                     end
                     S_FILL_PIX: begin

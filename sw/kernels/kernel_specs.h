@@ -93,8 +93,10 @@ inline void fill(const Spec& s, const Env& e, std::map<uint32_t, uint32_t>& out)
 
 static const Param kClearParams[] = {
     { 0, Src::kFbPixels,  0 },                    // N = 像素数
-    { 4, Src::kImm,       0xFF00FF00u },          // color = ARGB8888(不透明绿)
+    { 4, Src::kImm,       0xFF00FF00u },          // base_color = 第 0 帧的 ARGB8888(不透明绿)
     { 8, Src::kWarpsLanes, 0 },                   // stride_elems(驱动契约: 等于 lane 数)
+    { 12, Src::kImm,      0 },                    // frame(host 每帧改这一个字)
+    { 16, Src::kImm,      6 },                    // speed = 每帧色相推进量
 };
 
 static const Param kGouraudParams[] = {
@@ -128,36 +130,6 @@ static const Param kAnimParams[] = {
     { 36, Src::kImm, 0xFFFFC040u },               // box_color
 };
 
-static const Param kCarVtxParams[] = {
-    {  0, Src::kImm, 0x1000'0000u },              // vtx_base
-    {  4, Src::kF32, fbits(24.0f) },              // car_x
-    {  8, Src::kF32, fbits(12.0f) },              // car_y
-    { 12, Src::kF32, fbits(40.0f) },              // body_w
-    { 16, Src::kF32, fbits(18.0f) },              // body_h
-    { 20, Src::kF32, fbits(0.25f) },              // shear(高光随手绘轮廓倾斜)
-    { 24, Src::kF32, fbits(0.75f) }, { 28, Src::kF32, fbits(0.90f) },   // 顶边 rgba
-    { 32, Src::kF32, fbits(1.00f) }, { 36, Src::kF32, fbits(0.35f) },   // 顶边 rgba
-    { 40, Src::kF32, fbits(0.30f) }, { 44, Src::kF32, fbits(0.55f) },   // 底边 rgba
-    { 48, Src::kF32, fbits(0.95f) }, { 52, Src::kF32, fbits(0.15f) },   // 底边 rgba
-};
-
-static const Param kCarParams[] = {
-    {  0, Src::kImm, 128u * 64u },                // N(逐像素版固定 128x64 画布)
-    {  4, Src::kWarpsLanes, 0 },                  // stride_elems(驱动契约)
-    {  8, Src::kImm, 0x1000'0000u },              // fb_base
-    { 12, Src::kImm, 16 },                        // car_x
-    { 16, Src::kImm, 26 },                        // car_y
-    { 20, Src::kImm, 127 },                       // W_mask
-    { 24, Src::kImm, 7 },                         // H_shift = log2(128)
-    { 28, Src::kImm, 0x8000'0000u },              // sprite_base
-    { 32, Src::kImm, 24 }, { 36, Src::kImm, 12 }, // sprite_w/h
-    { 40, Src::kImm, 0xFF1E4A1Eu },               // grass
-    { 44, Src::kImm, 0xFF4A4A4Au },               // road
-    { 48, Src::kImm, 0xFFD8D8D8u },               // dash
-    { 52, Src::kImm, 20 }, { 56, Src::kImm, 24 }, // road_top/h
-    { 60, Src::kImm, 31 }, { 64, Src::kImm, 2 },  // dash_y/h
-};
-
 static const Param kMatmulParams[] = {
     {  0, Src::kImm, 0x1000'0000u },              // a_base(A 列主序, M×K)
     {  4, Src::kImm, 0x1000'1000u },              // b_base(B 行主序, K×N)
@@ -174,8 +146,6 @@ static const Spec kSpecs[] = {
     GPU_SPEC("gouraud", 4, kGouraudParams),
     GPU_SPEC("abs",     4, kAbsParams),
     GPU_SPEC("anim",    4, kAnimParams),
-    GPU_SPEC("car_vtx", 1, kCarVtxParams),
-    GPU_SPEC("car",     4, kCarParams),
     GPU_SPEC("matmul",  4, kMatmulParams),
 };
 

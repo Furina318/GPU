@@ -22,17 +22,36 @@ inline uint32_t active_count(uint32_t want, const Ctx& c) {
 }
 
 // ---------------------------------------------------------------------------
-//  clear: 把 N 个像素写成同一个颜色(纯 memset, 没有输入缓冲)
+//  clear: 逐帧用"随时间变色"的颜色填满 N 个像素(没有输入缓冲);
+//    第 0 帧颜色 = base_color,之后三通道以不同速度推进(见 clear_color)
 // ---------------------------------------------------------------------------
 inline void view_clear(Ctx& c) {
     if (c.fb_w == 0) c.fb_w = c.lanes ? c.lanes : 32;   // 一排 lanes 个像素
     if (c.fb_h == 0) c.fb_h = 1;
 }
 
+// clear 的逐帧颜色: 三通道各自走相位差为 base_ch 的三角波(与 clear.S 的整数运算逐位一致)
+inline uint32_t clear_tri(uint32_t x) {
+    const uint32_t s = ((x >> 8) & 1u) ? 0xFFu : 0u;   // 下降沿用 ~x&0xFF
+    return (x ^ s) & 0xFFu;
+}
+inline uint32_t clear_color(uint32_t base, uint32_t frame, uint32_t speed) {
+    const uint32_t t = frame * speed;
+    const uint32_t r = clear_tri(t + ((base >> 16) & 0xFFu));
+    const uint32_t g = clear_tri(2u * t + ((base >> 8) & 0xFFu));
+    const uint32_t b = clear_tri(3u * t + (base & 0xFFu));
+    return (base & 0xFF000000u) | (r << 16) | (g << 8) | b;
+}
+
+inline void frame_clear(Ctx& c) {
+    c.params[12] = c.frame;   // host 每帧只改这一个字
+}
+
 inline int verify_clear(Ctx& c) {
-    const uint32_t N = c.p(0, c.fb_w * c.fb_h), color = c.p(4, 0xFF00FF00u);
-    // N 是"应当被写成该颜色"的像素数; 但内核按下标并行, 只有前 lanes 个有人写
-    const uint32_t n = active_count(N, c);
+    const uint32_t N = c.p(0, c.fb_w * c.fb_h);
+    const uint32_t color = clear_color(c.p(4, 0xFF00FF00u), c.p(12, 0), c.p(16, 6));
+    // clear 的内核里有跨 lane 的 stride 循环 ⇒ 全部 N 个像素都会被写, 校验全部
+    const uint32_t n = N;
     uint32_t bad = 0, first = 0;
     for (uint32_t i = 0; i < n; ++i) {
         if (c.r(c.fb_base + i * 4) != color) {
@@ -45,7 +64,7 @@ inline int verify_clear(Ctx& c) {
                         bad, n, first, c.fb_base + first * 4, c.r(c.fb_base + first * 4), color));
         return 1;
     }
-    c.log.info(fmt("clear 校验通过: 帧缓冲 %u 个像素全部 = 0x%08x", n, color));
+    c.log.info(fmt("clear 校验通过: 帧缓冲 %u 个像素全部 = 0x%08x (frame %u)", n, color, c.p(12, 0)));
     return 0;
 }
 
@@ -213,84 +232,6 @@ inline int verify_anim(Ctx& c) {
 }
 
 // ---------------------------------------------------------------------------
-//  car_vtx: 车顶点生成(6 个顶点, 每顶点 24 字节: x,y + RGBA)
-// ---------------------------------------------------------------------------
-inline void view_car_vtx(Ctx& c) {
-    if (!c.fb_base_given) c.fb_base = c.p(0, 0x1000'0000u);
-    if (c.fb_w == 0) c.fb_w = 6;
-    if (c.fb_h == 0) c.fb_h = 6;
-}
-
-inline int verify_car_vtx(Ctx& c) {
-    const uint32_t base = c.p(0, 0x1000'0000u);
-    const float cx = c.pf(4), cy = c.pf(8);
-    const float bw = c.pf(12), bh = c.pf(16), sh = c.pf(20);
-    const float top[4] = {c.pf(24), c.pf(28), c.pf(32), c.pf(36)};
-    const float bot[4] = {c.pf(40), c.pf(44), c.pf(48), c.pf(52)};
-    // 三角形列表顺序, 与 car_vtx.S 的 dx/dy 选取规则一一对应
-    const int DX[6] = {0, 1, 0, 1, 1, 0}, DY[6] = {0, 0, 1, 0, 1, 1};
-    uint32_t bad = 0, first = 0;
-    for (int i = 0; i < 6; ++i) {
-        const float dx = DX[i] ? bw : 0.0f, dy = DY[i] ? bh : 0.0f;
-        // 与内核相同的运算顺序: fma(shear, dy, dx) 再 + car_x(单次舍入的 fma)
-        const float xe = std::fma(sh, dy, dx) + cx;
-        const float ye = dy + cy;
-        const float* col = DY[i] ? bot : top;
-        bool ok = c.r(base + uint32_t(i) * 24) == fbits(xe) &&
-                  c.r(base + uint32_t(i) * 24 + 4) == fbits(ye);
-        for (int j = 0; j < 4 && ok; ++j)
-            ok = c.r(base + uint32_t(i) * 24 + 8 + uint32_t(j) * 4) == fbits(col[j]);
-        if (!ok) {
-            if (!bad) first = uint32_t(i);
-            ++bad;
-        }
-    }
-    if (bad) {
-        c.log.error(fmt("car_vtx 校验失败: %u/6 个顶点不符; 首个顶点 %u", bad, first));
-        return 1;
-    }
-    c.log.info("car_vtx 校验通过: 6 个顶点(x'=fma(shear,dy,dx)+car_x)与颜色选择全部按位一致");
-    return 0;
-}
-
-// ---------------------------------------------------------------------------
-//  car: 逐像素版(背景公式 + 精灵颜色键合成)。精灵图由前端预先铺进 sprite_base
-// ---------------------------------------------------------------------------
-inline int verify_car(Ctx& c) {
-    const uint32_t N = c.p(0, c.fb_w * c.fb_h), fb = c.p(8, c.fb_base);
-    const uint32_t carx = c.p(12, 16), cary = c.p(16, 26);
-    const uint32_t wmask = c.p(20, 127), hshift = c.p(24, 7);
-    const uint32_t spr = c.p(28, 0x8000'0000u), sw = c.p(32, 24), sh = c.p(36, 12);
-    const uint32_t grass = c.p(40, 0xFF1E4A1Eu), road = c.p(44, 0xFF4A4A4Au), dash = c.p(48, 0xFFD8D8D8u);
-    const uint32_t rtop = c.p(52, 20), rh = c.p(56, 24), dtop = c.p(60, 31), dh = c.p(64, 2);
-    uint32_t bad = 0, first = 0, first_exp = 0;
-    // 与内核相同的逐像素公式(注意: 判断用无符号减法, 与 ISA 的 setp.ltu 一致)
-    for (uint32_t i = 0; i < N; ++i) {
-        const uint32_t x = i & wmask, y = i >> hshift;
-        uint32_t want = grass;
-        if ((y - rtop) < rh) want = road;
-        if (((y - dtop) < dh) && (((x >> 3) & 1u) != 0)) want = dash;
-        const uint32_t dx = x - carx, dy = y - cary;
-        if (dy < sh && dx < sw) {
-            const uint32_t pix = c.r(spr + (dy * sw + dx) * 4);
-            if (pix != 0) want = pix;      // 0 = 透明键 ⇒ 保留背景
-        }
-        if (c.r(fb + i * 4) != want) {
-            if (!bad) { first = i; first_exp = want; }
-            ++bad;
-        }
-    }
-    if (bad) {
-        c.log.error(fmt("car 校验失败: %u/%u 个像素不符; 首个 idx=%u (x=%u y=%u) 期望 0x%08x 得到 0x%08x",
-                        bad, N, first, first & wmask, first >> hshift, first_exp, c.r(fb + first * 4)));
-        return 1;
-    }
-    c.log.info(fmt("car 校验通过: %u 个像素与逐像素参考公式一致(背景 + 精灵颜色键; stride_elems=%u)",
-                   N, c.p(4, 32)));
-    return 0;
-}
-
-// ---------------------------------------------------------------------------
 //  matmul: A(列主序) × B(行主序) ⇒ C(行主序), 输入是小整数 ⇒ 结果可按位比较
 // ---------------------------------------------------------------------------
 inline void view_matmul(Ctx& c) {
@@ -346,12 +287,10 @@ inline int verify_matmul(Ctx& c) {
 //  表: 名字与镜像同名(build/<name>.bin)
 // ---------------------------------------------------------------------------
 inline const Case kCases[] = {
-    {"clear",    nullptr,      view_clear,   nullptr,      nullptr,     verify_clear},
+    {"clear",    nullptr,      view_clear,   nullptr,      frame_clear, verify_clear},
     {"gouraud",  nullptr,      view_gouraud, init_gouraud, nullptr,     verify_gouraud},
     {"abs",      nullptr,      nullptr,      init_abs,     nullptr,     verify_abs},
     {"anim",     canvas_anim,  view_anim,    nullptr,      frame_anim,  verify_anim},
-    {"car_vtx",  nullptr,      view_car_vtx, nullptr,      nullptr,     verify_car_vtx},
-    {"car",      nullptr,      nullptr,      nullptr,      nullptr,     verify_car},
     {"matmul",   nullptr,      view_matmul,  init_matmul,  nullptr,     verify_matmul},
 };
 

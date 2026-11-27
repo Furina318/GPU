@@ -1,0 +1,32 @@
+schema 2
+name hybrid_frame
+desc 2D 背景 FILL + shader 着色带 + 2D 精灵 BLIT: 一帧里同时驱动两条路径
+
+# 画布 64x48, stride 256B
+view fb_base=0x10000000 w=64 h=48
+
+# 精灵图(8x8 ARGB, 洋红键色)铺进 DDR
+mem 0x80000000 file=sprite.bin
+
+# ① 2D: 只铺底部 36 行; 顶部 12 行由 shader 全覆盖(clear 内核 stride=32)。
+# async: 底部 FILL 分发后 CP 立即继续, 让 kernel 加载/顶部 shader 与 2D 并行。
+cmd setreg 0x00 64
+cmd setreg 0x04 48
+cmd setreg 0x08 256
+cmd setreg 0x0c 0
+cmd fill 0x10000c00 0xff101820 0x000c0000 0x00240040 async
+
+# ② shader: clear 内核只填顶部 12 行(逐帧变色), 覆盖在底色上
+image ../../../sim/simulator/build/clear.bin
+param 0 768
+param 4 0xff00a0ff
+param 8 32
+param 12 7
+param 16 6
+launch warps=4
+
+# ③ 2D: 精灵盖在着色带之上 (x=8, y=8 → 0x10000820)
+cmd blit 0x80000000 0x10000820 32 0x00080008 0x00080008 1 0xffff00ff
+cmd flush
+
+check 0x10000000 words=3072 file=hybrid_frame.golden

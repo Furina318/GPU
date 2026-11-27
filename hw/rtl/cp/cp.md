@@ -721,6 +721,16 @@ HEAD"，`CP_ERROR` + `CMD_HEAD` 两个寄存器就能定位到出错的命令。
   在 `ST_EXEC` 里 gate 到 `ST_ASYNC_FIN`,等完成后再重新执行。
 - 这是"LAUNCH 非阻塞 + 下一个 kernel 预加载"的最小闭环;多命令在飞/多引擎并发仍未实现。
 
+### 14.0a 异步 2D（本次新增）
+
+- `cmd_flags[3] = ASYNC_2D` 只对 2D 命令 `0x10..0x17` 有效，`2D_FLUSH` 必须同步（带 bit3 ⇒ `CMD_ERROR`）。
+- 2D 分派时置 `twod_async_q/active_q`、记录 `signal_id`/`IRQ_ON_DONE`/返回状态；完成监视器只置
+  `done_pending/err_pending/timeout`，由 `ST_ASYNC2D_FIN` 统一补 `SEM`/`IRQ_2D_DONE`，错误/超时置
+  `CP_ERROR` 且不写信号量。
+- 下一条 2D、`WAIT`、`FENCE` 在 `ST_EXEC` gate 到 `ST_ASYNC2D_FIN`；`LAUNCH`/`PARAMS`/`LOAD_KERNEL`/
+  `SIGNAL`/`WRITE_REG` 可继续。
+- `ST_IDLE` 优先处理 2D 完成；`busy_i/idle_i` 把 `twod_async_active_q` 算入，host 不会在引擎完成前看到 idle。
+
 
 ### 14.0 LOAD_KERNEL 行双缓冲（本次新增）
 
@@ -796,7 +806,7 @@ HEAD"，`CP_ERROR` + `CMD_HEAD` 两个寄存器就能定位到出错的命令。
 
 ## 16. 验证
 
-### 16.1 用例清单（`tb/tests/cp/test_cp.py`，20 个）
+### 16.1 用例清单（`tb/tests/cp/test_cp.py`，24 个）
 
 | 用例 | 覆盖 |
 |------|------|
@@ -820,6 +830,10 @@ HEAD"，`CP_ERROR` + `CMD_HEAD` 两个寄存器就能定位到出错的命令。
 | `test_async_launch_preloads_next_bank` | 异步 LAUNCH + A 运行中把 B 装进非活跃 bank |
 | `test_async_launch_sm_fault` | 异步 kernel 报错 ⇒ SM_FAULT、不写信号量 |
 | `test_async_launch_timeout` | 异步 kernel 超时 ⇒ TIMEOUT、不写信号量 |
+| `test_async_2d_completes_and_signals` | 异步 2D 与 SIGNAL 重叠、`SEM`/`IRQ_2D_DONE`、只提交一条 2D |
+| `test_async_2d_engine_fault` | 异步 2D 引擎报错 ⇒ ENGINE_FAULT、不写信号量 |
+| `test_async_2d_timeout` | 异步 2D 超时 ⇒ TIMEOUT、不写信号量 |
+| `test_async_2d_flush_is_sync_only` | `2D_FLUSH` 带 async 位 ⇒ CMD_ERROR |
 
 `test_crc32.py` 用 zlib 交叉验证 `crc32_word`。
 
@@ -829,7 +843,7 @@ HEAD"，`CP_ERROR` + `CMD_HEAD` 两个寄存器就能定位到出错的命令。
 # 1) 静态检查(整颗 SoC, -Wall)
 make -C sim/run-sim lint
 
-# 2) CP 的 cocotb 用例(20 个)
+# 2) CP 的 cocotb 用例(24 个)
 make -C tb dut DUT=cp                 # 或 make -C tb test 跑全部 DUT
 make -C tb dut DUT=cp TEST=test_nop   # 只跑名字匹配的用例
 make -C tb waves DUT=cp               # 带波形

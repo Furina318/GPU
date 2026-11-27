@@ -33,45 +33,41 @@ LDLIBS   += $(SDL_LIBS)
 # 这样 sw/demo/ 里的 host 驱动可以直接链接同一套 Machine/CP API。
 LIB_SRCS := $(filter-out src/main.cpp,$(SRCS))
 LIB_OBJS := $(patsubst %.cpp,$(OBJDIR)/%.o,$(LIB_SRCS))
-DEMOS     := anim car cube pyramid blocks split
+DEMOS     := anim cube pyramid blocks split
 DEMO_BINS := $(addprefix $(BUILD)/,$(DEMOS))
 
-.PHONY: all run run-all debug dbg-all check test images sg demo anim car car-shader cube clean help
+.PHONY: all run debug check check-cli test images sg demo anim cube pyramid blocks split clean help
 
 all: $(BUILD)/simulator $(DEMO_BINS)
 
 help:
-	@echo "make run [KERNEL=clear|gouraud|matmul|anim] [ARGS=...]  汇编并运行内核"
+	@echo "make run [KERNEL=clear|gouraud|abs|anim|matmul] [ARGS=...]  汇编并运行内核"
+	@echo "make run ARGS=\"--image clear --warps 8\"                     同一套命令行(与 sim/run-sim 一致)"
+	@echo "make run ARGS=\"--manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta\" 跑 2D 引擎清单用例"
 	@echo "make debug [KERNEL=matmul]                              汇编并进入交互式调试器"
-	@echo "make check                                              跑全部内核并校验结果"
+	@echo "make check                                              跑全部内核 + 2D 清单用例"
+	@echo "make check-cli                                          逐个选项跑真实二进制(CLI 矩阵)"
 	@echo "make test                                               回归测试(正例 + 错误路径 + 运行模式)"
-	@echo "make anim [DEMO_ARGS=...]                               动画 demo(单帧渲染)"
-	@echo "make car [DEMO_ARGS=...]                                小汽车 demo(精灵搬移)"
-	@echo "make cube [DEMO_ARGS=...]                               3D demo(旋转立方体: 透视/深度/剔除)"
+	@echo "make anim/cube/pyramid/blocks/split [DEMO_ARGS=...]     运行对应 demo"
 	@echo "make demo                                               只编译 demo(不运行)"
 	@echo "make images                                             只汇编出镜像"
 	@echo "make sg                                                 sw/sg/*.sg → build/sg/*.bin(compiler.py)"
 	@echo "make clean"
+	@echo
+	@echo "所有目标都可用 ARGS 透传统一选项(--image/--warps/--param/--check/--json ...), 见 sw/frontend/README.md"
 
-## make run KERNEL=matmul ARGS="--log run.log --trace"
-run: $(BUILD)/simulator $(BUILD)/$(KERNEL).bin
-	$(BUILD)/simulator $(BUILD)/$(KERNEL).bin $(ARGS)
+## make run [KERNEL=matmul] [ARGS="--log run.log --trace"]
+## KERNEL 只是 --image 的糖(旧写法); 新写法统一用 ARGS="--image ..."。
+run: $(BUILD)/simulator images
+	$(BUILD)/simulator $(if $(KERNEL),--image $(KERNEL)) $(ARGS)
 
 ## make debug KERNEL=matmul  → 直接进单步调试
-debug dbg: $(BUILD)/simulator $(BUILD)/$(KERNEL).bin
-	$(BUILD)/simulator $(BUILD)/$(KERNEL).bin --debug $(ARGS)
+debug dbg: $(BUILD)/simulator images
+	$(BUILD)/simulator $(if $(KERNEL),--image $(KERNEL)) --debug $(ARGS)
 
 ## ======================================================================
 anim: $(BUILD)/anim $(BUILD)/anim.bin
 	$(BUILD)/anim --image $(BUILD)/anim.bin $(DEMO_ARGS)
-
-## make car        → 2D 引擎路径(FILL/BLIT/DRAW, 默认)
-## make car-shader → 逐像素 shader 路径(sw/kernels/car.S), 与上面画同一幅画
-car: $(BUILD)/car $(BUILD)/car.bin $(BUILD)/car_vtx.bin
-	$(BUILD)/car $(DEMO_ARGS)
-
-car-shader: $(BUILD)/car $(BUILD)/car.bin
-	$(BUILD)/car --shader $(DEMO_ARGS)
 
 cube: $(BUILD)/cube
 	$(BUILD)/cube $(DEMO_ARGS)
@@ -89,24 +85,32 @@ split: $(BUILD)/split
 demo: $(DEMO_BINS)
 ## ======================================================================
 
-## make check → 每个内核跑一遍并做结果校验(退出码非 0 即失败)
+## make check → 全部内核 + 2D 清单用例; 退出码非 0 即失败
 check: $(BUILD)/simulator $(IMAGES)
-	@fail=0; for k in $(ALL_KERNELS); do \
+	@fail=0; for k in clear gouraud abs anim matmul; do \
 		printf '%-10s ' $$k; \
-		if $(BUILD)/simulator $(BUILD)/$$k.bin >$(BUILD)/$$k.log 2>&1; then \
-			if grep -q '校验通过' $(BUILD)/$$k.log; then \
-				sed -n 's/.*\(校验通过.*\)/\1/p' $(BUILD)/$$k.log | head -1; \
-			else \
-				echo "⚠ 跑通但没有参考模型(结果未校验)"; \
-			fi; \
+		if $(BUILD)/simulator --image $$k --quiet >$(BUILD)/$$k.log 2>&1; then \
+			echo "校验通过"; \
 		else \
 			echo "✗ 失败(退出码 $$?), 详见 $(BUILD)/$$k.log"; fail=1; \
 		fi; \
 	done; \
-	echo; if [ $$fail -eq 0 ]; then echo "全部内核通过"; else echo "有内核失败"; exit 1; fi
+	printf '%-10s ' gfx2d_ops; \
+	if $(BUILD)/simulator --manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta --quiet \
+	        >$(BUILD)/gfx2d_ops.log 2>&1; then echo "清单用例通过"; \
+	else echo "✗ 失败(退出码 $$?), 详见 $(BUILD)/gfx2d_ops.log"; fail=1; fi; \
+	printf '%-10s ' hybrid; \
+	if $(BUILD)/simulator --manifest ../../sw/tests/hybrid_frame/hybrid_frame.kmeta --quiet \
+	        >$(BUILD)/hybrid_frame.log 2>&1; then echo "混合帧通过"; \
+	else echo "✗ 失败(退出码 $$?), 详见 $(BUILD)/hybrid_frame.log"; fail=1; fi; \
+	echo; if [ $$fail -eq 0 ]; then echo "全部通过"; else echo "有失败"; exit 1; fi
+
+## make check-cli → 逐个选项跑真实二进制(共用 sw/frontend/tests/cli_matrix.py)
+check-cli: $(BUILD)/simulator $(IMAGES)
+	@python3 ../../sw/frontend/tests/cli_matrix.py --bin $(BUILD)/simulator --backend simu
 
 ## make test → 回归测试: 文档一致性 + ISA 表三方对照 + ISA §2.6 错误路径 + 运行模式 + 动画 demo
-test: $(BUILD)/simulator $(BUILD)/anim $(BUILD)/car $(BUILD)/car.bin $(BUILD)/car_vtx.bin
+test: $(BUILD)/simulator $(BUILD)/anim $(IMAGES)
 	python3 tests/doc_consistency_check.py
 	python3 tests/isa_ref_check.py
 	python3 tests/stack_model_check.py

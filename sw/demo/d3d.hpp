@@ -341,7 +341,7 @@ inline void build(const Mesh& mesh, const Mat& model, const Cam& cam, double asp
 
 // ─────────────────────────────── 显示 ───────────────────────────────
 
-// --view / --ascii / --ppm-dir / 限速。与 demo.hpp 的 anim/car 保持同样的观感。
+// --view / --ascii / --ppm-dir / 限速。与 demo.hpp 的其它 demo 保持同样的观感。
 struct View {
     bool view = false, ascii = false;
     int scale = 6, fps = 30, ascii_cols = 64, ascii_rows = 24;

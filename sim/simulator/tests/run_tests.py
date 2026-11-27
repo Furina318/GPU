@@ -507,32 +507,32 @@ def main():
     check("2D 完成 ⇒ SEM[7] 释放(完成语义与 LAUNCH/GEMM 一致)", semv == 1 and "信号量 SEM[7] += 1" in out,
           "SEM[7]=%s" % semv)
 
-    print("\n== ⑫ car demo: 2D 引擎路径 vs 逐像素 shader, 同一幅画 ==")
-    CAR = os.path.join(SIMDIR, "build", "car")
-    if not os.path.exists(CAR):
-        check("car demo: 二进制存在(直接跑 tests/run_tests.py 时需要先 `make demo`)", False, CAR)
-        CAR = None
+    print("\n== ⑫ 2D 引擎清单用例(两个后端共用同一份 .kmeta) ==")
+    KMT = os.path.join(REPO, "sw", "tests", "gfx2d_ops", "gfx2d_ops.kmeta")
+    JSON = os.path.join(OUT, "gfx2d_ops.json")
+    p = subprocess.run([os.path.join(SIMDIR, "build", "simulator"), "--manifest", KMT,
+                        "--json", JSON, "--quiet"], capture_output=True, text=True, timeout=120)
+    jok = os.path.exists(JSON) and '"ok": true' in open(JSON).read() and '"backend": "simu"' in open(JSON).read()
+    check("gfx2d_ops: 清单跑通、结果与黄金逐字一致", p.returncode == 0, (p.stdout + p.stderr)[-300:])
+    check("gfx2d_ops: --json 报告(ok=true, backend=simu)", jok, "json=%s" % JSON)
 
-    def car_run(args, frames=80):
-        if CAR is None:
-            return 1, "build/car 不存在"         # 80 帧 > 环容量/帧开销 ⇒ 一定跨过多次队列回绕(守 64B 补齐)
-        p = subprocess.run([CAR, "--frames", str(frames), "--fps", "0"] + args,
-                           capture_output=True, text=True, timeout=300)
-        return p.returncode, p.stdout + p.stderr
-
-    for mode, args in (("2D 引擎 FILL/BLIT/DRAW", []), ("逐像素 shader", ["--shader"])):
-        rc, out = car_run(args)
-        check("car(%s): 80 帧全部通过参考模型校验(含队列回绕与精灵右边界裁剪)" % mode,
-              rc == 0 and "全部帧与参考模型一致" in out, out[-300:])
-
-    def car_cycles(args):
-        _, out = car_run(args, frames=2)
-        m = re.search(r"平均 (\d+) 周期/帧", out)
-        return int(m.group(1)) if m else -1
-
-    c_2d, c_sh = car_cycles([]), car_cycles(["--shader"])
-    check("car: 2D 引擎把像素工作从 SM 手里拿走(launch %d vs 逐像素 %d；引擎像素另计)" % (c_2d, c_sh),
-          0 < c_2d < c_sh // 50, "2D=%d shader=%d" % (c_2d, c_sh))
+    # 黄金对不上时必须 exit 3(而不是静默通过); 清单里的相对路径按清单所在目录解析
+    KDIR = os.path.dirname(KMT)
+    bad = os.path.join(KDIR, "_bad.gfx2d_ops.kmeta")
+    wrong = os.path.join(KDIR, "_bad.gfx2d_ops.golden")
+    with open(KMT) as f:
+        text = f.read()
+    with open(wrong, "wb") as f:
+        f.write(b"\x00" * 4 * 3072)
+    text = "\n".join(("check  0x10000000 words=3072 file=_bad.gfx2d_ops.golden") if l.startswith("check") else l
+                     for l in text.splitlines())
+    with open(bad, "w") as f:
+        f.write(text + "\n")
+    p = subprocess.run([os.path.join(SIMDIR, "build", "simulator"), "--manifest", bad,
+                        "--quiet"], capture_output=True, text=True, timeout=120)
+    os.remove(bad)
+    os.remove(wrong)
+    check("gfx2d_ops: 黄金不符 ⇒ 退出码 3", p.returncode == 3, "rc=%d %s" % (p.returncode, (p.stdout + p.stderr)[-200:]))
 
     print("\n== ⑬ sg 编译器(sw/compiler.py + sw/grammer.md): 编译产物 ≡ 手写内核 ==")
     COMPILER = os.path.join(REPO, "sw", "compiler.py")

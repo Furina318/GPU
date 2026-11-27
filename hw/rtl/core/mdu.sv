@@ -421,6 +421,7 @@ module walloc_17bits(
 
     logic [1:0] thrid_s;
     csa csa9 (.in (secnod_s[3:1]          ), .cout (c[10]), .s (thrid_s[1]));
+    /* verilator lint_off UNOPTFLAT */
     csa csaA (.in ({secnod_s[0], cin[6:5]}), .cout (c[ 9]), .s (thrid_s[0]));
 
     logic [1:0] fourth_s;
@@ -429,21 +430,22 @@ module walloc_17bits(
 
     logic fifth_s;
     csa csaD (.in ({fourth_s[1:0], cin[11]}), .cout (c[13]), .s (fifth_s));
+    /* verilator lint_on UNOPTFLAT */
     csa csaE (.in ({fifth_s, cin[13:12]}   ), .cout (cout ), .s (s      ));
 
     assign cout_group = c;
 endmodule
 
+/* verilator lint_off UNOPTFLAT */
 module csa (
     input  logic [2:0] in  ,
     output logic       cout,
     output logic       s
 );
-    logic a, b, cin;
-    assign {a, b, cin} = in;
-    assign cout = (a & b) | (b & cin) | (cin & a);
-    assign s    = a ^ b ^ cin;
+    assign cout = (in[2] & in[1]) | (in[1] & in[0]) | (in[0] & in[2]);
+    assign s    = ^in;
 endmodule
+/* verilator lint_on UNOPTFLAT */
 
 /* verilator lint_on DECLFILENAME */
 /* verilator lint_on UNUSEDSIGNAL */

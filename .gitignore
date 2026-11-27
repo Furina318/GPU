@@ -8,3 +8,8 @@ tb/build/
 *.fst
 dump.vcd
 results.xml
+.ccache/
+.ccache-tmp/
+
+# 临时工作区(判据表/调度器原型,不入库)
+temp/

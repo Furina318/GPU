@@ -61,6 +61,7 @@ SRCS := \
   $(ROOT)/hw/rtl/gfx2d/gfx2d_cmd.sv $(ROOT)/hw/rtl/gfx2d/gfx2d_fetch.sv \
   $(ROOT)/hw/rtl/gfx2d/gfx2d_blend.sv $(ROOT)/hw/rtl/gfx2d/gfx2d.sv \
   $(ROOT)/tb/harness/rtl/axi_ram_model.sv \
+  $(ROOT)/tb/harness/rtl/axi_ram_dual.sv \
   rtl/gpu_system.sv
 
 OBJ_DIR := $(BUILD)/obj_dir
@@ -79,11 +80,13 @@ ARGS   ?=
 # 运行入口: 不 cd(镜像由测试台自己按名字找), 参数原样透传
 RUN := $(abspath $(BIN))
 
-.PHONY: all run lint clear gouraud matmul anim check demo demo-headless clean images
+.PHONY: all run lint check check-cli demo demo-headless clean images clear gouraud matmul abs anim
 
 all: $(BIN)
 
-$(BIN): rtl/gpu_system.sv tb_main.cpp $(SRCS)
+$(BIN): rtl/gpu_system.sv tb_main.cpp $(SRCS) $(wildcard $(ROOT)/sw/frontend/*.h) \
+        $(wildcard $(ROOT)/sw/kernels/*.h) $(wildcard $(ROOT)/sw/verify/*.h) \
+        $(wildcard $(ROOT)/sw/driver/*.h) $(wildcard $(ROOT)/sw/api/*.h)
 	@mkdir -p $(BUILD)
 	$(VERILATOR) --cc --exe --build $(VERILATOR_FLAGS) \
 	    --top-module gpu_system $(RTL_INC) \
@@ -97,7 +100,9 @@ lint:
 images:
 	$(MAKE) -C $(ROOT)/sim/simulator images
 
-run: $(BIN)
+# `make run ARGS="--image clear --warps 8"` 与 sim/simulator 完全同一套命令行;
+# 镜像名只写内核名即可(测试台自己去 sim/simulator/build 找 <名>.bin)。
+run: $(BIN) images
 	$(RUN) $(ARGS)
 
 # 便捷别名
@@ -109,6 +114,9 @@ gouraud: $(BIN)
 
 matmul: $(BIN)
 	$(RUN) --image matmul --warps $(WARPS) $(ARGS)
+
+abs: $(BIN)
+	$(RUN) --image abs --warps $(WARPS) $(ARGS)
 
 anim: $(BIN)
 	$(RUN) --image anim --warps $(WARPS) --w $(W) --h $(H) \
@@ -124,11 +132,28 @@ demo-headless: $(BIN)
 	$(RUN) --image anim --warps $(WARPS) --w $(W) --h $(H) \
 	    --box $(BOX) $(if $(FRAMES),--frames $(FRAMES),--frames 60) $(ARGS)
 
-check:
-	$(MAKE) clear
-	$(MAKE) gouraud
-	$(MAKE) matmul
-	$(MAKE) anim
+check: $(BIN) images
+	@fail=0; for k in clear gouraud abs anim matmul; do \
+		printf '%-10s ' $$k; \
+		if $(RUN) --image $$k --quiet >build/$$k.log 2>&1; then \
+			echo "校验通过"; \
+		else \
+			echo "✗ 失败(退出码 $$?), 详见 build/$$k.log"; fail=1; \
+		fi; \
+	done; \
+	printf '%-10s ' gfx2d_ops; \
+	if $(RUN) --manifest $(ROOT)/sw/tests/gfx2d_ops/gfx2d_ops.kmeta --quiet \
+	        >build/gfx2d_ops.log 2>&1; then echo "清单用例通过"; \
+	else echo "✗ 失败(退出码 $$?), 详见 build/gfx2d_ops.log"; fail=1; fi; \
+	printf '%-10s ' hybrid; \
+	if $(RUN) --manifest $(ROOT)/sw/tests/hybrid_frame/hybrid_frame.kmeta --quiet \
+	        >build/hybrid_frame.log 2>&1; then echo "混合帧通过"; \
+	else echo "✗ 失败(退出码 $$?), 详见 build/hybrid_frame.log"; fail=1; fi; \
+	echo; if [ $$fail -eq 0 ]; then echo "全部通过"; else echo "有失败"; exit 1; fi
+
+## make check-cli → 逐个选项跑真实二进制(与模拟器共用同一份矩阵)
+check-cli: $(BIN) images
+	@python3 $(ROOT)/sw/frontend/tests/cli_matrix.py --bin $(RUN) --backend rtl
 
 clean:
 	rm -rf $(BUILD)

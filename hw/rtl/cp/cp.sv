@@ -114,7 +114,8 @@ module cp import cp_pkg::*; #(
         ST_MEM      , ST_PARAMS , ST_LOADK      , ST_LOADK_ND , ST_LAUNCH   ,
         ST_WAIT_SM  , ST_ENG_SEND, ST_WAIT_ENG  , ST_SEM_WR   , ST_POLL     ,
         ST_POLL_WAIT, ST_UPD_FIN, ST_ERR,
-        ST_ASYNC_FIN, ST_ASYNC_WR
+        ST_ASYNC_FIN, ST_ASYNC_WR,
+        ST_ASYNC2D_FIN, ST_ASYNC2D_WR
     } cp_state_t;
 
     cp_state_t cp_state, cp_ret_state;
@@ -169,6 +170,19 @@ module cp import cp_pkg::*; #(
     logic [ 3:0] async_err_code;
     logic [31:0] async_timeout_cnt;
     cp_state_t   async_ret_state;
+
+    // ── 异步 2D 的完成监视器:与异步 LAUNCH 同构,但看 2D 状态 ─────────────
+    logic        twod_async_q;          // 当前 2D 命令带 ASYNC 标志
+    logic        twod_async_active_q;   // 从分发到完成现场处理完
+    logic        twod_async_fired_q;    // 命令头已被 2D 接收, DONE 才可信
+    logic        twod_async_done_pending;
+    logic        twod_async_err_pending;
+    logic        twod_async_sem_done;
+    logic [15:0] twod_async_sig_q;
+    logic        twod_async_irq_q;
+    logic [ 3:0] twod_async_err_code;
+    logic [31:0] twod_async_timeout_cnt;
+    cp_state_t   twod_async_ret_state;
 
     // 64B 行缓冲:整行读入后按字消费。
     logic [31:0] line_buf [0:LINE_WORDS-1];
@@ -241,8 +255,9 @@ module cp import cp_pkg::*; #(
     // ── 状态/指针组合量:CP_STATUS 的两个位、HEAD 的推进量、各路"达标/超时"判据 ──
     wire queued  = (head != tail);              // 队列里还有待处理命令
     wire working = (cp_state != ST_IDLE);       // FSM 正在处理一条命令
-    wire busy_i  = queued | working | kernel_active_q;
-    wire idle_i  = ~queued & ~working & ~kernel_active_q & (cp_error == CPERR_NONE);
+    wire busy_i  = queued | working | kernel_active_q | twod_async_active_q;
+    wire idle_i  = ~queued & ~working & ~kernel_active_q & ~twod_async_active_q &
+                   (cp_error == CPERR_NONE);
 
     // HEAD 前进 len*4;只有恰好走到环尾才回绕,越界/tail 前都报 CMD_ERROR。
     wire [31:0] next_head_raw = head + {16'h0, len_q} * 32'd4;
@@ -257,6 +272,7 @@ module cp import cp_pkg::*; #(
     wire       eng_status_err = eng_status_sel[ENG_ST_ERROR];
     wire       eng_status_ok  = eng_status_sel[ENG_ST_DONE] && !eng_status_sel[ENG_ST_BUSY];
     wire       timeout_hit    = (timeout_cnt >= timeout_cycles);   // 所有等待态共用
+    wire       is_2d_op       = (op_q >= 8'h10) && (op_q <= 8'h17);
 
     // 异步 LAUNCH 的完成监视(只看异步 LAUNCH 涉及的 SM 组)
     wire [3:0] async_sm_err   = (async_sm_sel_q[0] ? sm0_error : 4'h0) |
@@ -679,6 +695,32 @@ module cp import cp_pkg::*; #(
         end
     end
 
+    // 异步 2D 完成监视:只置 pending/超时;SEM/IRQ 由 ST_ASYNC2D_FIN 写。
+    always_ff @(posedge clk) begin
+        if (rst || cp_reset_evt || !twod_async_active_q) begin
+            twod_async_done_pending <= 1'b0;
+            twod_async_err_pending  <= 1'b0;
+            twod_async_err_code     <= CPERR_NONE;
+            twod_async_timeout_cnt  <= 32'h0;
+        end else if (!twod_async_done_pending && !twod_async_err_pending) begin
+            if (twod_async_timeout_cnt >= timeout_cycles) begin
+                twod_async_err_pending <= 1'b1;
+                twod_async_err_code    <= CPERR_TIMEOUT;
+            end
+            else begin
+                twod_async_timeout_cnt <= twod_async_timeout_cnt + 32'd1;
+                if (twod_async_fired_q && twod_status[ENG_ST_ERROR]) begin
+                    twod_async_err_pending <= 1'b1;
+                    twod_async_err_code    <= CPERR_ENGINE_FAULT;
+                end
+                else if (twod_async_fired_q && twod_status[ENG_ST_DONE] &&
+                         !twod_status[ENG_ST_BUSY]) begin
+                    twod_async_done_pending <= 1'b1;
+                end
+            end
+        end
+    end
+
     always_ff @(posedge clk) begin
         if (rst) begin
             cp_state <= ST_IDLE; cp_ret_state <= ST_IDLE; mop <= OP_NONE; req_sent <= 1'b0;
@@ -758,6 +800,10 @@ module cp import cp_pkg::*; #(
                 async_active_q  <= 1'b0; async_fired_q <= 1'b0;
                 async_sem_done  <= 1'b0;
                 async_ret_state <= ST_IDLE;
+                twod_async_q <= 1'b0; twod_async_active_q <= 1'b0;
+                twod_async_fired_q <= 1'b0; twod_async_sem_done <= 1'b0;
+                twod_async_irq_q <= 1'b0; twod_async_ret_state <= ST_IDLE;
+                twod_async_sig_q <= SEM_NONE;
                 active_bank     <= 1'b0;
                 loaded_bank     <= 1'b0;
                 load_bank       <= 1'b0;
@@ -774,7 +820,12 @@ module cp import cp_pkg::*; #(
 
             // ── 等 DOORBELL。只有一个例外:队列空还来敲门,顺手把 pending 消费掉 ──
             ST_IDLE: begin
-                if (async_active_q && (async_err_pending || async_done_pending)) begin
+                if (twod_async_active_q &&
+                    (twod_async_err_pending || twod_async_done_pending)) begin
+                    twod_async_ret_state <= ST_IDLE;
+                    cp_state             <= ST_ASYNC2D_FIN;
+                end
+                else if (async_active_q && (async_err_pending || async_done_pending)) begin
                     // 队列空时也要把异步 kernel 的完成现场收掉(信号量/IRQ/错误)
                     async_ret_state <= ST_IDLE;
                     cp_state        <= ST_ASYNC_FIN;
@@ -941,8 +992,14 @@ module cp import cp_pkg::*; #(
 
             // 分派台只设参数和下个态;耗时动作交给 ST_MEM/子状态。
             ST_EXEC: begin
+                // 未完成的异步 2D 是下一条 2D/WAIT/FENCE 的前置依赖。
+                if (twod_async_active_q &&
+                    (is_2d_op || (op_q == `CMD_WAIT) || (op_q == `CMD_FENCE))) begin
+                    twod_async_ret_state <= ST_EXEC;
+                    cp_state             <= ST_ASYNC2D_FIN;
+                end
                 // 异步 kernel 未完成时,PARAMS/LAUNCH/WAIT/FENCE 必须等它。
-                if (async_active_q && kernel_active_q &&
+                else if (async_active_q && kernel_active_q &&
                     ((op_q == `CMD_PARAMS) || (op_q == `CMD_LAUNCH) ||
                      (op_q == `CMD_WAIT)   || (op_q == `CMD_FENCE))) begin
                     async_ret_state <= ST_EXEC;
@@ -1039,6 +1096,19 @@ module cp import cp_pkg::*; #(
                         eng_hdr_sent <= 1'b0;
                         idx          <= 12'd2;
                         cp_state     <= ST_ENG_SEND;
+                        if ((dec_engine == ENG_2D) && flags_q[CFLAG_ASYNC_2D]) begin
+                            twod_async_q            <= 1'b1;
+                            twod_async_active_q     <= 1'b1;
+                            twod_async_fired_q      <= 1'b0;
+                            twod_async_sig_q        <= sig_q;
+                            twod_async_irq_q        <= flags_q[CFLAG_IRQ_ON_DONE];
+                            twod_async_sem_done     <= 1'b0;
+                            twod_async_ret_state    <= ST_IDLE;
+                            sig_ok_q                <= 1'b0;   // 完成监视器补信号量
+                        end
+                        else begin
+                            twod_async_q <= 1'b0;
+                        end
                     end
 
                     default: cp_state <= ST_UPD_FIN;          // 厂商自定义(0x80..0xFF):按长度跳过
@@ -1185,6 +1255,7 @@ module cp import cp_pkg::*; #(
             ST_ENG_SEND: begin
                 if (!eng_hdr_sent) begin
                     if (eng_ready) begin
+                        if (twod_async_q && (eng_sel_q == ENG_2D)) twod_async_fired_q <= 1'b1;
                         if (payload_len == 5'd0) begin          // 没有 payload(如 2D_FLUSH)
                             cp_state <= ST_WAIT_ENG; timeout_cnt <= 32'h0;
                         end
@@ -1198,7 +1269,7 @@ module cp import cp_pkg::*; #(
                     if (idx[4:0] == (payload_len - 5'd1)) begin
                         eng_hdr_sent <= 1'b0;
                         timeout_cnt  <= 32'h0;
-                        cp_state     <= ST_WAIT_ENG;
+                        cp_state     <= (twod_async_q && (eng_sel_q == ENG_2D)) ? ST_UPD_FIN : ST_WAIT_ENG;
                     end
                     else idx <= idx + 12'h1;
                 end
@@ -1258,6 +1329,49 @@ module cp import cp_pkg::*; #(
                 end
             end
 
+            // 异步 2D 的完成现场:错误/超时优先,否则补信号量/IRQ。
+            ST_ASYNC2D_FIN: begin
+                if (twod_async_err_pending) begin
+                    cp_err_we      <= 1'b1;
+                    cp_err_we_data <= twod_async_err_code;
+                    ev_cp_error    <= 1'b1;
+                    twod_async_active_q <= 1'b0;
+                    twod_async_q        <= 1'b0;
+                    twod_async_fired_q  <= 1'b0;
+                    twod_async_sem_done <= 1'b0;
+                    cp_state            <= ST_ERR;
+                end
+                else if (!twod_async_done_pending) begin
+                    // 监视器还没看到 2D DONE; 保持在此态
+                end
+                else if ((twod_async_sig_q != SEM_NONE) && !twod_async_sem_done) begin
+                    scratch2     <= sem_base + {14'h0, twod_async_sig_q, 2'b00};
+                    mop          <= OP_RD_WORD;
+                    req_sent     <= 1'b0;
+                    cp_ret_state <= ST_ASYNC2D_WR;
+                    cp_state     <= ST_MEM;
+                end
+                else begin
+                    ev_2d_done <= 1'b1;
+                    if (twod_async_irq_q) ev_cmd_done <= 1'b1;
+                    twod_async_active_q <= 1'b0;
+                    twod_async_q        <= 1'b0;
+                    twod_async_fired_q  <= 1'b0;
+                    twod_async_sem_done <= 1'b0;
+                    cp_state            <= twod_async_ret_state;
+                end
+            end
+
+            ST_ASYNC2D_WR: begin
+                scratch2      <= sem_base + {14'h0, twod_async_sig_q, 2'b00};
+                mem_wr_data_q <= scratch + 32'd1;
+                mop           <= OP_WR_WORD;
+                req_sent      <= 1'b0;
+                cp_ret_state  <= ST_ASYNC2D_FIN;
+                twod_async_sem_done <= 1'b1;
+                cp_state      <= ST_MEM;
+            end
+
             ST_ASYNC_WR: begin
                 scratch2      <= sem_base + {14'h0, async_sig_q, 2'b00};
                 mem_wr_data_q <= scratch + 32'd1;
@@ -1280,8 +1394,8 @@ module cp import cp_pkg::*; #(
                 end
                 else begin
                     sig_rd_sent <= 1'b0;
-                    if (flags_q[CFLAG_IRQ_ON_DONE]) ev_cmd_done <= 1'b1;
-                    line_valid <= 1'b0;
+                    if (flags_q[CFLAG_IRQ_ON_DONE] && !(twod_async_q && (eng_sel_q == ENG_2D))) ev_cmd_done <= 1'b1;
+                    if (!(twod_async_q && (eng_sel_q == ENG_2D))) line_valid <= 1'b0;
                     if (is_last_cmd) begin
                         doorbell_ack <= 1'b1;            // 队列空便回 IDLE
                         cp_state     <= ST_IDLE;

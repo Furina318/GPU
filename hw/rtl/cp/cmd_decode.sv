@@ -46,8 +46,9 @@ module cmd_decode import cp_pkg::*; (
 
         // 通用头检查
         if (len < 16'd2)                                  bad = 1'b1;   // 命令至少 2 字
-        else if ((flags[7:3] != 5'h0) ||
-                 (flags[2] && (opcode != `CMD_LAUNCH)))    bad = 1'b1;   // bit2 只给异步 LAUNCH
+        else if ((flags[7:4] != 4'h0) ||
+                 (flags[2] && (opcode != `CMD_LAUNCH)) ||
+                 (flags[3] && !((opcode >= 8'h10) && (opcode <= 8'h17)))) bad = 1'b1;
         else if (signal_id != SEM_NONE && signal_id >= 16'h0100) bad = 1'b1;  // 保留区
         else if (wait_id   != SEM_NONE && wait_id   >= 16'h0100) bad = 1'b1;
         else                                              bad = 1'b0;
@@ -156,6 +157,7 @@ module cmd_decode import cp_pkg::*; (
                 `CMD_2D_FILL, `CMD_2D_BLIT, `CMD_2D_DRAW,
                 `CMD_2D_SET_REG, `CMD_2D_FLUSH: begin
                     is_engine = 1'b1; engine = ENG_2D;
+                    if (flags[3] && (opcode == `CMD_2D_FLUSH)) begin ok = 1'b0; err = CPERR_CMD; end
                     case (opcode)
                         `CMD_2D_FILL:    if (len != 16'd6) begin ok = 1'b0; err = CPERR_CMD; end
                         `CMD_2D_BLIT:    if (len != 16'd9) begin ok = 1'b0; err = CPERR_CMD; end

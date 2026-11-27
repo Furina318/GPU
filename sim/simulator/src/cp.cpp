@@ -199,7 +199,8 @@ bool CommandProcessor::submit_gemm(const uint32_t desc[16], std::string* err) {
 }
 
 bool CommandProcessor::submit_2d(uint8_t opcode, const std::vector<uint32_t>& params,
-                                  uint16_t signal_id, uint16_t wait_id, std::string* err) {
+                                  uint16_t signal_id, uint16_t wait_id, std::string* err,
+                                  uint8_t flags) {
     // GFX.md §4 的长度是固定值: 0x10..0x14 各有规定值, 0x15..0x17 是保留(≥ 2 字, 参数未定)
     static const int fixed[5] = {6, 9, 8, 4, 2};
     if (opcode < 0x10 || opcode > 0x17) {
@@ -212,7 +213,7 @@ bool CommandProcessor::submit_2d(uint8_t opcode, const std::vector<uint32_t>& pa
                         " 个字(现有 " + std::to_string(params.size() + 2) + ", GFX.md §4)";
         return false;
     }
-    return submit(cmd::two_d(opcode, params, signal_id, wait_id).words, err);
+    return submit(cmd::two_d(opcode, params, signal_id, wait_id, flags).words, err);
 }
 
 bool CommandProcessor::exec_2d(uint8_t opcode, CmdInfo& ci, const uint32_t* w) {
@@ -255,7 +256,7 @@ bool CommandProcessor::submit_3d(uint8_t opcode, const std::vector<uint32_t>& pa
         return false;
     }
     // 3D 命令与 2D 共用同一套 word0/word1 头(cmd::two_d 只拼头, 不关心引擎)
-    return submit(cmd::two_d(opcode, params, signal_id, wait_id).words, err);
+    return submit(cmd::two_d(opcode, params, signal_id, wait_id, 0).words, err);
 }
 
 bool CommandProcessor::exec_3d(uint8_t opcode, CmdInfo& ci, const uint32_t* w) {
@@ -327,7 +328,10 @@ int CommandProcessor::process(bool run_kernels, std::string* err) {
                 break;
             }
         }
-        if (ci.flags & ~0x3u) { set_err(CpErr::CMD_ERROR, "cmd_flags 的 bit2..7 必须为 0"); break; }
+        uint8_t allowed_flags = 0x3u;
+        if (ci.opcode == CMD_LAUNCH) allowed_flags |= 0x4u;          // ASYNC_LAUNCH
+        if (ci.opcode >= 0x10 && ci.opcode <= 0x17) allowed_flags |= 0x8u; // ASYNC_2D
+        if (ci.flags & ~allowed_flags) { set_err(CpErr::CMD_ERROR, "cmd_flags 含未允许位"); break; }
         if (ci.signal_id != SEM_NONE && ci.signal_id >= 0x100u) {
             char e[96];
             std::snprintf(e, sizeof(e), "signal_id=%u 落在保留区 0x0100..0xFFFE(CMDS §10.2)", ci.signal_id);

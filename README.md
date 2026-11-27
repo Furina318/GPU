@@ -41,22 +41,24 @@
 # 1) C++ 全系统模拟器:汇编内核并运行
 cd sim/simulator
 make                      # 编译模拟器与 demo
-make run KERNEL=clear     # 汇编 sw/kernels/clear.S 并执行,校验结果
-make check                # 跑全部内核并校验
-make car                  # 小汽车 demo(2D 引擎路径)
-make car DEMO_ARGS=--shader   # 同一幅画,逐像素 shader 路径(对照用)
+make run ARGS="--image clear"      # 汇编 sw/kernels/clear.S 并执行,校验结果
+make check                # 跑全部内核 + 2D 清单用例
+make run ARGS="--manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta"   # 2D 引擎清单用例
+make anim                 # 动画 demo(单帧渲染)
+make cube                 # 3D demo(旋转立方体)
 make debug KERNEL=matmul  # 单步调试
 
 # 2) 回归测试
 make test                 # 文档一致性 + ISA 参考检查 + 栈模型 + 正/负用例
+make check-cli            # 逐个选项跑真实二进制(CLI 矩阵)
 
 # 3) 自定义着色语言
 make sg                   # sw/sg/*.sg → build/sg/*.bin
 
 # 4) RTL 单元/子系统测试(cocotb + Verilator)
 cd tb && make setup       # 一次性:安装固定版本 Verilator 到 tb/.tools
-make test                 # 默认: 12 个关键 DUT / 133 个用例(快速回归)
-make test-all             # 全部 25 个 DUT 配置 / 170 个用例(含叶子模块)
+make test                 # 默认: 12 个关键 DUT / 140 个用例(快速回归)
+make test-all             # 全部 27 个 DUT 配置 / 218 个用例(含叶子模块)
 make dut DUT=cp           # 单个 DUT;可加 TEST=<正则> 过滤用例
 
 # 5) RTL 全系统仿真:整颗 GPU(CP + 2×SM + 内存子系统 + DDR)跑真实内核
@@ -64,16 +66,25 @@ make -C sim/run-sim                                   # 编译(只有 RTL 变了
 make -C sim/run-sim run ARGS="--image clear --warps 8"      # 唯一入口: 参数都写进 ARGS
 make -C sim/run-sim run ARGS="--image anim --view"          # SDL 窗口逐帧显示
 make -C sim/run-sim run ARGS="--image matmul --fst wave.fst" # 存 FST 波形
-make -C sim/run-sim check     # 依次跑 clear / gouraud / matmul / anim 并与参考模型逐位对拍
+make -C sim/run-sim check     # clear / gouraud / abs / anim / matmul + 2D 清单用例,与参考模型逐位对拍
+make -C sim/run-sim check-cli # RTL 侧的 CLI 选项矩阵(与模拟器同一份用例)
+make -C sim/run-sim run ARGS="--manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta"  # 同一份清单跑在 RTL 上
+make -C sim/run-sim run ARGS="--manifest sw/tests/hybrid_frame/hybrid_frame.kmeta"  # 2D + shader 混合帧
 ```
 
-`--image` 直接给内核名(`clear` / `gouraud` / `matmul` / `anim`),测试台自己到
+`--image` 直接给内核名(`clear` / `gouraud` / `matmul` / `abs` / `anim`)或镜像路径,测试台自己到
 `sim/simulator/build/` 里找对应镜像,不必 `cd`、也不必写 `build/clear.bin`;
 `--kernel` 会按 `--image` 推断,反过来也成立,所以两个写一个就够。
 `--view`(SDL 窗口)/ `--ascii`(终端真彩色)/ `--ppm-dir DIR`(逐帧写 ppm)
-任选,`--no-verify` 跳过校验,`--fst FILE` 存波形;`make run ARGS="--help"` 列出全部
+任选,`--check/--no-check` 开关校验,`--fst FILE` 存波形;`make run ARGS="--help"` 列出全部
 选项。为什么参数不直接写在 `make run` 后面:GNU make 会先吃掉 `--image` 之类自己的
 选项(报 `unrecognized option`),所以统一走 `ARGS="..."`。
+
+模拟器与 RTL 两个前端共用同一套命令行、同一份 `.kmeta` 清单、同一套退出码
+(0 通过 / 1 用法·IO·命令/CP / 2 SM·引擎 / 3 校验不符),实现见
+[`sw/frontend/`](sw/frontend/README.md)。两边的每个选项都由
+`sw/frontend/tests/cli_matrix.py` 在真实二进制上跑一遍(`make check-cli`),
+新增选项必须同时加一条矩阵用例。
 
 ## 3. 目录结构
 
@@ -81,14 +92,14 @@ make -C sim/run-sim check     # 依次跑 clear / gouraud / matmul / anim 并与
 |---|---|
 | `docs/` | 四份权威手册:ISA / CMDS / GFX / SPEC;`HISTORY.md` 是设计决策与历史存档 |
 | `hw/rtl/core/` | SM 侧 RTL:取指、译码、执行、写回、访存(LSU)与 `core.sv` 顶层 |
-| `hw/rtl/cp/` | CP:命令译码、寄存器、AXI4-Lite 从口、CRC、21 态 FSM;`cp.md` 是设计说明 |
+| `hw/rtl/cp/` | CP:命令译码、寄存器、AXI4-Lite 从口、CRC、22 态 FSM;`cp.md` 是设计说明 |
 | `hw/rtl/mem/` | 指令/共享 SRAM、行读写 + 写合并、区域解码、AXI 仲裁、CP 访存适配、性能计数 |
 | `hw/rtl/fpu/` | FPU(译码、FMA、除法、格式转换、仲裁) |
-| `hw/rtl/gfx2d/` | 最小 2D 引擎:`SET_REG`/`FILL`/`BLIT`/`DRAW`/`FLUSH`、ARGB8888/RGB565、字节 strobe、8×32B ROP、AXI4 读/写;`gfx2d` 是 AXI 第 4 master |
+| `hw/rtl/gfx2d/` | 最小 2D 引擎:`SET_REG`/`FILL`/`BLIT`/`DRAW`/`FLUSH`、ARGB8888/RGB565、字节 strobe、8×32B ROP、AXI4 读/写;`gfx2d` 走独立 64-bit AXI 通道 |
 | `sim/simulator/` | C++ 全系统模拟器:参考模型(`src/`、`shader/`、`2D-engine/`、`3D-engine/`)、内核校验、demo、调试器 |
 | `sim/run-sim/` | RTL 全系统仿真:Verilator 测试台把 CP + 2×SM + 2D 引擎 + 内存子系统连起来跑 `sw/kernels/*.S` |
 | `sw/` | 汇编器 `assembly.py`、sg 语言编译器 `compiler.py`、内核 `kernels/*.S`、demo `demo/`、语言手册 `grammer.md` |
-| `tb/` | cocotb 测试平台:25 个 DUT 配置、170 个用例;默认 `make test` 跑 12 个关键 DUT,`make test-all` 跑全部;`README.md` 是测试指南 |
+| `tb/` | cocotb 测试平台:27 个 DUT 配置、218 个用例;默认 `make test` 跑 12 个关键 DUT,`make test-all` 跑全部;`README.md` 是测试指南 |
 
 ## 4. 文档地图
 
@@ -109,11 +120,11 @@ make -C sim/run-sim check     # 依次跑 clear / gouraud / matmul / anim 并与
 **已实现并验证**
 
 - 指令集与着色器核:`fetch` / `simt_stack` / `instr_mem` / `decode` / `exu` / `lsu` / `core` 全部实现并有 cocotb 覆盖;四个内核在参考模型上全部跑通(clear / gouraud / matmul / abs)。
-- RTL 全系统:`sim/run-sim/` 里 CP + 2×SM + 内存子系统 + 2D 引擎 + DDR 连起来,`clear` / `gouraud` / `matmul` / `anim` 四个内核与参考模型**逐位一致**(1226 / 5706 / 115480 / 54636 拍);2D 作为 AXI 第 4 master。
+- RTL 全系统:`sim/run-sim/` 里 CP + 2×SM + 内存子系统 + 2D 引擎 + DDR 连起来,`clear` / `gouraud` / `matmul` / `abs` / `anim` 五个内核与参考模型**逐位一致**(1862 / 5712 / 115486 / 1050 / 54642 拍),`sw/tests/gfx2d_ops/` 与 `sw/tests/hybrid_frame/`(2D + shader 混合帧)的清单用例在两个后端逐字一致;2D 走独立 64-bit AXI 通道（CP/SM 仍为 32-bit 3 主 arbiter，双口共享 DDR）。
 - FPU:5 个 DUT、30 个用例,Finite/NaN/Subnormal/五种舍入模式全覆盖;C++ 参考模型 `make test` 全绿(95 项)。
-- CP:全部命令、MMIO 寄存器、错误码与复位语义实现;15 个 cocotb 用例覆盖正例与错误路径,`--werror` 零 lint 警告。
-- 内存子系统:共享内存(bank 并行 + 冲突计费)、合并器、写合并缓冲、行读写、区域解码、4 主 AXI 仲裁(CP/SM0/SM1/2D)、性能计数器都有独立用例。
-- 2D 引擎:填充 / 位块传送 / 三角形光栅化 / 混合,与 Python 参考模型逐像素对拍;`car` demo 两种画法逐位可比。**RTL 最小版**已实现 `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`(ARGB8888 整字、RGB565 半字 strobe、scissor 裁剪、`2D_STATUS`/`2D_ERROR`)，并作为 `axi_arb` 第 4 master 接入 SoC;`2D_BLIT` 已实现 v1(源 AXI 读通路、ARGB↔RGB565 转换、翻转、颜色键、非紧凑 stride、scissor),FILL/BLIT 支持目标读 + `BLEND_MODE` 0/1/2;25 个 `gfx2d` 用例 + 3 个 `soc_2d` CP→2D smoke 覆盖引擎本体、端到端 FILL/BLIT/DRAW;DRAW 用 s32.16 边方程 + top-left + bbox,颜色按重心插值;BLIT 源/目标重叠直接 `BAD_PARAM`,AXI 读/写错误映射 `BUS_ERROR(7)`。
+- CP:全部命令、MMIO 寄存器、错误码与复位语义实现;24 个 cocotb 用例覆盖同步/异步 2D、协议正例与错误路径,`--werror` 零 lint 警告。
+- 内存子系统:共享内存(bank 并行 + 冲突计费)、合并器、写合并缓冲、行读写、区域解码、3 主 AXI 仲裁(CP/SM0/SM1) + 2D 独立 64-bit 双口通道、性能计数器都有独立用例。
+- 2D 引擎:填充 / 位块传送 / 三角形光栅化 / 混合,与 Python 参考模型逐像素对拍;`sw/tests/gfx2d_ops/` 用清单描述 SET_REG/FILL/BLIT(COLKEY/FLIP)/scissor/FLUSH 并由黄金图逐字校验。**RTL 最小版**已实现 `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`(ARGB8888 整字、RGB565 半字 strobe、scissor 裁剪、`2D_STATUS`/`2D_ERROR`)，并作为独立 64-bit AXI master 接入 SoC;`2D_BLIT` 已实现 v1(源 AXI 读通路、ARGB↔RGB565 转换、翻转、颜色键、非紧凑 stride、scissor),FILL/BLIT 支持目标读 + `BLEND_MODE` 0/1/2;33 个 `gfx2d` + 33 个 `gfx2d64` + 3 个 `soc_2d` CP→2D smoke 覆盖引擎本体、端到端 FILL/BLIT/DRAW;DRAW 用 s32.16 边方程 + top-left + bbox,颜色按重心插值;BLIT 源/目标重叠直接 `BAD_PARAM`,AXI 读/写错误映射 `BUS_ERROR(7)`。
 - 3D 引擎(模型):透视除法/视口/背面剔除/深度/透视校正;FP32 确定性插值,C++ 与 Python 两个模型逐像素、逐深度值对拍;`cube`/`pyramid`/`blocks`/`split` demo 全覆盖;RTL 未实现。
 
 **已知限制**(详细后果见 [ISA §10](docs/ISA.md#10-已知限制与扩展路线))

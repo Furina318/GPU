@@ -4,10 +4,12 @@ DUT 是 `tb/harness/rtl/gfx2d_wrap.sv`:gfx2d + axi_ram_model。用例只从
 CP 风格命令口发 SET_REG/FILL/FLUSH, 然后经 host 旁路检查帧缓冲内容。
 """
 
+import random
 import struct
 
 import cocotb
 from cocotb.clock import Clock
+from cocotb.utils import get_sim_time
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
 
 from harness.lib.tb import Scoreboard
@@ -65,6 +67,8 @@ async def fresh(dut):
     dut.err_clr.value = 0
     dut.fb_base.value = FB_BASE
     dut.hold_aw.value = 0
+    dut.inject_r_err.value = 0
+    dut.inject_b_err.value = 0
     dut.host_we.value = 0
     dut.host_addr.value = 0
     dut.host_wdata.value = 0
@@ -449,6 +453,25 @@ async def test_blit_flip_xy(dut):
 
 
 @cocotb.test()
+async def test_blit_flip_y_line_path(dut):
+    """VFlip 走整行快路径：16x2 红/蓝行上下交换。"""
+    sb = Scoreboard("blit_flip_y_line")
+    await fresh(dut)
+    await set_fb(dut, 16, 2, 0, base=FB7)
+    src = SRC_BASE + 0x1000
+    for i in range(16):
+        await host_write(dut, src + 4 * i, 0xFFFF0000)
+    for i in range(16):
+        await host_write(dut, src + 64 + 4 * i, 0xFF0000FF)
+    err = await blit(dut, src, FB7, 0, 0, 16, 2, flags=0x4)
+    sb.check(err, 0, "err")
+    for i in range(16):
+        sb.check(await host_read(dut, FB7 + 4 * i), 0xFF0000FF, f"row0 word{i}")
+    for i in range(16):
+        sb.check(await host_read(dut, FB7 + 64 + 4 * i), 0xFFFF0000, f"row1 word{i}")
+    sb.report()
+
+@cocotb.test()
 async def test_blit_colkey(dut):
     """BLIT 颜色键: 命中像素不写目标, 其余照常。"""
     await fresh(dut)
@@ -614,14 +637,14 @@ async def test_draw_errors(dut):
 
 
 @cocotb.test()
-async def test_draw_car_highlight(dut):
-    """car 高光四边形: 6 顶点、常量色、SRC_OVER、目标读。"""
+async def test_draw_highlight_quad(dut):
+    """高光四边形: 6 顶点、常量色、SRC_OVER、目标读。"""
     await fresh(dut)
-    sb = Scoreboard("draw_car_highlight")
+    sb = Scoreboard("draw_highlight_quad")
     await set_fb(dut, 32, 16, 0, base=FB8, blend=1)
     assert await fill(dut, FB8, 0xFF000000, 0, 0, 32, 16) == 0
 
-    # car_vtx.S 的几何: W=10,H=5,shear=0.5,car_x=3,car_y=3
+    # 几何: W=10,H=5,shear=0.5,原点(3,3) —— 覆盖一座斜平行四边形
     w, h, shear, cx, cy = 10.0, 5.0, 0.5, 3.0, 3.0
     col = (1.0, 1.0, 1.0, 200.0 / 255.0)
     pts = [(0.0, 0.0), (w, 0.0), (0.0, h),
@@ -672,4 +695,186 @@ async def test_draw_gradient_triangle(dut):
         gv = (got >> shift) & 0xFF
         ev = (exp >> shift) & 0xFF
         sb.check(abs(gv - ev) <= 3, True, f"{name}: got {gv} expected {ev}±3")
+    sb.report()
+
+
+@cocotb.test()
+async def test_reserved_opcodes(dut):
+    """0x15..0x17 保留 opcode: 收完 payload 后统一 BAD_PARAM。"""
+    await fresh(dut)
+    sb = Scoreboard("reserved_opcodes")
+    await set_fb(dut, 8, 8, 0, base=FB8)
+    for op in (0x15, 0x16, 0x17):
+        await send_cmd(dut, op, [0, 0])
+        sb.check_int(await wait_done(dut), ERR_BAD_PARAM, f"opcode 0x{op:02x}")
+        await clear_error(dut)
+    sb.report()
+
+
+@cocotb.test()
+async def test_axi_bus_errors(dut):
+    """AXI 读/写响应错误映射到 BUS_ERROR, 且不写半截数据。"""
+    await fresh(dut)
+    sb = Scoreboard("axi_bus_errors")
+    await set_fb(dut, 8, 8, 0, base=FB8)
+    for i in range(4):
+        await host_write(dut, SRC_BASE + 4 * i, 0x11111111 * (i + 1))
+
+    dut.inject_r_err.value = 1
+    sb.check_int(await blit(dut, SRC_BASE, FB8, 0, 0, 2, 2), ERR_BUS_ERROR,
+                 "read bus error")
+    dut.inject_r_err.value = 0
+    await clear_error(dut)
+
+    dut.inject_b_err.value = 1
+    await RisingEdge(dut.clk)
+    sb.check_int(await fill(dut, FB8, 0x12345678, 0, 0, 1, 1), ERR_BUS_ERROR,
+                 "write bus error")
+    dut.inject_b_err.value = 0
+    sb.report()
+
+
+@cocotb.test()
+async def test_fill_random_scissor(dut):
+    """随机 FILL + scissor 与逐像素模型对拍。"""
+    await fresh(dut)
+    sb = Scoreboard("fill_random_scissor")
+    rng = random.Random(0x2D2D)
+    for case in range(8):
+        for i in range(64):
+            await host_write(dut, FB8 + 4 * i, 0)
+        x = rng.randrange(8)
+        y = rng.randrange(8)
+        w = rng.randrange(1, 9 - x)
+        h = rng.randrange(1, 9 - y)
+        sx = rng.randrange(8)
+        sy = rng.randrange(8)
+        sw = rng.randrange(1, 9 - sx)
+        sh = rng.randrange(1, 9 - sy)
+        color = rng.getrandbits(32)
+        await set_fb(dut, 8, 8, 0, sx=sx, sy=sy, sw=sw, sh=sh, base=FB8)
+        dst = FB8 + y * 8 * 4 + x * 4
+        sb.check_int(await fill(dut, dst, color, x, y, w, h), ERR_NONE,
+                     f"case {case} fill error")
+        for py in range(8):
+            for px in range(8):
+                inside = (x <= px < x + w and y <= py < y + h and
+                          sx <= px < sx + sw and sy <= py < sy + sh)
+                exp = color if inside else 0
+                got = await host_read(dut, FB8 + (py * 8 + px) * 4)
+                sb.check_int(got, exp, f"case {case} pixel ({px},{py})")
+    sb.report()
+
+
+@cocotb.test()
+async def test_draw_shared_edge_top_left(dut):
+    """共享对角线: top-left 规则保证每个像素只着色一次。"""
+    await fresh(dut)
+    sb = Scoreboard("draw_shared_edge")
+    await set_fb(dut, 8, 8, 0, base=FB8, blend=1)
+    assert await fill(dut, FB8, 0xFF000000, 0, 0, 8, 8) == 0
+    col = (1.0, 1.0, 1.0, 128.0 / 255.0)
+    verts = [
+        (0.0, 0.0, *col), (8.0, 0.0, *col), (0.0, 8.0, *col),
+        (8.0, 0.0, *col), (8.0, 8.0, *col), (0.0, 8.0, *col),
+    ]
+    await write_vertices(dut, VTX_BASE, verts)
+    sb.check_int(await draw(dut, VTX_BASE, 6), ERR_NONE, "draw error")
+    # 两个三角形拼成 8x8 方块; 共享边像素只允许混合一次。
+    for py in range(8):
+        for px in range(8):
+            got = await host_read(dut, FB8 + (py * 8 + px) * 4)
+            sb.check_int(got, 0xBF808080, f"pixel ({px},{py})")
+    sb.report()
+
+
+@cocotb.test()
+async def test_perf_2d(dut):
+    """记录 32x32 FILL/BLIT 与 16x16 DRAW 的周期数(P5 基线)。"""
+    await fresh(dut)
+    sb = Scoreboard("perf_2d")
+
+    await set_fb(dut, 32, 32, 0, base=FB8)
+    t0 = get_sim_time("ns")
+    sb.check_int(await fill(dut, FB8, 0x11223344, 0, 0, 32, 32), ERR_NONE,
+                 "fill error")
+    t1 = get_sim_time("ns")
+    fill_cycles = (t1 - t0) // 10
+    dut._log.info("PERF fill 32x32: %d cycles", fill_cycles)
+    sb.check(fill_cycles <= 2000, True, f"fill cycles {fill_cycles} <= 2000")
+
+    await set_fb(dut, 64, 48, 0, base=FB8)
+    t0 = get_sim_time("ns")
+    sb.check_int(await fill(dut, FB8 + 0xC00, 0xFF101820, 0, 12, 64, 36),
+                 ERR_NONE, "fill 64x36 error")
+    t1 = get_sim_time("ns")
+    fill64_cycles = (t1 - t0) // 10
+    dut._log.info("PERF fill 64x36: %d cycles", fill64_cycles)
+    sb.check(fill64_cycles <= 4000, True, f"fill64 cycles {fill64_cycles} <= 4000")
+
+    for i in range(1024):
+        await host_write(dut, SRC_BASE + 4 * i, 0x55667788)
+    t0 = get_sim_time("ns")
+    sb.check_int(await blit(dut, SRC_BASE, FB8, 0, 0, 32, 32), ERR_NONE,
+                 "blit error")
+    t1 = get_sim_time("ns")
+    blit_cycles = (t1 - t0) // 10
+    dut._log.info("PERF blit 32x32: %d cycles", blit_cycles)
+    sb.check(blit_cycles <= 2500, True, f"blit cycles {blit_cycles} <= 2500")
+
+    verts = [(0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+             (16.0, 0.0, 1.0, 1.0, 1.0, 1.0),
+             (0.0, 16.0, 1.0, 1.0, 1.0, 1.0)]
+    await write_vertices(dut, VTX_BASE, verts)
+    t0 = get_sim_time("ns")
+    sb.check_int(await draw(dut, VTX_BASE, 3), ERR_NONE, "draw error")
+    t1 = get_sim_time("ns")
+    draw_cycles = (t1 - t0) // 10
+    dut._log.info("PERF draw 16x16: %d cycles", draw_cycles)
+    sb.check(draw_cycles <= 900, True, f"draw cycles {draw_cycles} <= 900")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_flip_x_multiline(dut):
+    """8x8 FLIP_X 跨行: 每行独立镜像。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_flip_x_multi")
+    await set_fb(dut, 8, 8, 0, base=FB8)
+    src = SRC_BASE + 0x800
+    vals = {}
+    for y in range(8):
+        for x in range(8):
+            v = 0x01000000 | (y << 8) | x
+            vals[(x, y)] = v
+            await host_write(dut, src + 4 * (y * 8 + x), v)
+    sb.check_int(await blit(dut, src, FB8, 0, 0, 8, 8, flags=0x2),
+                 ERR_NONE, "blit error")
+    for y in range(8):
+        for x in range(8):
+            got = await host_read(dut, FB8 + 4 * (y * 8 + x))
+            sb.check_int(got, vals[(7 - x, y)], f"({x},{y})")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_flip_x_unaligned_dst(dut):
+    """8x8 FLIP_X, 目标行起点非 32B 对齐: 每行跨两个 ROP 行。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_flip_x_unaligned")
+    await set_fb(dut, 16, 16, 0, base=FB8)
+    src = SRC_BASE + 0xA00
+    vals = {}
+    for y in range(8):
+        for x in range(8):
+            v = 0x02000000 | (y << 8) | x
+            vals[(x, y)] = v
+            await host_write(dut, src + 4 * (y * 8 + x), v)
+    dst = FB8 + 8
+    sb.check_int(await blit(dut, src, dst, 2, 0, 8, 8, flags=0x2),
+                 ERR_NONE, "blit error")
+    for y in range(8):
+        for x in range(8):
+            got = await host_read(dut, dst + 4 * (y * 16 + x))
+            sb.check_int(got, vals[(7 - x, y)], f"({x},{y})")
     sb.report()

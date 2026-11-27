@@ -10,7 +10,7 @@
 //  `sim/run-sim/` 的全系统仿真当 DDR 用。
 //
 //  只实现本仓库用到的子集:
-//    · INCR burst, awsize/arsize 固定 4B(`2'b010`),len 0..255;
+//    · INCR burst, DATA_W=32 时 awsize/arsize=4B, DATA_W=64 时为 8B;len 0..255;
 //    · 从机永远 ready(awready/wready/arready 恒 1),响应不插气泡;
 //    · 写:W 拍按 `wstrb` 逐字节落盘,最后一拍后拉 bvalid 直到 bready;
 //    · 读:AR 被接受后逐拍给 rvalid,`rlast` 在最后一拍置起。
@@ -20,7 +20,8 @@
 // 地址只在字粒度上有意义: 低 2 位(字节偏移)被 burst 的逐拍 4B 步进取代,
 // 高 7 位超出 `DEPTH_WORDS` 的寻址范围 —— 这两段地址位有意不参与译码。
 module axi_ram_model #(
-    parameter int DEPTH_WORDS = 1 << 16,   // 默认 256KB
+    parameter int DATA_W      = 32,        // 32 或 64;DEPTH_WORDS 以 DATA_W 为单位
+    parameter int DEPTH_WORDS = 1 << 16,   // 默认 256KB(32-bit)
     parameter     INIT_FILE   = ""         // 非空则 $readmemh 预载
 ) (
     input  wire         clk        ,
@@ -32,7 +33,7 @@ module axi_ram_model #(
     input  wire [31:0]  m_araddr   ,
     input  wire [7:0]   m_arlen    ,
     output wire         m_rvalid   ,
-    output wire [31:0]  m_rdata    ,
+    output wire [DATA_W-1:0] m_rdata,
     output wire [1:0]   m_rresp    ,
     output wire         m_rlast    ,
     input  wire         m_rready   ,
@@ -44,8 +45,8 @@ module axi_ram_model #(
     input  wire [7:0]   m_awlen    ,
     input  wire         m_wvalid   ,
     output wire         m_wready   ,
-    input  wire [31:0]  m_wdata    ,
-    input  wire [3:0]   m_wstrb    ,
+    input  wire [DATA_W-1:0] m_wdata,
+    input  wire [DATA_W/8-1:0] m_wstrb,
     input  wire         m_wlast    ,
     output wire         m_bvalid   ,
     output wire [1:0]   m_bresp    ,
@@ -64,17 +65,17 @@ module axi_ram_model #(
 );
 
     // ---------------- 存储体 ----------------
-    logic [31:0] mem [0:DEPTH_WORDS-1];
+    logic [DATA_W-1:0] mem [0:DEPTH_WORDS-1];
     integer      mi;
 
     initial begin
-        for (mi = 0; mi < DEPTH_WORDS; mi = mi + 1) mem[mi] = 32'h0;
+        for (mi = 0; mi < DEPTH_WORDS; mi = mi + 1) mem[mi] = '0;
         if (INIT_FILE != "") $readmemh(INIT_FILE, mem);
     end
 
     localparam int IDX_W = $clog2(DEPTH_WORDS);
+    localparam int BYTE_W = $clog2(DATA_W/8);
 
-    assign host_rdata = mem[host_addr[IDX_W+1:2]];
 
     assign m_arready = 1'b1;
     assign m_awready = 1'b1;
@@ -87,7 +88,7 @@ module axi_ram_model #(
     logic [7:0]  rd_beat;
 
     assign m_rvalid = rd_act;
-    assign m_rdata  = mem[rd_addr[IDX_W+1:2] + {{(IDX_W-8){1'b0}}, rd_beat}];
+    assign m_rdata  = mem[rd_addr[IDX_W+BYTE_W-1:BYTE_W] + {{(IDX_W-8){1'b0}}, rd_beat}];
     assign m_rresp  = 2'b00;
     assign m_rlast  = (rd_beat == rd_len);
 
@@ -142,9 +143,9 @@ module axi_ram_model #(
                     stat_aw_cnt <= stat_aw_cnt + 32'd1;
                 end
             end else if (m_wvalid) begin
-                for (bi = 0; bi < 4; bi = bi + 1) begin
+                for (bi = 0; bi < DATA_W/8; bi = bi + 1) begin
                     if (m_wstrb[bi]) begin
-                        mem[wr_addr[IDX_W+1:2] + {{(IDX_W-8){1'b0}}, wr_beat}][8*bi +: 8] <= m_wdata[8*bi +: 8];
+                        mem[wr_addr[IDX_W+BYTE_W-1:BYTE_W] + {{(IDX_W-8){1'b0}}, wr_beat}][8*bi +: 8] <= m_wdata[8*bi +: 8];
                     end
                 end
                 if (m_wlast || (wr_beat == wr_len)) begin
@@ -156,10 +157,28 @@ module axi_ram_model #(
             end
             // B 响应:拉高后一直保持到 bready
             if (b_pend && m_bready) b_pend <= 1'b0;
-            // host 旁路写
-            if (host_we) mem[host_addr[IDX_W+1:2]] <= host_wdata;
         end
     end
 
+    generate
+        if (DATA_W == 64) begin : g_host64
+            assign host_rdata = host_addr[2]
+                              ? mem[host_addr[IDX_W+BYTE_W-1:BYTE_W]][63:32]
+                              : mem[host_addr[IDX_W+BYTE_W-1:BYTE_W]][31:0];
+            always_ff @(posedge clk) begin
+                if (host_we) begin
+                    if (host_addr[2])
+                        mem[host_addr[IDX_W+BYTE_W-1:BYTE_W]][63:32] <= host_wdata;
+                    else
+                        mem[host_addr[IDX_W+BYTE_W-1:BYTE_W]][31:0] <= host_wdata;
+                end
+            end
+        end else begin : g_host32
+            assign host_rdata = mem[host_addr[IDX_W+BYTE_W-1:BYTE_W]];
+            always_ff @(posedge clk) begin
+                if (host_we) mem[host_addr[IDX_W+BYTE_W-1:BYTE_W]] <= host_wdata;
+            end
+        end
+    endgenerate
 endmodule
 /* verilator lint_on UNUSEDSIGNAL */

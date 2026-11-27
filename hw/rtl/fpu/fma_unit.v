@@ -819,15 +819,13 @@ module fma_walloc_17bits(
     assign cout_group = c;
 endmodule
 
+/* verilator lint_off UNOPTFLAT */
 module fma_csa(
     input [2:0] in,
     output cout, s
 );
-    wire a,b,cin;
-    assign a = in[2];
-    assign b = in[1];
-    assign cin = in[0];
-    assign s = a ^ b ^ cin;
-    assign cout = a & b | b & cin | a & cin;
+    assign s = ^in;
+    assign cout = (in[2] & in[1]) | (in[1] & in[0]) | (in[0] & in[2]);
 endmodule
+/* verilator lint_on UNOPTFLAT */
 /* verilator lint_on UNUSEDSIGNAL */

@@ -1,0 +1,37 @@
+# 2D 引擎验证用例: 纯命令流(不加载内核), 两个后端跑同一份清单。
+# 覆盖: FILL 背景 / BLIT 颜色键抠图 / BLIT 水平翻转 / SCISSOR 裁剪 FILL / FLUSH。
+schema 1
+name   gfx2d_ops
+desc   2D 引擎: 背景填充 + 颜色键 BLIT + 翻转 BLIT + 剪裁填充
+
+view   fb_base=0x10000000 w=64 h=48
+
+# 8x8 ARGB 精灵: 洋红边框是颜色键, 内部左红右蓝, 中央一个白点
+mem    0x80000000 file=sprite.bin
+
+# 帧缓冲几何(必须最先配)
+cmd    setreg 0x00 64
+cmd    setreg 0x04 48
+cmd    setreg 0x08 256
+cmd    setreg 0x0C 0
+
+# 整屏背景
+cmd    fill 0x10000000 0xff101820 0x00000000 0x00300040
+
+# 颜色键 BLIT: 洋红被抠掉, 落在 (16,8)
+cmd    blit 0x80000000 0x10000840 32 0x00080008 0x00080008 1 0xffff00ff
+
+# 水平翻转 BLIT: 落在 (18,30), 左蓝右红
+cmd    blit 0x80000000 0x10001e48 32 0x001e0018 0x00080008 3 0xffff00ff
+
+# 剪裁窗口 (40,8)-(56,24), 整屏绿色 FILL 只写进窗口
+cmd    setreg 0x10 40
+cmd    setreg 0x14 8
+cmd    setreg 0x18 16
+cmd    setreg 0x1c 16
+cmd    fill 0x10000000 0xff20c060 0x00000000 0x00300040
+
+cmd    flush
+
+# 整帧比对(64x48x4B)
+check  0x10000000 words=3072 file=gfx2d_ops.golden

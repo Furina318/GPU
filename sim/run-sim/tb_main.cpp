@@ -18,6 +18,10 @@
 #include "verify/cases_builtin.h"  
 #include "driver/ring.h"           
 #include "api/gpu_api.h"           
+#include "frontend/cli.h"
+#include "frontend/image_path.h"
+#include "frontend/manifest.h"
+#include "frontend/runner.h"
 
 #include <chrono>
 #include <cmath>
@@ -25,7 +29,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/stat.h>
 #include <string>
+#include <map>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -248,6 +254,8 @@ static int flush_and_wait(gpu::api::Gpu& gpu, uint64_t max_cycles, const char* w
                  ram_read(0x1000'0000), ram_read(0x1000'0004),
                  ram_read(0x1000'0008), ram_read(0x1000'000c),
                  ram_read(0x0000'0000), ram_read(0x0000'0004));
+    if (e == 0 && r != 0)
+        std::fprintf(stderr, "  (等待预算耗尽, 等效 CP TIMEOUT: 内核没在 --max-cycles 内跑完)\n");
     std::fprintf(stderr, "  CONST: %08x %08x %08x %08x\n",
                  ram_read(0x0200'0000), ram_read(0x0200'0004),
                  ram_read(0x0200'0008), ram_read(0x0200'000c));
@@ -256,7 +264,7 @@ static int flush_and_wait(gpu::api::Gpu& gpu, uint64_t max_cycles, const char* w
                      ram_read(0x0100'0000 + o + 0), ram_read(0x0100'0000 + o + 4),
                      ram_read(0x0100'0000 + o + 8), ram_read(0x0100'0000 + o + 12));
     }
-    return 3;
+    return (e == 3) ? 2 : 1;   // ENGINE_FAULT=3 归"引擎架构", 其余是命令/CP
 }
 
 static std::vector<uint32_t> parse_list(const char* s)
@@ -390,9 +398,24 @@ static void print_ascii(const std::vector<uint32_t>& px, uint32_t w, uint32_t h,
     std::fflush(stdout);
 }
 
+static void ensure_dir(const std::string& dir)
+{
+    if (dir.empty()) return;
+    std::string cur;
+    for (size_t i = 0; i <= dir.size(); ++i) {
+        if (i == dir.size() || dir[i] == '/') {
+            if (!cur.empty() && cur != "." && cur != "..") ::mkdir(cur.c_str(), 0777);
+            if (i < dir.size()) cur.push_back('/');
+        } else {
+            cur.push_back(dir[i]);
+        }
+    }
+}
+
 static void write_ppm(const std::string& dir, uint32_t idx,
                       const std::vector<uint32_t>& px, uint32_t w, uint32_t h)
 {
+    ensure_dir(dir);
     char name[512];
     std::snprintf(name, sizeof(name), "%s/frame_%04u.ppm", dir.c_str(), idx);
     FILE* g = std::fopen(name, "wb");
@@ -446,7 +469,7 @@ static std::string resolve_image(const std::string& want, std::vector<std::strin
     if (!ex.empty()) dirs.push_back(ex + "/../../simulator/build");
     dirs.push_back("sim/simulator/build");                    // 站在仓库根目录时
     // 顺序: 先 <名字>.bin 再裸名字 —— sim/simulator/build/ 里还有同名的
-    // 可执行程序(anim/car/...), 裸名字会先撞上它们(ELF 头当镜像头用)。
+    // 可执行程序(anim/cube/...), 裸名字会先撞上它们(ELF 头当镜像头用)。
     for (const std::string& d : dirs) {
         std::string prefix = d.empty() ? std::string() : d + "/";
         for (const char* ext : {".bin", ""}) {
@@ -475,99 +498,157 @@ static std::string base_name(std::string path)
 
 static void usage(const char* prog)
 {
-    std::printf(
-        "用法: %s [选项]\n"
-        "\n"
-        "  --image FILE    内核镜像(默认 build/anim.bin; 路径相对 sim/simulator)\n"
-        "  --kernel NAME   预设 clear|gouraud|matmul|anim(none = 不预设)。给了它就用\n"
-        "                  build/NAME.bin 当镜像; 省略时按镜像名推断\n"
-        "  --warps N       启动几个 warp(1..8, 默认 4; >4 时两个 SM 各 4 个)\n"
-        "  --w/--h N       画面尺寸(动画默认 32x32, 其它内核默认 warps*8 x 1)\n"
-        "  --box N         anim 菱形块边长(默认 6)\n"
-        "  --frames N      跑多少帧(默认: 有显示时 0 = 一直跑, 否则 1)\n"
-        "  --fps N         限速(默认 30; 0 = 不限速)\n"
-        "  --view          SDL2 窗口(需要 SDL2)\n"
-        "  --ascii         终端真彩色(不需要图形环境; 可用 --ascii-cols/--ascii-rows 降采样)\n"
-        "  --ppm-dir DIR   每帧写 DIR/frame_0000.ppm\n"
-        "  --scale N       SDL 窗口放大倍数(默认 6; 画面很扁时自动放大到至少 64 像素高)\n"
-        "  --vsync         让 SDL 跟显示器刷新同步(默认不跟, 由 --fps 限速)\n"
-        "  --no-verify     不做参考模型校验\n"
-        "  --fst FILE      导出 FST 波形(需要建模型时带 --trace-fst)\n"
-        "  --vcd FILE      导出 VCD 波形(需要建模型时带 --trace)\n"
-        "  --cycles N      单条命令的超时拍数(默认 5000000)\n"
-        "  --fb-base ADDR  显示/读回用的缓冲基址(默认 0x10000000)\n"
-        "  --dump FILE     把读回的画面按原始 32 位字写文件\n"
-        "  --params a,b,c  覆盖常量区(逗号分隔, 支持 0x..; 按字下标排)\n"
-        "  --trace         逐拍打印 CP / SM 的状态变化\n"
-        "  --help          这份说明\n",
-        prog);
+    fe::print_help(stdout, prog, fe::kRtl, " [IMAGE|NAME] [--manifest FILE]");
 }
+
+// 清单模式(rtl 侧): 控制流在 sw/frontend/runner.h, 这里只把 5 个原语接到 RTL 端口上
+struct RtlManifestBackend final : fe::Backend {
+    RtlPort&        port;
+    gpu::api::Gpu&  gpu;
+    RtlManifestBackend(RtlPort& p, gpu::api::Gpu& g) : port(p), gpu(g) {}
+    const char* name() const override { return "rtl"; }
+    void begin() override { gpu.rewind(); }
+    void poke(uint32_t a, uint32_t w) override { port.poke(a, w); }
+    uint32_t peek(uint32_t a) override { return port.peek(a); }
+    void set_view(const fe::View& v) override {
+        if (v.has) port.mmio_write(gpu::driver::kRegFbBase, v.fb_base);
+    }
+    bool submit_2d(uint8_t op, const std::vector<uint32_t>& args, uint8_t flags, std::string* err) override {
+        if (!gpu.push(gpu::cmd::two_d(op, args, gpu::cmd::SEM_NONE, gpu::cmd::SEM_NONE, flags))) { *err = gpu.error(); return false; }
+        return true;
+    }
+    bool kernel_image(const fe::KernelCall& k, const std::string& path, std::string* err) override
+    {
+        if (!gpu.load_kernel(path, gpu::cmd::IMG_BASE, 0x3, 20'000'000)) {
+            *err = gpu.error().empty() ? std::string("LOAD_KERNEL 失败") : gpu.error();
+            return false;
+        }
+        uint32_t maxoff = 0;
+        for (const auto& kv : k.params) maxoff = std::max(maxoff, kv.first);
+        std::vector<uint32_t> pwords(size_t(maxoff / 4 + 1), 0);
+        for (const auto& kv : k.params) pwords[kv.first / 4] = kv.second;
+        const uint32_t flags = k.has_flags ? k.flags : gpu.image().flags;
+        if (!gpu.launch(pwords, gpu::cmd::SEM_NONE, gpu::cmd::SEM_NONE, int(k.warps), flags, 0)) {
+            *err = gpu.error();
+            return false;
+        }
+        return true;
+    }
+    bool run(uint64_t max_cycles, std::string* err) override {
+        const int rc = gpu.flush_and_wait(max_cycles);
+        if (rc) {
+            *err = "flush_and_wait rc=" + std::to_string(rc);
+            if (!gpu.error().empty()) *err += ": " + gpu.error();
+            return false;
+        }
+        return true;
+    }
+    uint64_t cycles() const override { return cyc; }
+};
 
 int main(int argc, char** argv)
 {
     // 行缓冲: 万一仿真崩了, 已经打印的进度不会丢(输出到管道时默认是全缓冲)
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    std::string image = "build/anim.bin";
-    std::string kernel, dump, ppm_dir, fst_path, vcd_path;
+
+    // ---- 0. 命令行: 契约与 sim/simulator 共用 sw/frontend/cli.h ----
+    fe::Parsed p;
+    std::string perr;
+    if (!fe::parse(argc, argv, fe::kRtl, &p, &perr)) {
+        std::fprintf(stderr, "%s\n", perr.c_str());
+        usage(argv[0]);
+        return 1;
+    }
+    if (p.has("help")) { usage(argv[0]); return 0; }
+
+    std::string image = "clear";           // 统一默认: clear(不再随前端不同而变)
+    std::string kernel, manifest, json_out, dump, fb_out, ppm_dir, fst_path, vcd_path;
+    std::vector<std::string> dump_specs;
     bool image_given = false, kernel_given = false;
+    bool quiet = false, update_golden = false;
     uint32_t warps = 4, disp_w = 0, disp_h = 0, box = 6, fb_base = 0x1000'0000;
     uint32_t ascii_cols = 0, ascii_rows = 0;
     bool fb_base_given = false, w_given = false, h_given = false;
     int frames = -1, fps = 30, scale = 6;
     bool view = false, ascii = false, verify = true, vsync = false;
     uint64_t max_cycles = 5'000'000;
-    std::vector<uint32_t> params;
+    std::map<uint32_t, uint32_t> params;   // 字节偏移 -> 值
 
-    for (int i = 1; i < argc; i++) {
-        std::string a = argv[i];
-        auto nxt = [&]() { return (i + 1 < argc) ? argv[++i] : ""; };
-        auto num = [&]() { return uint32_t(std::strtoul(nxt(), nullptr, 0)); };
-        if (a == "--image") { image = nxt(); image_given = true; }
-        else if (a == "--kernel") { kernel = nxt(); kernel_given = true; }
-        else if (a == "--warps") warps = num();
-        else if (a == "--w") { disp_w = num(); w_given = true; }
-        else if (a == "--h") { disp_h = num(); h_given = true; }
-        else if (a == "--ascii-cols") ascii_cols = num();
-        else if (a == "--ascii-rows") ascii_rows = num();
-        else if (a == "--box") box = num();
-        else if (a == "--frames") frames = std::atoi(nxt());
-        else if (a == "--fps") fps = std::atoi(nxt());
-        else if (a == "--scale") scale = std::atoi(nxt());
-        else if (a == "--view") view = true;
-        else if (a == "--vsync") vsync = true;
-        else if (a == "--ascii") ascii = true;
-        else if (a == "--ppm-dir") ppm_dir = nxt();
-        else if (a == "--no-verify") verify = false;
-        else if (a == "--verify") verify = true;
-        else if (a == "--fst") fst_path = nxt();
-        else if (a == "--vcd") vcd_path = nxt();
-        else if (a == "--cycles") max_cycles = std::strtoull(nxt(), nullptr, 0);
-        else if (a == "--fb-base") { fb_base = num(); fb_base_given = true; }
-        else if (a == "--dump") dump = nxt();
-        else if (a == "--params") params = parse_list(nxt());
-        else if (a == "--trace") trace_on = true;
-        else if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
-        // 位置参数 = 内核名或镜像路径: `run_sim clear` 与 `run_sim --kernel clear` 等价
-        else if (!a.empty() && a[0] != '-') { image = a; image_given = true; }
-        else { std::fprintf(stderr, "未知选项 %s(试 --help)\n", a.c_str()); return 2; }
+    auto bad = [](const std::string& s) { std::fprintf(stderr, "%s\n", s.c_str()); return 1; };
+    auto num = [](const std::string& s, uint64_t* v) { bool ok = false; *v = fe::parse_u64(s, &ok); return ok; };
+    uint64_t v = 0;
+
+    if (!p.positional.empty()) {
+        if (p.positional.size() > 1) return bad("多余的参数: " + p.positional[1]);
+        image = p.positional[0];
+        image_given = true;
     }
-    if (warps < 1) warps = 1;
-    if (warps > 8) warps = 8;
+    if (p.has("image"))  { image = p.get("image"); image_given = true; }
+    if (p.has("kernel")) { kernel = p.get("kernel"); kernel_given = true; }
+    manifest      = p.get("manifest");
+    json_out      = p.get("json");
+    if (!json_out.empty() && manifest.empty())
+        return bad("--json 只在 --manifest 模式下有定义");
+    update_golden = p.has("update-golden");
+    quiet         = p.has("quiet");
+    if (p.has("warps")) {
+        if (!num(p.get("warps"), &v) || v < 1 || v > 8) return bad("--warps 需要 1..8");
+        warps = uint32_t(v);
+    }
+    if (p.has("w")) { if (!num(p.get("w"), &v) || !v) return bad("--w 需要正数"); disp_w = uint32_t(v); w_given = true; }
+    if (p.has("h")) { if (!num(p.get("h"), &v) || !v) return bad("--h 需要正数"); disp_h = uint32_t(v); h_given = true; }
+    if (p.has("fb")) {
+        const std::string s = p.get("fb");
+        const size_t x = s.find('x');
+        uint64_t w = 0, h = 0;
+        if (x == std::string::npos || !num(s.substr(0, x), &w) || !num(s.substr(x + 1), &h) || !w || !h)
+            return bad("--fb 需要 WxH: " + s);
+        disp_w = uint32_t(w); disp_h = uint32_t(h);
+        w_given = h_given = true;
+    }
+    if (p.has("frames")) frames = std::atoi(p.get("frames").c_str());
+    if (p.has("fps"))    fps = std::atoi(p.get("fps").c_str());
+    if (p.has("scale"))  scale = std::atoi(p.get("scale").c_str());
+    if (p.has("box")) { if (!num(p.get("box"), &v)) return bad("--box 需要数字"); box = uint32_t(v); }
+    if (p.has("ascii-cols")) { if (!num(p.get("ascii-cols"), &v)) return bad("--ascii-cols 需要数字"); ascii_cols = uint32_t(v); }
+    if (p.has("ascii-rows")) { if (!num(p.get("ascii-rows"), &v)) return bad("--ascii-rows 需要数字"); ascii_rows = uint32_t(v); }
+    view  = p.has("view");
+    ascii = p.has("ascii");
+    vsync = p.has("vsync");
+    if (p.has("ppm-dir")) ppm_dir = p.get("ppm-dir");
+    if (p.has("fst"))     fst_path = p.get("fst");
+    if (p.has("vcd"))     vcd_path = p.get("vcd");
+    verify = !p.has("no-check");
+    if (p.has("max-cycles")) {
+        if (!num(p.get("max-cycles"), &v) || !v) return bad("--max-cycles 需要 >=1");
+        max_cycles = v;
+    }
+    if (p.has("fb-base")) {
+        if (!num(p.get("fb-base"), &v)) return bad("--fb-base 需要地址");
+        fb_base = uint32_t(v);
+        fb_base_given = true;
+    }
+    if (p.has("fb-out")) fb_out = p.get("fb-out");
+    dump_specs = p.all("dump");
+    {
+        std::string perr;
+        if (!fe::collect_params(p, &params, &perr)) return bad(perr);
+    }
+
+    trace_on = p.has("trace");
+
     const uint32_t lanes = warps * LANES_PER_WARP;      // 本配置总共多少 lane
 
-    // 镜像与内核两边互相推断: 只给 --kernel clear 就自动用 build/clear.bin,
-    // 只给 --image clear.bin 就自动用 clear 的预设。两边都给了还打架就提醒一句
-    // —— 预设的常量布局 / 期望值是按内核写死的, 拿 anim 的镜像跑 clear 的预设
-    // 只会得到一堆看起来像硬件故障的错。
-    if (kernel.empty()) kernel = base_name(image);
-    if (!image_given && kernel_given && kernel != "none") image = kernel;   // --image 由内核名解析
-    if (base_name(image) != kernel && kernel != "none") {
-        std::fprintf(stderr,
-                     "注意: 镜像 %s 与内核预设 %s 不是同一个程序; 预设的常量布局/期望值"
-                     "是按 %s 写的, 结果大概对不上。想跑 %s 就去掉 --image(%s 会自动用 "
-                     "build/%s.bin), 或者用 make %s。\n",
-                     image.c_str(), kernel.c_str(), kernel.c_str(), kernel.c_str(),
-                     kernel.c_str(), kernel.c_str(), kernel.c_str());
+    // 镜像与内核两边互相推断(清单模式不需要镜像, 跳过)
+    if (manifest.empty()) {
+        if (kernel.empty()) kernel = fe::base_name(image);
+        if (!image_given && kernel_given && kernel != "none") image = kernel;
+        if (fe::base_name(image) != kernel && kernel != "none") {
+            std::fprintf(stderr,
+                         "注意: 镜像 %s 与内核预设 %s 不是同一个程序; 预设的常量布局/期望值"
+                         "是按 %s 写的, 结果大概对不上。\n",
+                         image.c_str(), kernel.c_str(), kernel.c_str());
+        }
     }
 
     Verilated::commandArgs(argc, argv);
@@ -583,7 +664,7 @@ int main(int argc, char** argv)
 #else
     if (!fst_path.empty()) {
         std::fprintf(stderr, "--fst 需要建模型时带 --trace-fst(改完 Makefile 重新 make)\n");
-        return 6;
+        return 1;
     }
 #endif
 #if defined(RUNSIM_VCD)
@@ -596,11 +677,37 @@ int main(int argc, char** argv)
 #else
     if (!vcd_path.empty()) {
         std::fprintf(stderr, "--vcd 需要建模型时带 --trace(改完 Makefile 重新 make)\n");
-        return 6;
+        return 1;
     }
 #endif
 
     reset();
+
+    // ---- 清单模式: 与 sim/simulator 跑同一份 .kmeta ----
+    if (!manifest.empty()) {
+        fe::Manifest mf;
+        std::string merr;
+        if (!fe::parse_manifest(manifest, &mf, &merr)) {
+            std::fprintf(stderr, "%s\n", merr.c_str());
+            return 1;
+        }
+        gpu::api::Gpu gpu(g_port);
+        gpu.set_warps(warps);
+        RtlManifestBackend be(g_port, gpu);
+        fe::RunOptions ro;
+        ro.update_golden = update_golden;
+        ro.quiet         = quiet;
+        fe::RunResult res;
+        const int rc = fe::run_manifest(mf, be, ro, max_cycles, &res);
+        if (!res.error.empty()) std::fprintf(stderr, "%s\n", res.error.c_str());
+        if (!json_out.empty() && !fe::write_json(json_out, mf, "rtl", res))
+            std::fprintf(stderr, "写不了 JSON 报告 %s\n", json_out.c_str());
+        if (!fst_path.empty() || !vcd_path.empty())
+            std::fprintf(stderr, "提示: 清单模式的波形支持尚未接入(需要的话先跑内核模式)\n");
+        delete top;
+        return rc;
+    }
+
 
     // ---- 1. 镜像进 DDR ----
     std::vector<std::string> tried;
@@ -610,7 +717,7 @@ int main(int argc, char** argv)
             std::fprintf(stderr, "找不到镜像 %s。试过:\n", image.c_str());
             for (const std::string& t : tried) std::fprintf(stderr, "  %s\n", t.c_str());
             std::fprintf(stderr, "先编内核镜像: cd sim/simulator && make images\n");
-            return 2;
+            return 1;
         }
         image = resolved;
     }
@@ -620,7 +727,7 @@ int main(int argc, char** argv)
     const gpu::driver::ImageError ie = gpu::driver::load_image(g_port, IMG_BASE, image, &img);
     if (ie != gpu::driver::ImageError::kOk) {
         std::fprintf(stderr, "镜像 %s 不合法: %s\n", image.c_str(), gpu::driver::image_error_name(ie));
-        return 2;
+        return 1;
     }
     const uint32_t entry     = img.entry_off;
     // 镜像头 word3 = 标志位(uses_barrier / uses_shared / global_write)。LAUNCH 的 flags 必须
@@ -670,16 +777,15 @@ int main(int argc, char** argv)
         kernels::fill(*spec, env, vctx.params);
     }
     gpu::verify::init(kernel.c_str(), vctx);
-    if (!params.empty()) {                            // --params a,b,c 是字下标, 显式覆盖表值
-        for (size_t i = 0; i < params.size(); ++i) vctx.params[uint32_t(i) * 4] = params[i];
-    }
-    // ---- 4. 命令环: LOAD_KERNEL 先跑完, 之后的每一帧再追加 PARAMS/LAUNCH/WAIT ----    // ---- 4. 命令环: LOAD_KERNEL 先跑完, 之后的每一帧再追加 PARAMS/LAUNCH/WAIT ----
+    // 显式覆盖: --param 按字节偏移, --params 的旧写法按字下标依次给值(解析时已折算成偏移)
+    for (const auto& kv : params) vctx.params[kv.first] = kv.second;
+    // ---- 4. 命令环: LOAD_KERNEL 先跑完, 之后的每一帧再追加 PARAMS/LAUNCH/WAIT ----
     gpu::api::Gpu gpu(g_port);
     const uint64_t cyc_load0 = cyc;
     if (!gpu.load_kernel(image, IMG_BASE, 0x3, max_cycles)) {
         std::fprintf(stderr, "LOAD_KERNEL 失败: %s\n", gpu.error().c_str());
         gpu.dump(stderr);
-        return 3;
+        return 1;
     }
     std::printf("LOAD_KERNEL 完成: %llu 周期(%u 字, %.2f 拍/字)\n",
                 (unsigned long long)(cyc - cyc_load0), img.size_bytes / 4,
@@ -687,12 +793,12 @@ int main(int argc, char** argv)
 
 #if defined(RUNSIM_HAVE_SDL)
     Viewer viewer;
-    if (view && !viewer.init(int(disp_w), int(disp_h), scale > 0 ? scale : 6, vsync)) return 7;
+    if (view && !viewer.init(int(disp_w), int(disp_h), scale > 0 ? scale : 6, vsync)) return 1;
 #else
     if (view) {
         std::fprintf(stderr, "--view 需要 SDL2(编译时未找到), 请装 libsdl2-dev 后重新 make;"
                              " 没有图形环境时用 --ascii 或 --ppm-dir\n");
-        return 7;
+        return 1;
     }
 #endif
 
@@ -724,7 +830,15 @@ int main(int argc, char** argv)
         gpu.rewind();
         gpu.launch(P, /*signal_id=*/0, /*wait_id=*/gpu::cmd::SEM_NONE, warps, img_flags);
         gpu.wait_sem(SEM_BASE, frame + 1);
-        if (int rc = flush_and_wait(gpu, max_cycles, kernel == "anim" ? "anim 帧" : "内核")) return rc;
+        if (int rc = flush_and_wait(gpu, max_cycles, (kernel == "anim") ? "动画帧" : "内核")) return rc;
+        {
+            uint32_t cp_err = 0;
+            axil_read(0x04, &cp_err);
+            if (cp_err) {
+                std::fprintf(stderr, "CP 错误: CP_ERROR=%u(帧 %u), 见上面的周期/寄存器诊断\n", cp_err, frame);
+                return (cp_err == 3) ? 2 : 1;   // ENGINE_FAULT=3 归"引擎架构", 其余是命令/CP
+            }
+        }
 
         for (uint32_t i = 0; i < disp_w * disp_h; ++i) fb[i] = ram_read(fb_base + 4 * i);
         ++n_frames;
@@ -783,13 +897,46 @@ int main(int argc, char** argv)
                     unsigned(top->ctr_cc_stream));
     }
 
-    if (!dump.empty()) {
-        FILE* g = std::fopen(dump.c_str(), "wb");
-        if (g) {
-            std::fwrite(fb.data(), 4, fb.size(), g);
+    if (!fb_out.empty()) {
+        FILE* g = std::fopen(fb_out.c_str(), "wb");
+        if (!g) std::fprintf(stderr, "写不了 %s\n", fb_out.c_str());
+        else {
+            std::fprintf(g, "P6\n%u %u\n255\n", disp_w, disp_h);
+            for (uint32_t i = 0; i < disp_w * disp_h; ++i) {
+                const unsigned char rgb[3] = { (unsigned char)((fb[i] >> 16) & 0xFF),
+                                               (unsigned char)((fb[i] >> 8) & 0xFF),
+                                               (unsigned char)(fb[i] & 0xFF) };
+                std::fwrite(rgb, 1, 3, g);
+            }
             std::fclose(g);
-            std::printf("画面已写入 %s(%u 个 32 位字)\n", dump.c_str(), disp_w * disp_h);
+            std::printf("帧缓冲已导出: %s (%ux%u)\n", fb_out.c_str(), disp_w, disp_h);
         }
+    }
+    for (const std::string& spec : dump_specs) {
+        uint64_t addr = 0, len = 0;
+        std::string file;
+        size_t p1 = spec.find(',');
+        size_t p2 = (p1 == std::string::npos) ? std::string::npos : spec.find(',', p1 + 1);
+        bool ok = p1 != std::string::npos;
+        if (ok) {
+            uint64_t a = 0, l = 0;
+            bool b1 = false, b2 = false;
+            a = fe::parse_u64(spec.substr(0, p1), &b1);
+            l = (p2 == std::string::npos) ? fe::parse_u64(spec.substr(p1 + 1), &b2)
+                                          : fe::parse_u64(spec.substr(p1 + 1, p2 - p1 - 1), &b2);
+            ok = b1 && b2;
+            addr = a; len = l;
+            if (p2 != std::string::npos) file = spec.substr(p2 + 1);
+        }
+        if (!ok) { std::fprintf(stderr, "--dump 需要 A,L[,FILE]: %s\n", spec.c_str()); return 1; }
+        FILE* g = file.empty() ? stdout : std::fopen(file.c_str(), "wb");
+        if (!g) { std::fprintf(stderr, "写不了 %s\n", file.c_str()); return 1; }
+        for (uint64_t i = 0; i < len; ++i) {
+            const uint32_t w = ram_read(uint32_t(addr + 4 * i));
+            if (file.empty()) std::printf("%08llx: %08x\n", (unsigned long long)(addr + 4 * i), w);
+            else std::fwrite(&w, 4, 1, g);
+        }
+        if (!file.empty()) std::fclose(g);
     }
 #if defined(RUNSIM_FST)
     if (tfp_fst) { tfp_fst->close(); std::printf("波形已写入 %s\n", fst_path.c_str()); }
@@ -802,7 +949,7 @@ int main(int argc, char** argv)
     if (bad_frames) {
         std::fprintf(stderr, "校验失败: %u/%u 帧与参考模型不符(首个坏像素 %u)\n",
                      bad_frames, n_frames, bad_first);
-        return 4;
+        return 3;
     }
     if (verify) std::printf("校验通过\n");
     return 0;

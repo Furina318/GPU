@@ -63,6 +63,7 @@ enum Op : uint8_t {
 enum Flags : uint8_t {
     kFlagSync       = 1u << 0,   // CFLAG_SYNC
     kFlagIrqOnDone  = 1u << 1,   // CFLAG_IRQ_ON_DONE: 完成时自动置 IRQ_STATUS[CMD_DONE]
+    kFlagAsync2d    = 1u << 3,   // CFLAG_ASYNC_2D: 2D 命令异步提交; FLUSH 不可用
 };
 
 // 一条命令 = 它的字。构造后即可直接交给环序列化器。

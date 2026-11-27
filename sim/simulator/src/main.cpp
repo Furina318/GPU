@@ -1,4 +1,8 @@
 #include "cp.hpp"
+#include "frontend/cli.h"
+#include "frontend/image_path.h"
+#include "frontend/manifest.h"
+#include "frontend/runner.h"
 #include "debugger.hpp"
 #include "log.hpp"
 #include "machine.hpp"
@@ -33,144 +37,224 @@ namespace kernels = gpu::kernels;
 namespace cmd     = gpu::cmd;
 
 struct Options {
-    std::string img = "build/clear.bin";
-    std::string kernel;                                   // 由镜像文件名推断
-    bool        debug = false;
+    std::string img = "clear";
+    std::string kernel;                 // 空 = 按镜像名推断
+    std::string manifest;               // 非空 = 清单模式(.kmeta)
+    std::string json_out;               // 清单模式的 JSON 报告
+    bool update_golden = false;
+
+    bool debug = false;
+    bool verbose = false;
+    bool quiet = false;
+    bool trace = false;                 // 旧 --trace: 逐条指令
     std::string log_file;
-    LogLevel    log_level = LogLevel::DEBUG;
-    bool        verbose = false, quiet = false, trace = false;
-    int         warps = -1;                               // -1 = 按内核默认
-    std::map<uint32_t, uint32_t> params;                  // --param <off>=<value>
-    uint64_t    max_cycles = 1u << 20;
-    uint32_t    div_cost = 8;
-    bool        strict_mem = false;
-    bool        direct = false;                           // 不走命令流(直接 LOAD+LAUNCH)
-    bool        do_check = true, do_init = true;
-    bool        cp_demo = false;
-    std::string cp_script;            // --cp-script: 用脚本定义整条命令流(CP 边界测试用)
-    std::vector<std::pair<uint32_t,uint32_t>> write_words;   // --write-word ADDR=VAL
-    std::vector<std::pair<std::string,uint32_t>> extra_imgs; // --load-extra PATH@ADDR
-    bool        view = false;
-    int         cp_fill = 0;          // --cp-fill N: 先塞 N 条 NOP, 用来测 §2.1 的队列回绕填充         // --view: 用 SDL2 窗口显示帧缓冲      // 在命令流尾部追加 SIGNAL/WAIT/READ_REG/FENCE/NOP/IRQ 各一条
-    bool        dump_regs = false;
+    LogLevel log_level = LogLevel::DEBUG;
+
+    int warps = -1;
+    std::map<uint32_t, uint32_t> params;       // 字节偏移 -> 值
+    std::map<uint32_t, uint32_t> params_words; // 旧 --params 字下标 -> 值
+
+    uint64_t max_cycles = 1u << 20;
+    uint32_t div_cost = 8;
+    bool strict_mem = false;
+    bool direct = false;
+    bool do_check = true;
+    bool do_init = true;
+    bool cp_demo = false;
+    std::string cp_script;
+    std::vector<std::pair<uint32_t, uint32_t>> write_words;
+    std::vector<std::pair<std::string, uint32_t>> extra_imgs;
+    bool view = false;
+    int cp_fill = 0;
+    int frames = 1;                     // 模拟器只跑一帧, 接受该选项以保持格式一致
+    bool dump_regs = false;
     std::string fb_out;
-    std::vector<std::string> dump_specs;   // --dump ADDR,LEN[,FILE], 可重复
-    int         fb_w = 640, fb_h = 480;
-    bool        help = false;
+    std::vector<std::string> dump_specs;
+    int fb_w = 640, fb_h = 480;
+    uint32_t fb_base = 0x10000000u;
+    bool help = false;
 };
 
-static void usage(const char* a0) {
-    std::printf(
-        "用法: %s <kernel.bin> [选项]\n"
-        "\n"
-        "运行模式:\n"
-        "  (默认)              直接运行命令流到结束, 打印统计与结果校验\n"
-        "  -d, --debug         进入交互式调试器(si 单步 / c 继续 / x 看内存 / help)\n"
-        "  --log FILE          运行信息写入日志文件(结构化, 可 grep)\n"
-        "\n"
-        "日志与输出:\n"
-        "  --log-level L       trace|debug|info|warn|error   写文件的级别(默认 debug)\n"
-        "  --trace             逐条指令日志(含 cycle/warp/pc); 也可在调试器里 trace on\n"
-        "  --verbose           控制台也打印 debug 级日志\n"
-        "  --quiet             控制台只打印 error\n"
-        "  --dump-regs         运行结束后打印每个 warp 的寄存器堆\n"
-        "\n"
-        "内核与参数:\n"
-        "  --warps N           启动的 warp 数(1..8); 默认按内核给(clear/gouraud/matmul = 4)\n"
-        "  --param OFF=VALUE   覆盖常量区参数(十进制/0x 十六进制, 可重复);\n"
-        "  --no-init           不预置输入缓冲(A/B/顶点缓冲保持 0)\n"
-        "  --no-check          不做结果校验\n"
-        "  --direct            绕过命令流, 直接 load_img + LAUNCH(对照用)\n"
-        "  --max-cycles N      周期上限(默认 1048576; 同时作为 CP 的 TIMEOUT_CYCLES)\n"
-        "  --div-cost N        周期模型: div/rem 占用周期(默认 8)\n"
-        "  --strict-mem        访存越出已知内存区即报错(默认只警告一次)\n"
-        "  --fb-out FILE       把帧缓冲导出为 PPM(尺寸由 --fb 决定)\n"
-        "  --fb WxH            帧缓冲尺寸(默认 640x480)\n"
-        "  --view              用 SDL2 窗口显示帧缓冲(需要 SDL2; 按 ESC/关窗退出)\n"
-        "  --dump A,L[,FILE]   把全局内存 [A, A+L) 按字导出(十六进制+浮点), 便于脚本比对\n"
-        "  -h, --help          本帮助\n"
-        "\n"
-        "退出码: 0 正常; 1 命令/CP 错误; 2 SM 架构错误; 3 结果校验不符\n",
-        a0);
+static void usage(const char* a0)
+{
+    fe::print_help(stdout, a0, fe::kSimu, " [kernel.bin]");
 }
 
-static bool parse_args(int argc, char** argv, Options& o) {
-    auto need = [&](int i, const char* what) {
-        if (i + 1 >= argc) { std::fprintf(stderr, "%s 缺少参数\n", what); return false; }
-        return true;
-    };
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        if (a == "-h" || a == "--help") { o.help = true; return true; }
-        else if (a == "-d" || a == "--debug") o.debug = true;
-        else if (a == "--log") { if (!need(i, "--log")) return false; o.log_file = argv[++i]; }
-        else if (a == "--log-level") {
-            if (!need(i, "--log-level")) return false;
-            if (!parse_log_level(argv[++i], o.log_level)) {
-                std::fprintf(stderr, "未知日志级别 %s(trace|debug|info|warn|error)\n", argv[i]);
-                return false;
-            }
-        }
-        else if (a == "--verbose") o.verbose = true;
-        else if (a == "--quiet"  ) o.quiet   = true;
-        else if (a == "--trace"  ) o.trace   = true;
-        else if (a == "--warps"  ) { if (!need(i, "--warps")) return false; o.warps = std::atoi(argv[++i]); }
-        else if (a == "--param"  ) {
-            if (!need(i, "--param")) return false;
-            const std::string s = argv[++i];
-            const size_t eq = s.find('=');
-            if (eq == std::string::npos) { std::fprintf(stderr, "--param 需要 OFF=VALUE 形式\n"); return false; }
-            o.params[uint32_t(std::strtoul(s.substr(0, eq).c_str(), nullptr, 0))] =
-                uint32_t(std::strtoul(s.substr(eq + 1).c_str(), nullptr, 0));
-        }
-        else if (a == "--direct"    ) o.direct   = true;
-        else if (a == "--no-init"   ) o.do_init  = false;
-        else if (a == "--no-check"  ) o.do_check = false;
-        else if (a == "--cp-demo"   ) o.cp_demo  = true;
-        else if (a == "--view"      ) o.view     = true;
-        else if (a == "--cp-script" ) { if (!need(i, "--cp-script")) return false; o.cp_script = argv[++i]; }
-        else if (a == "--write-word") {
-            if (!need(i, "--write-word")) return false;
-            const std::string s2 = argv[++i];
-            const size_t eq = s2.find('=');
-            if (eq == std::string::npos) { std::fprintf(stderr, "--write-word 需要 ADDR=VAL\n"); return false; }
-            o.write_words.push_back({uint32_t(std::strtoul(s2.substr(0, eq).c_str(), nullptr, 0)),
-                                     uint32_t(std::strtoul(s2.substr(eq + 1).c_str(), nullptr, 0))});
-        }
-        else if (a == "--load-extra") {
-            if (!need(i, "--load-extra")) return false;
-            const std::string s2 = argv[++i];
-            const size_t at = s2.find('@');
-            if (at == std::string::npos) { std::fprintf(stderr, "--load-extra 需要 PATH@ADDR\n"); return false; }
-            o.extra_imgs.push_back({s2.substr(0, at), uint32_t(std::strtoul(s2.substr(at + 1).c_str(), nullptr, 0))});
-        }
-        else if (a == "--cp-fill"   ) { if (!need(i, "--cp-fill")) return false; o.cp_fill = std::atoi(argv[++i]); }
-        else if (a == "--max-cycles") { if (!need(i, "--max-cycles")) return false; o.max_cycles = std::strtoull(argv[++i], nullptr, 0); }
-        else if (a == "--div-cost"  ) { if (!need(i, "--div-cost")) return false; o.div_cost = uint32_t(std::atoi(argv[++i])); }
-        else if (a == "--strict-mem") o.strict_mem = true;
-        else if (a == "--dump-regs" ) o.dump_regs = true;
-        else if (a == "--fb-out"    ) { if (!need(i, "--fb-out")) return false; o.fb_out = argv[++i]; }
-        else if (a == "--dump"      ) { if (!need(i, "--dump")) return false; o.dump_specs.push_back(argv[++i]); }
-        else if (a == "--fb"        ) {
-            if (!need(i, "--fb")) return false;
-            const std::string s = argv[++i];
-            const size_t x = s.find('x');
-            if (x == std::string::npos) { std::fprintf(stderr, "--fb 需要 WxH 形式\n"); return false; }
-            o.fb_w = std::atoi(s.substr(0, x).c_str());
-            o.fb_h = std::atoi(s.substr(x + 1).c_str());
-        }
-        else if (!a.empty() && a[0] != '-') o.img = a;
-        else { std::fprintf(stderr, "未知选项 %s(用 --help)\n", a.c_str()); return false; }
+// 解析命令行: 选项契约全在 sw/frontend/cli.h, 这里只把解析结果翻译成 Options。
+static bool parse_args(int argc, char** argv, Options& o)
+{
+    fe::Parsed p;
+    std::string err;
+    if (!fe::parse(argc, argv, fe::kSimu, &p, &err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return false;
     }
-    // 内核名 = 文件名去掉目录与扩展名
-    const size_t slash = o.img.find_last_of('/');
-    std::string base = slash == std::string::npos ? o.img : o.img.substr(slash + 1);
-    const size_t dot = base.find_last_of('.');
-    o.kernel = dot == std::string::npos ? base : base.substr(0, dot);
+    o.help = p.has("help");
+    if (o.help) return true;
+
+    auto num = [](const std::string& s, uint64_t* v) { bool ok = false; *v = fe::parse_u64(s, &ok); return ok; };
+    auto bad = [&](const std::string& what) {
+        std::fprintf(stderr, "%s\n", what.c_str());
+        return false;
+    };
+
+    if (!p.positional.empty()) {
+        if (p.positional.size() > 1) return bad("多余的参数: " + p.positional[1] + "(一次只跑一个镜像)");
+        o.img = p.positional[0];
+    }
+    if (p.has("image"))   o.img = p.get("image");
+    if (p.has("manifest")) o.manifest = p.get("manifest");
+    if (p.has("json"))     o.json_out = p.get("json");
+    o.update_golden = p.has("update-golden");
+    if (p.has("kernel"))  o.kernel = p.get("kernel");
+    o.debug   = p.has("debug");
+    o.verbose = p.has("verbose");
+    o.quiet   = p.has("quiet");
+    o.trace   = p.has("trace");
+    if (p.has("log"))       o.log_file = p.get("log");
+    if (p.has("log-level")) {
+        if (!parse_log_level(p.get("log-level").c_str(), o.log_level))
+            return bad("--log-level 只接受 trace|debug|info|warn|error");
+    }
+
+    uint64_t v = 0;
+    if (p.has("warps")) {
+        if (!num(p.get("warps"), &v) || v < 1 || v > 8) return bad("--warps 需要 1..8");
+        o.warps = int(v);
+    }
+    if (p.has("frames")) {
+        if (!num(p.get("frames"), &v) || v < 1) return bad("--frames 需要 >=1");
+        o.frames = int(v);
+        if (o.frames > 1)
+            std::fprintf(stderr, "提示: 模拟器一次只跑一帧, --frames %d 已按 1 帧处理\n", o.frames);
+    }
+
+    o.do_check = !p.has("no-check");
+    o.do_init  = !p.has("no-init");
+    o.direct   = p.has("direct");
+    o.strict_mem = p.has("strict-mem");
+    o.cp_demo  = p.has("cp-demo");
+    if (p.has("cp-script")) o.cp_script = p.get("cp-script");
+    if (p.has("cp-fill")) {
+        if (!num(p.get("cp-fill"), &v)) return bad("--cp-fill 需要数字");
+        o.cp_fill = int(v);
+    }
+    if (p.has("max-cycles")) {
+        if (!num(p.get("max-cycles"), &v) || !v) return bad("--max-cycles 需要 >=1");
+        o.max_cycles = v;
+    }
+    if (p.has("div-cost")) {
+        if (!num(p.get("div-cost"), &v)) return bad("--div-cost 需要数字");
+        o.div_cost = uint32_t(v);
+    }
+    for (const std::string& s : p.all("write-word")) {
+        const size_t eq = s.find('=');
+        uint64_t a = 0, w = 0;
+        if (eq == std::string::npos || !num(s.substr(0, eq), &a) || !num(s.substr(eq + 1), &w))
+            return bad("--write-word 需要 ADDR=VAL: " + s);
+        o.write_words.emplace_back(uint32_t(a), uint32_t(w));
+    }
+    for (const std::string& s : p.all("load-extra")) {
+        const size_t at = s.rfind('@');
+        uint64_t a = 0;
+        if (at == std::string::npos || !num(s.substr(at + 1), &a))
+            return bad("--load-extra 需要 PATH@ADDR: " + s);
+        o.extra_imgs.emplace_back(s.substr(0, at), uint32_t(a));
+    }
+    {
+        std::string perr;
+        if (!fe::collect_params(p, &o.params, &perr)) return bad(perr);
+    }
+
+    o.view      = p.has("view");
+    o.dump_regs = p.has("dump-regs");
+    if (p.has("fb-out")) o.fb_out = p.get("fb-out");
+    o.dump_specs = p.all("dump");
+
+    if (p.has("fb")) {
+        const std::string s = p.get("fb");
+        const size_t x = s.find('x');
+        if (x == std::string::npos) return bad("--fb 需要 WxH: " + s);
+        uint64_t w = 0, h = 0;
+        if (!num(s.substr(0, x), &w) || !num(s.substr(x + 1), &h) || !w || !h)
+            return bad("--fb 需要 WxH: " + s);
+        o.fb_w = int(w);
+        o.fb_h = int(h);
+    }
+    if (p.has("w")) { if (!num(p.get("w"), &v) || !v) return bad("--w 需要正数"); o.fb_w = int(v); }
+    if (p.has("h")) { if (!num(p.get("h"), &v) || !v) return bad("--h 需要正数"); o.fb_h = int(v); }
+    if (p.has("fb-base")) {
+        if (!num(p.get("fb-base"), &v)) return bad("--fb-base 需要地址");
+        o.fb_base = uint32_t(v);
+    }
+
+    // 镜像与内核两边互相推断(与 run-sim 同一条规则)
+    const bool image_given  = p.has("image") || !p.positional.empty();
+    const bool kernel_given = p.has("kernel");
+    if (o.kernel.empty()) o.kernel = fe::base_name(o.img);
+    if (!image_given && kernel_given && o.kernel != "none") o.img = o.kernel;
+    if (fe::base_name(o.img) != o.kernel && o.kernel != "none") {
+        std::fprintf(stderr,
+                     "注意: 镜像 %s 与内核预设 %s 不是同一个程序; 预设的常量布局/期望值"
+                     "是按 %s 写的, 结果大概对不上。\n",
+                     o.img.c_str(), o.kernel.c_str(), o.kernel.c_str());
+    }
     return true;
 }
 
 static float    as_fp(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+
+// 清单模式下模拟器这一侧的后端: 只暴露 5 个原语, 控制流全在 sw/frontend/runner.h
+struct SimManifestBackend final : fe::Backend {
+    Machine&          gpu;
+    CommandProcessor& cp;
+    SimManifestBackend(Machine& g, CommandProcessor& c) : gpu(g), cp(c) {}
+    const char* name() const override { return "simu"; }
+    void poke(uint32_t a, uint32_t w) override { gpu.mem.st_global(a, w); }
+    uint32_t peek(uint32_t a) override { return gpu.mem.ld_global(a); }
+    void set_view(const fe::View& v) override {
+        if (v.has) gpu.fb_base = v.fb_base;
+    }
+    bool submit_2d(uint8_t op, const std::vector<uint32_t>& args, uint8_t flags, std::string* err) override {
+        return cp.submit_2d(op, args, cmd::SEM_NONE, cmd::SEM_NONE, err, flags);
+    }
+    bool kernel_image(const fe::KernelCall& k, const std::string& path, std::string* err) override
+    {
+        std::vector<uint8_t> img;
+        if (!drv::read_file(path, &img)) { *err = "读不到镜像 " + path; return false; }
+        const drv::ImageHeader hdr = drv::parse_header(img);
+        const drv::ImageError ie = drv::check_image(img, hdr);
+        if (ie != drv::ImageError::kOk) {
+            *err = "镜像头不合法: " + std::string(drv::image_error_name(ie));
+            return false;
+        }
+        for (size_t i = 0; i < img.size(); i += 4) {
+            const uint32_t w = uint32_t(img[i]) | (uint32_t(img[i + 1]) << 8) |
+                               (uint32_t(img[i + 2]) << 16) | (uint32_t(img[i + 3]) << 24);
+            gpu.mem.st_global(KERNEL_IMG_BASE + uint32_t(i), w);
+        }
+        if (!cp.submit_load_kernel(KERNEL_IMG_BASE, uint32_t(img.size()), 0x3, err)) return false;
+        uint32_t maxoff = 0;
+        for (const auto& kv : k.params) maxoff = std::max(maxoff, kv.first);
+        std::vector<uint32_t> pwords(maxoff / 4 + 1, 0);
+        for (const auto& kv : k.params) pwords[kv.first / 4] = kv.second;
+        if (!pwords.empty() && !cp.submit_params(0, pwords, err)) return false;
+        const uint32_t flags = k.has_flags ? k.flags : hdr.flags;
+        return cp.submit_launch(hdr.entry_off, k.warps, flags, cmd::SEM_NONE, cmd::SEM_NONE, err);
+    }
+    bool run(uint64_t max_cycles, std::string* err) override {
+        cp.set_timeout_cycles(uint32_t(max_cycles));
+        cp.doorbell();
+        if (cp.in_error()) {
+            *err = cp.error_detail();
+            if (err->empty()) *err = "CP 报错";
+            return false;
+        }
+        return true;
+    }
+    uint64_t cycles() const override { return gpu.cycles(); }
+};
+
 
 struct Profile {
     int warps = 4;
@@ -533,18 +617,51 @@ int main(int argc, char** argv) {
     }
     LogI("SimpleGPU started: %s", argv[0]);
 
+    // ── 清单模式: 与 run-sim 跑同一份 .kmeta, 走同一个 sw/frontend/runner.h ──
+    if (!o.manifest.empty()) {
+        fe::Manifest manifest;
+        std::string merr;
+        if (!fe::parse_manifest(o.manifest, &manifest, &merr)) {
+            std::fprintf(stderr, "%s\n", merr.c_str());
+            return 1;
+        }
+        Machine gpu;
+        CommandProcessor cp(gpu);
+        cp.set_timeout_cycles(uint32_t(o.max_cycles));
+        gpu.model.div_cost = o.div_cost;
+        gpu.strict_mem     = o.strict_mem;
+        SimManifestBackend be(gpu, cp);
+        fe::RunOptions ro;
+        ro.update_golden = o.update_golden;
+        ro.quiet         = o.quiet;
+        fe::RunResult res;
+        const int rc = fe::run_manifest(manifest, be, ro, o.max_cycles, &res);
+        if (!res.error.empty()) std::fprintf(stderr, "%s\n", res.error.c_str());
+        if (!o.json_out.empty() && !fe::write_json(o.json_out, manifest, "simu", res))
+            std::fprintf(stderr, "写不了 JSON 报告 %s\n", o.json_out.c_str());
+        return rc;
+    }
+    if (!o.json_out.empty()) {
+        std::fprintf(stderr, "--json 只在 --manifest 模式下有定义\n");
+        return 1;
+    }
+
     // 读镜像 + 校验镜像头:走 sw/driver/mem_loader,判据与 CP 的 ST_LOADK_ND 一致
     // (magic=SGK1 / entry 4B 对齐且 >=32 / size 与文件等长 / payload==size-entry /
     //  reserved 为 0 / CRC32 覆盖 [entry,size))。
-    if (o.img.find('/') == std::string::npos && o.img.find('.') == std::string::npos) {
-        const std::string cand = "build/" + o.img + ".bin";
-        std::vector<uint8_t> probe;
-        if (drv::read_file(cand, &probe)) o.img = cand;       // 存在就用它
+    {
+        std::vector<std::string> tried;
+        const std::string resolved = fe::resolve_image(o.img, &tried);
+        if (resolved.empty()) {
+            std::fprintf(stderr, "读不到镜像 %s; 试过:\n", o.img.c_str());
+            for (const std::string& t : tried) std::fprintf(stderr, "  %s\n", t.c_str());
+            return 1;
+        }
+        o.img = resolved;
     }
     std::vector<uint8_t> img;
     if (!drv::read_file(o.img, &img)) {
-        std::fprintf(stderr, "Can't read image %s(只给内核名时会找 build/<名字>.bin; "
-                             "先 cd sim/simulator && make images)\n", o.img.c_str());
+        std::fprintf(stderr, "读不到镜像 %s(先 cd sim/simulator && make images)\n", o.img.c_str());
         return 1;
     }
     const drv::ImageHeader hdr = drv::parse_header(img);

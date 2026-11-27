@@ -4,28 +4,38 @@
 MMIO、信号量)真正**跑起来**的 C++17 程序。它有两个用途:
 
 1. **调试**: 单步看每一条指令怎么改 lane 掩码、SIMT 栈怎么压/弹、共享内存怎么被 8 个 lane 写。
-2. **将来 RTL 的对照物**: 分层回归金字塔里的"模块级 golden model" —— 同一份内核镜像,
+2. **RTL 的对照物**: 分层回归金字塔里的"模块级 golden model" —— 同一份内核镜像,
    RTL 与这里的**逐元素**(而不是只看第 0 行)结果必须一致。
 
 ```
-make            # 编译 build/simulator(命令行前端) + build/anim(动画 demo)
-make run                          # 汇编 clear.S 并运行
-make run KERNEL=matmul ARGS="--log m.log"
+make            # 编译 build/simulator(命令行前端) + demo
+make run ARGS="--image clear"                # 汇编 clear.S 并运行(与 run-sim 同一套命令行)
+make run ARGS="--image matmul --log m.log"
+make run ARGS="--manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta"   # 2D 引擎清单用例
+make run ARGS="--manifest ../../sw/tests/hybrid_frame/hybrid_frame.kmeta"   # 2D + shader 混合帧
+make run KERNEL=matmul ARGS="--log m.log"    # KERNEL= 是 --image 的旧糖(仍可用)
 make debug KERNEL=matmul          # 直接进交互式调试器
-make check                        # 跑全部内核 + 结果校验
+make check                        # 跑全部内核 + 2D 清单用例
+make check-cli                    # 逐个选项跑真实二进制(CLI 矩阵,见 sw/frontend/README.md §6)
 make test                         # 回归测试(正例 + ISA/CMDS 错误路径 + 运行模式 + 动画)
 make anim DEMO_ARGS="--ascii"     # 动画 demo(sw/demo/anim.cpp, 见 sw/demo/README.md)
 ```
+
+命令行与 `sim/run-sim` **完全一致**: `--image NAME|PATH`、`--warps/--param/--check/--no-check/
+--max-cycles/--dump/--json/--manifest`(退出码见 §2)。选项表与解析器在 `sw/frontend/cli.h`,清单格式见
+[`sw/frontend/README.md`](../../sw/frontend/README.md);`--help` 由同一张表生成。
 
 构建产物:`build/libsimu.a`(除命令行前端外的全部源码)+ `build/simulator` + `build/anim`。
 库的形式是为了让 `sw/demo/` 里的 **host 驱动**能直接链接同一套 Machine/CP API —— 也就是
 host 驱动走完整流程: 写命令 → 引擎执行 → 读回验证"。
 
-## 1. 三种运行方式
+## 1. 四种运行方式
 
 | 方式 | 命令 | 说明 |
 |---|---|---|
-| 直接运行 | `build/simulator build/matmul.bin` | 走完整命令流(`LOAD_KERNEL → PARAMS → LAUNCH`),打印统计与结果校验 |
+| 直接运行 | `build/simulator --image matmul` | 走完整命令流(`LOAD_KERNEL → PARAMS → LAUNCH`),打印统计与结果校验 |
+| 清单运行 | `build/simulator --manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta [--json r.json]` | 按 `.kmeta` 铺输入、提交命令、读回与黄金图逐字比较;`--update-golden` 重生成黄金 |
+| 混合帧清单 | `build/simulator --manifest ../../sw/tests/hybrid_frame/hybrid_frame.kmeta` | `schema 2`:同一份清单里先 2D 命令、再 `image`+`param`+`launch` 跑内核、再 2D 命令,按文件顺序执行 |
 | 交互调试 | `-d` / `--debug` | `si` 单步、断点、看寄存器/内存/SIMT 栈;支持管道脚本:`printf 'si 3\nc\nq\n' \| … -d` |
 | 日志模式 | `--log run.log [--log-level trace]` | 结构化日志(`cycle=… warp=… pc=… level=… at=… msg=…`),可 grep;控制台输出与日志互不干扰 |
 
@@ -38,23 +48,23 @@ host 驱动走完整流程: 写命令 → 引擎执行 → 读回验证"。
 | 选项 | 作用 |
 |---|---|
 | `--warps N` | 启动的 warp 数(1..8);默认按内核给(clear/gouraud/matmul = 4) |
-| `--param OFF=VALUE` | 覆盖常量区参数(OFF常量区偏移) |
+| `--param OFF=VALUE` | 覆盖常量区参数(`OFF` 是**字节**偏移,必须是 4 的倍数;可重复) |
 | `--no-init` / `--no-check` | 不预置输入缓冲 / 不做结果校验 |
 | `--direct` | 绕过命令流(`load_img + 直接写常量区 + LAUNCH`),与命令流路径互为对照 |
 | `--cp-demo` | 命令流尾部追加 `SIGNAL/WAIT/READ_REG/FENCE/NOP/IRQ`,自检 CP 的依赖与寄存器通路 |
-| `--max-cycles N` | 周期上限(默认 1M,超时报 TIMEOUT 而不是挂死) |
+| `--max-cycles N` | 周期上限(默认 1M,超时报 TIMEOUT 而不是挂死;旧名 `--cycles` 仍可用) |
 | `--div-cost N` | 周期模型:div/rem 占用周期(默认 8) |
 | `--trace` | 逐条指令日志(带 cycle/warp/pc) |
-| `--dump A,L[,FILE]` | 把全局内存 `[A, A+L)` 按字导出(十六进制 + 浮点),便于脚本与参考模型比对 |
-| `--fb-out FILE [--fb WxH]` | 导出帧缓冲为 PPM |
+| `--dump A,L[,FILE]` | 把全局内存 `[A, A+L)` 按字导出(十六进制 + 浮点);给 FILE 就写文件,可重复 |
+| `--fb-out FILE` | 导出帧缓冲为 PPM(尺寸取 `--w/--h` 或 `--fb WxH`) |
+| `--quiet` | 只留错误输出(脚本/回归用) |
 | `--strict-mem` | 访存越出已知内存区即报错(默认只警告一次;驱动自分配缓冲属正常) |
 | `--cp-script FILE` | 用脚本定义整条命令流(`nop/load_kernel/params/launch/write_reg/read_reg/signal/wait/fence/irq/gemm/mmio/doorbell`),CP 边界与异常路径的测试入口 |
 | `--write-word A=V` | 直接往全局内存写字(可重复;准备测试数据) |
 | `--load-extra F@A` | 把一个文件写进全局内存地址 A(可重复;多镜像测试) |
-| `--cp-demo` | 命令流尾部追加 `SIGNAL/WAIT/READ_REG/FENCE/NOP/IRQ`,自检 CP 的依赖与寄存器通路 |
 | `--cp-fill N` | 先塞 N 条 8 字 NOP 并让 CP 处理掉,逼出命令环回绕时的 NOP 填充(§2.1) |
 
-退出码: `0` 正常,`1` 命令/CP 错误,`2` SM 架构错误,`3` 结果校验不符 —— 便于 CI 直接用。
+退出码: `0` 正常,`1` 用法/IO/命令/CP 错误,`2` SM/架构错误,`3` 结果校验不符 —— 与 `sim/run-sim` 相同,便于 CI 直接用。
 
 ## 3. 调试器命令
 
@@ -179,5 +189,7 @@ flush
 - **CP 边界(独立复核发现的问题逐条回归)**: `GEMM_STATUS` 可读且 INT8 GEMM 算对、`SM*_ERROR` 可写(清错后能重新 LAUNCH)、
   §4.1 前置条件顺序、`kernel_pc=0x04` 的分发、两个 SM 装不同镜像被拒、`CMD_QUEUE_SIZE=0` 不崩、`PARAMS` 越界不中止、
   `signal_id` 保留区、内核碰 MMIO 报 `MMIO_ACCESS`
+- **CLI 选项矩阵**: `make check-cli` 用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项
+  在真实二进制上跑一遍(退出码 + 产物 + 错误文本),与 RTL 前端共用同一份用例;
 - **独立模型**: `tests/stack_model_check.py` 按 ISA §2.3.3 从零实现一遍路径推进规则(不用模拟器的代码),
   把"执行过的 PC 序列"与模拟器 `--trace` 逐条比对 —— 这是防止"参考模型与实现一起错"的那一层

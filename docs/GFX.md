@@ -1,6 +1,6 @@
 # 图形引擎(2D 填充 / 位块传送 / 三角形 + 3D 变换 / 深度 / 透视校正)规格 —— GFX.md
 
-版本 0.10 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ CMDS.md(命令集)· 变更记录见 [附录 B](#附录-b-变更记录)
+版本 0.14 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ CMDS.md(命令集)· 变更记录见 [附录 B](#附录-b-变更记录)
 
 > **读者指引**:本文档是 **2D 引擎(§1–§9)与 3D 引擎(§10)** 的**唯一权威** —— 命令参数编码(§4)、引擎寄存器(§3)、顶点与帧缓冲格式(§2)、光栅化与混合规则(§5/§6)都只在这里定义。
 > 写驱动/内核先读 §2 与 §4;实现引擎先读 §5 与 §6(逐像素可复现的规则);3D 的精度契约见 §10.10,性能设计原则见 §8/§8.1;查"为什么这么定"见 §2.1 与 `docs/HISTORY.md` §2。
@@ -107,10 +107,10 @@ shader 核(ISA.md)                        2D 引擎(本文档)
 | 2–255 | — | — | 保留(`BAD_FORMAT`) |
 
 > **为什么是 ARGB 而不是 RGBA**:帧缓冲的取色约定必须与**已经存在的东西**一致 —— ISA 的
-> `clear` 内核写 `0xFF00FF00`(不透明绿)、`anim`/`car` 的颜色常量、以及驱动侧 SDL/PPM/ASCII 的
+> `clear` 内核第 0 帧写 `0xFF00FF00`(不透明绿,之后逐帧变色)、`anim` 的颜色常量、以及驱动侧 SDL/PPM/ASCII 的
 > 取色路径 `(c>>16)&0xFF, (c>>8)&0xFF, c&0xFF` **都**把 alpha 放在最高字节。让引擎用 `[31:24]=R`
 > 会让它**算出来**的像素(混合、格式转换)在显示时 R/B 互换, 而"原样搬移"的像素看起来正常 ——
-> 这种"只错一半"的 bug 从画面上极难看出来(`make car --view` 实测踩过: 高光那块颜色不对)。
+> 这种"只错一半"的 bug 从画面上极难看出来(早期实现里曾出现"高光那块颜色不对、其它像素正常")。
 
 - 帧缓冲基址由 CMDS §7 的 `FB_BASE` 给出(R/W,复位值 `0x1000_0000`)
 - 行跨距 `FB_STRIDE`(字节,0 = 紧凑 = `FB_WIDTH × bpp/8`);
@@ -156,7 +156,7 @@ RGB565 只用低 16b(高位忽略)。这样驱动不必做格式转换就能复�
   > **成熟度**:2D 引擎的 **C++ 参考模型已完整实现**（`sim/simulator/2D-engine/gfx2d.cpp`，并有独立
   > Python 参考逐像素对拍）；**RTL 最小版已实现** `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_FLUSH`
   > （`hw/rtl/gfx2d/`，ARGB8888/RGB565、字节 strobe、8 项 ROP、AXI4 读/写、目标读 +
-  > `BLEND_MODE` 0/1/2、DRAW 光栅化）；BLIT v1 支持翻转/颜色键/非紧凑 stride/scissor，源/目标重叠拒绝；DRAW 支持 s32.16 边方程/top-left/bbox。状态矩阵见 SPEC §1.1，不要把它读成“2D 引擎不存在”。
+  > `BLEND_MODE` 0/1/2、DRAW 光栅化）；BLIT v1 支持翻转/颜色键/非紧凑 stride/scissor，源/目标重叠拒绝；DRAW 支持 s32.16 边方程/top-left/bbox。成熟度见 SPEC §3.5，不要把它读成“2D 引擎不存在”。
 - `FB_WIDTH/HEIGHT/STRIDE/FORMAT` 必须在**任何** 2D 命令之前写好(`FB_WIDTH == 0` ⇒ `BAD_FORMAT`)。
   这取代了此前"帧缓冲尺寸/格式由 `FB_BASE` 与 GFX.md 共同描述"的悬空说法(SPEC §7-2 由此关闭)。
 
@@ -452,10 +452,10 @@ span 只改变访问范围/顺序，不改变 `e_i`、`l_i` 的定义。
 |---|---|---|
 | 单元 | 定点边方程与填充规则的定向测试 | `2D_DRAW` 用例用共享边的两个三角形验证 top-left 规则(共享边像素只写一次) |
 | 模块(golden model) | **Python 参考实现逐像素 diff** | `tests/gfx2d_ref.py`(§5/§6 的独立重写)+ `run_tests.py` 第 ⑪ 节,代表性场景逐像素一致 |
-| 系统 | 驱动 → CP → 2D → 读回帧缓冲 | `shader→2D` 用例(`gouraud` → `2D_DRAW`)与**参考应用 `sw/demo/car.cpp`**: 每帧 `FILL`+`BLIT`+`DRAW`(`wait_id` 等 LAUNCH) |
+| 系统 | 驱动 → CP → 2D → 读回帧缓冲 | `shader→2D` 用例(`gouraud` → `2D_DRAW`)与**清单用例 `sw/tests/gfx2d_ops/`**: `SET_REG`+`FILL`+`BLIT`(COLKEY/FLIP)+scissor+`FLUSH`,两个后端逐字一致;`sw/tests/hybrid_frame/` 在同一条命令流里混排 2D 与 shader 内核 |
 | 边界 | 格式与舍入 | ARGB8888/RGB565、颜色键、翻转、裁剪框、`SRC_OVER` 混合、五类引擎错误都各有断言 |
 
-**RTL 最小版(v1)**:`2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH` 已实现并有 25 个 cocotb 用例（ARGB8888 整字、RGB565 半字 strobe、ARGB↔RGB565、翻转、颜色键、非紧凑 stride、scissor、目标读 + `BLEND_MODE` 0/1/2、DRAW 常量/渐变/car 高光、重叠拒绝、错误码、空 FLUSH）；FILL/BLIT/DRAW 支持 AXI4 源读与目标读。RTL 已作为 `axi_arb` 第 4 个 master 接入 `sim/run-sim`；CP→2D 的真实 FILL/BLIT/DRAW 端到端 smoke 已覆盖（`soc_2d`，3 个用例），当前验证是 DUT 直连 + CP→2D smoke + car 参考应用 + 全系统构建/四内核回归。
+**RTL 最小版(v1)**:`2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH` 已实现并有 33 个 cocotb 用例（ARGB8888 整字、RGB565 半字 strobe、ARGB↔RGB565、翻转、颜色键、非紧凑 stride、scissor、目标读 + `BLEND_MODE` 0/1/2、DRAW 常量/渐变三角形、重叠拒绝、错误码、空 FLUSH）；FILL/BLIT/DRAW 支持 AXI4 源读与目标读。RTL 已作为独立 64-bit AXI master 接入 `sim/run-sim`（CP/SM 仍为 32-bit 3 主 arbiter，双口共享 DDR）；CP→2D 的真实 FILL/BLIT/DRAW 端到端 smoke 已覆盖（`soc_2d`，3 个用例），当前验证是 DUT 直连 + CP→2D smoke + `sw/tests/gfx2d_ops/` 清单用例 + 全系统构建/内核回归。
 
 **未实现(v2)**:纹理路径(`TEX_*` 寄存器可写但引擎不用)、带 uv 的顶点格式、`0x15–0x17` 三条保留命令
 (收到即报 `BAD_PARAM`,**不假装成功**)。CP 对 `0x10–0x17` 只做 CMDS §2.4 的长度校验(GFX.md §4 的固定长度),
@@ -480,21 +480,56 @@ span 只改变访问范围/顺序，不改变 `e_i`、`l_i` 的定义。
 - **对拍口径**:颜色比较必须用 §6.3 的同一舍入规则、覆盖判定必须用 §5.2 的同一套定点
   ⇒ 不允许"参考模型用浮点、RTL 用定点"这种必然对不上的组合。
 
-### 9.3 参考应用: `sw/demo/car.cpp`(两种画法, 同一幅画)
+### 9.3 参考应用: `sw/tests/gfx2d_ops/`(清单驱动的 2D 验收)
 
-`make car`(默认)与 `make car-shader` 渲染同一场景, 用来展示 §1 的分工:
+2D 引擎的参考应用不再是手写 demo,而是一份**两个后端共用的清单**:
 
-| | 2D 引擎路径(默认) | 逐像素 shader 路径(`--shader`) |
-|---|---|---|
-| shader 的工作 | `sw/kernels/car_vtx.S`: 每个 lane 算一个顶点 | `sw/kernels/car.S`: 每线程算一批像素 |
-| 像素的工作 | `2D_FILL`/`2D_BLIT`/`2D_DRAW` | SIMT 核逐像素 |
-| 统计口径 | launch/顶点与引擎像素**分开计** | SM 发射槽（含像素计算） |
-| 结构性收益 | 像素工作不占 SM 发射槽；仍占主口带宽 | 不需要固定功能引擎 |
+```
+sw/tests/gfx2d_ops/gfx2d_ops.kmeta   # 命令清单:setreg / fill / blit / flush / check
+sw/tests/gfx2d_ops/sprite.bin        # 8×8 ARGB 精灵(洋红 0xFFFF00FF 为颜色键)
+sw/tests/gfx2d_ops/gfx2d_ops.golden  # 64×48×4B 的黄金帧缓冲(模拟器生成并提交)
+```
 
-两条路的背景与精灵像素**逐位相同**(同一个 `Scene` 参数 + 同一个参考模型), 差别只在 2D 路径多一层
-半透明高光。**不要把 demo 打印的周期当作整帧时间**：它只覆盖 `PARAMS → LAUNCH` 的顶点阶段；
-2D 引擎的像素工作在同一份命令流里另计，且占主口带宽。把两者直接相比会得到数量级上的错误结论。
-固定功能的价值是**释放 SM**，不是让像素工作消失；具体倍数取决于像素数、格式与主口宽度，不在文档里固化。
+清单执行顺序正好覆盖 §4 的命令组合:`SET_REG`(尺寸/stride/格式) → 整屏 `FILL` →
+两次 `BLIT`(COLKEY + FLIP_X/FLIP_Y) → 设 scissor → 裁剪 `FILL` → `FLUSH` → 读回 3072 字逐位比较。
+两个后端用**同一行命令**跑:
+
+```bash
+make -C sim/simulator run ARGS="--manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta"
+make -C sim/run-sim   run ARGS="--manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta"
+```
+
+退出码、`--json` 报告、`--update-golden` 语义一致;黄金图改了就说明像素语义变了,必须重新生成并
+在两个后端都跑一遍(`make check` 会覆盖)。这替代了旧版"用一份逐像素 shader 当第二实现"的做法:
+现在的比对对象是**引擎像素 vs 黄金像素**,不再需要一个逐像素 shader 当第二实现。
+
+### 9.4 混合帧: 清单 v2(`sw/tests/hybrid_frame/`)
+
+`schema 2` 的清单在 2D 命令之外增加三种行,描述一次内核调用,并**按文件顺序**与 2D 命令
+混排执行(`image` → `param`(可多条)→ `launch`):
+
+```
+cmd    fill ...          # ① 2D 铺底
+image  .../clear.bin     # ② 载入内核
+param  0 768             #    常量区偏移(字节)与值
+launch warps=4           #    提交 PARAMS + LAUNCH
+cmd    blit ...          # ③ 2D 合成精灵
+cmd    flush
+check  0x10000000 words=3072 file=hybrid_frame.golden
+```
+
+`sw/tests/hybrid_frame/` 用它验证"2D 底 + shader 着色带 + 2D 精灵"的同一帧:两个后端产出
+同一张黄金图。清单只异步填充底部 36 行,顶部 12 行由 `clear` shader 全覆盖(stride=32),随后
+`BLIT` + `FLUSH`;顶部 shader 与底部 2D 写不相交,因此可以重叠。`FLUSH` 是 2D→`check`/CPU 的显式屏障。RTL 实测 10500 拍(相比最初同步全屏 FILL + shader + BLIT 的 14112 拍约 -25.6%;相比 Stage1 32-bit 的 12922 拍约 -18.7%)。要点:
+
+- 2D 命令带 `cmd_flags[3]=ASYNC_2D` 时 CP 分发后立即推进 `HEAD`;下一条 2D/`WAIT`/`FENCE` 等它完成,
+  `LOAD_KERNEL`/`PARAMS`/`LAUNCH` 可继续,所以 2D 填充能与 kernel 加载/着色重叠。
+- 2D `FLUSH` 必须同步,用来保证所有 ROP 写缓冲已落到帧缓冲。
+- "调度器"的软件意义仍是:**为每道工序挑划算的执行单元,并减少重复固定开销**
+  (FB 寄存器只设一次、精灵常驻、多个 shader 工序合并成一次 `LOAD`),同时利用异步 2D 与 shader 的重叠。
+- 实测判据(64×48,`--warps 4`):2D `FILL` ≈ `1100+2.75N` 拍,shader `clear` ≈ `1750+3.5N` 拍
+  (含 690 拍 `LOAD`),2D `BLIT` ≈ 6.6 拍/像素 ⇒ 凡是引擎能表达的 fill/blit,2D 在**任何尺寸**都更快
+  (1.27–1.31×);shader 只用于引擎表达不了的工序(渐变、几何、逐像素算法)。
 
 ---
 
@@ -508,7 +543,7 @@ span 只改变访问范围/顺序，不改变 `e_i`、`l_i` 的定义。
 | | 2D 引擎(§1–§9) | 3D 引擎(本节) |
 |---|---|---|
 | 顶点坐标 | **屏幕空间**(像素):`{x, y, r, g, b, a}` 6×f32 | **裁剪空间齐次**:`{x, y, z, w, r, g, b, a}` 8×f32 |
-| 谁做变换 | 调用者(如 `car_vtx.S` 内核算好屏幕坐标) | **引擎**(透视除法 + 视口变换) |
+| 谁做变换 | 调用者在本端算好屏幕坐标(`gouraud` 内核就是例子) | **引擎**(透视除法 + 视口变换) |
 | 深度 | 无 | 有:深度测试 + 深度写入(`DEPTH_*` 寄存器) |
 | 插值 | 屏幕空间线性 | 透视校正(`c/w` 与 `1/w` 一起插) |
 | 命令 | `0x10–0x14` | `0x1A–0x1C` |
@@ -797,7 +832,7 @@ setup(每三角形一次): invA = 1 / A
 | P2 | 纹理与 uv | 2D 的 `TEX_*` 与 3D 都需要新顶点格式/纹理单元 |
 | P2 | 层次 Z / tile buffer | 高 overdraw 场景；需要 tile 元数据 |
 | P2 | 反向 Z / 深度函数 / 正面朝向 / MSAA | 寄存器空间 `0x44–0xFF`；MSAA 另需 resolve |
-| P2 | 加宽 AXI / 多 outstanding | 高分辨率/高帧率目标；`axi_arb` 当前 4 主口(CP/SM0/SM1/2D)，3D 落地后 5 主 |
+| P2 | 加宽 AXI / 多 outstanding | 高分辨率/高帧率目标；`axi_arb` 当前 3 主口(CP/SM0/SM1) + 2D 独立 64-bit 通道，3D 落地后可复用一个 32-bit 主口 |
 | P2 | CP 流水线 / 多引擎并发 | CMDS §13-5；3D_DRAW 会挡住 2D HUD |
 
 ### 10.10 精度契约(3D，FP32 确定性)
@@ -853,7 +888,7 @@ v1 的 3D 插值**不使用 double 中间量**。参考模型 `tests/gfx3d_ref.p
 | # | 版本 | 变更摘要 |
 |---|---|---|
 | 1 | v0.1 | 首次落定本文档:§2 顶点与帧缓冲格式、§3 引擎寄存器、§4 五条 2D 命令的完整编码、§5 光栅化规则、§6 混合与格式转换、§7 完成/状态/错误、§8 性能目标 |
-| 2 | v0.2 | 参考模型落地回填:§9 改为验收清单,补 §9.3 参考应用(`car.cpp` 两种画法；v0.5 起计时口径改为 launch/引擎分列);§2.1/§4.1/§4.2/§6.3/§7.3 补写实现必须钉死的细节(`dst_addr` 锚点、颜色键按源格式比较、`src_stride` 下限、RGB565 的 G 用 63、保留 opcode ⇒ `BAD_PARAM`、`SET_REG` 越界 ⇒ `BAD_REG`);`FB_FORMAT=0` 由 RGBA8888 改为 **ARGB8888** |
+| 2 | v0.2 | 参考模型落地回填:§9 改为验收清单,补 §9.3 参考应用(2D 引擎路径与逐像素路径两种画法；v0.5 起计时口径改为 launch/引擎分列);§2.1/§4.1/§4.2/§6.3/§7.3 补写实现必须钉死的细节(`dst_addr` 锚点、颜色键按源格式比较、`src_stride` 下限、RGB565 的 G 用 63、保留 opcode ⇒ `BAD_PARAM`、`SET_REG` 越界 ⇒ `BAD_REG`);`FB_FORMAT=0` 由 RGBA8888 改为 **ARGB8888** |
 | 3 | v0.3 | 手册化:删除跨文档冲突附录(移至 `docs/HISTORY.md` §2),附录改为版本摘要,头部加读者指引;规则本身无变化 |
 
 | 4 | v0.4 | 新增 §10 **3D 引擎**:齐次顶点格式、14 个引擎寄存器、`0x1A–0x1C` 三条命令、透视除法/视口/背面剔除/深度测试/透视校正插值的逐像素规则、错误枚举与验证清单;§1 补与 2D 的分工边界 |
@@ -862,6 +897,10 @@ v1 的 3D 插值**不使用 double 中间量**。参考模型 `tests/gfx3d_ref.p
 | 7 | v0.7 | P0 收口:ROP 扩到 8×32B;CP 的 `FB_BASE` 以只读侧带送 2D 做 FILL 目标窗口校验;新增 `soc_2d` CP→2D 端到端 FILL smoke;`gfx2d` 用例 9→11 |
 | 8 | v0.8 | P1 读通路 + `2D_BLIT`:新增 AXI4 读 master/4×32B 行 cache;BLIT 支持 ARGB/RGB565、双向转换、FLIP_X/Y、COLKEY、非紧凑 stride、scissor;v1 仅 `BLEND_MODE=0`;`gfx2d` 用例 11→20,`soc_2d` 1→2 |
 | 9 | v0.9 | P2 目标读 + 混合:`gfx2d_rop` 增加写缓冲读转发,`gfx2d_cmd` 增加 target-read/blend 状态与 `gfx2d_blend`(整数精确 SRC_OVER/ADD),FILL/BLIT 支持 `BLEND_MODE` 0/1/2、ARGB8888/RGB565 目标读;DRAW 仍无 RTL;20 个 gfx2d + 2 个 soc_2d 用例 |
-| 10 | v0.10(本次) | P3 `2D_DRAW` 光栅化 + 重叠/AXI 错误:`gfx2d_cmd` 增加 DRAW 状态机、s32.16 边方程/top-left/bbox/重心颜色插值;BLIT 源/目标重叠拒绝;AXI 读/写错误映射 `BUS_ERROR(7)`;25 个 gfx2d + 3 个 soc_2d 用例 |
+| 10 | v0.10 | P3 `2D_DRAW` 光栅化 + 重叠/AXI 错误:`gfx2d_cmd` 增加 DRAW 状态机、s32.16 边方程/top-left/bbox/重心颜色插值;BLIT 源/目标重叠拒绝;AXI 读/写错误映射 `BUS_ERROR(7)`;25 个 gfx2d + 3 个 soc_2d 用例 |
+| 11 | v0.11 | P4+P5 完整性与性能:新增保留 opcode、AXI 读/写错误、随机 FILL+scissor、共享边 top-left、性能阈值共 5 个 gfx2d 用例;ROP `BUS_ERROR` 改为 sticky;BLIT 行 cache 命中直通 + 去掉 ADV 空拍,DRAW 覆盖跳过/写完成直通;BLIT 32×32 5352→3424 拍,DRAW 16×16 873→599 拍;修复翻转 BLIT 跨行/目标行未对齐时的 ROP 早出队,新增 2 个回归用例;32 个 gfx2d + 3 个 soc_2d,用例 140/177 |
+| 12 | v0.12(本次) | 异步 2D + 混合帧:`cmd_flags[3]=ASYNC_2D` 允许 CP 分发 2D 后继续执行 `LOAD_KERNEL`/`PARAMS`/`LAUNCH`,下一条 2D/`WAIT`/`FENCE` 等完成,`2D_FLUSH` 保持同步;`hybrid_frame` 改为底部 36 行异步 FILL + 顶部 12 行 shader(修正 `clear` 的 stride=32,去掉多余顶部 FILL)+ BLIT,验证 2D 与 shader 重叠;详见 `docs/CMDS.md` §4.4 |
 
+| 13 | v0.13 | Stage1 2D 吞吐优化:FILL 增加 32B 整行快路径(ARGB 8 px / RGB565 16 px 一次提交 ROP);BLIT 增加整行源行 fetch + 整行 ROP 写快路径,要求同格式、无翻转/颜色键、32B 对齐、无 scissor,不满足自动回退逐像素;`gfx2d` 32/32、`soc_2d` 3/3;FILL 32×32 1480→1424(-3.8%)、BLIT 32×32 3424→1634(约 -52%)、DRAW 16×16 599→579;hybrid 12922(原 13020,-0.75%);新增 VFlip 行快路径测试;64-bit AXI 未引入 |
+| 14 | v0.14 | 专用 2D 64-bit 通道:CP/SM 保持 32-bit 3 主 AXI,2D 独立 64-bit 端口与双口 DDR;`gfx2d` 64 位 ROP/fetch;hybrid 12922→10500 拍(-18.7%);全量 27 DUT/218 用例 |
 > 每条改动的理由(含被否决的方案,如定点顶点格式)见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

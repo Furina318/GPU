@@ -1,5 +1,14 @@
-; clear.s — 用单一颜色填充整个帧缓冲
-; 常量: [0]=N(像素数) [4]=color(ARGB8888) [8]=stride_elems
+; clear.s — 用"随时间变化"的颜色填充整个帧缓冲(逐帧动画的最小内核)
+; 常量: [0]=N(像素数) [4]=base_color(ARGB8888, 第 0 帧的颜色) [8]=stride_elems
+;       [12]=frame(host 每帧改这一个字) [16]=speed(每帧色相推进量, 默认 6)
+; 颜色公式(与 sw/verify/cases_builtin.h 的 clear_color 逐位一致):
+;   t = frame * speed              (uint32 截断)
+;   r = tri(t + base_r)   g = tri(2t + base_g)   b = tri(3t + base_b)
+;   tri(x): x &= 511; 取 0..255 的三角波(x<256 时 x,否则 511-x)
+;   color = (base & 0xFF000000) | r<<16 | g<<8 | b
+; 三个通道速率 1:2:3、初相来自 base_color ⇒ 色相平滑流动;t==0 时
+; tri(base_ch)==base_ch,所以第 0 帧恰好等于 base_color,--param 4=... 行为不变。
+; 三角波没有回绕突变(加色法在通道 255 处会瞬间反转,看起来像闪一下)。
 ; 驱动契约: stride_elems == num_warps*8(必须严格相等!各 warp 的 idx = tid + wid*8
 ;   恰好覆盖 0..num_warps*8-1 且无重叠无空洞,前提就是这个步长;写成 ≥8 会漏元素)
 ; divu 除零会给出全 1,所以 stride_elems 不能为 0;N = 0 由下面的 T==0 判定挡住
@@ -7,8 +16,44 @@
         lui   r10, 0x10000        ; fb_base(4KB 对齐 ⇒ 一条 lui 就够,§4.2)
         lui   r9,  0x2000         ; const_base = 0x0200_0000
         ld.g  r11, 0(r9)          ; N        ← 8 lane 同地址 → 合并器广播
-        ld.g  r12, 4(r9)          ; color
+        ld.g  r12, 4(r9)          ; base_color
         ld.g  r13, 8(r9)          ; stride_elems
+        ld.g  r19, 12(r9)         ; frame
+        ld.g  r20, 16(r9)         ; speed
+        mul   r26, r19, r20       ; t = frame*speed(32 位截断,与 C++ uint32 一致)
+        slli  r25, r26, 1         ; 2t
+        add   r28, r25, r26       ; 3t
+        addi  r27, r0, 255        ; alpha = base & 0xFF000000(0xFF000000 = 255<<24)
+        slli  r27, r27, 24
+        and   r27, r27, r12
+        srli  r21, r12, 16        ; r = tri(t + base_r)
+        andi  r21, r21, 0xFF
+        add   r21, r21, r26
+        srli  r24, r21, 8         ; bit8 = 0 ⇒ 上升沿(x&0xFF); 1 ⇒ 下降沿(~x&0xFF)
+        andi  r24, r24, 1
+        sub   r24, r0, r24        ; 0 或 -1(0xFFFFFFFF)
+        xor   r21, r21, r24       ; 等价于条件取反低 8 位,无 selp 时的分支less写法
+        andi  r21, r21, 0xFF
+        slli  r21, r21, 16
+        srli  r22, r12, 8         ; g = tri(t + base_g)
+        andi  r22, r22, 0xFF
+        add   r22, r22, r25       ; g 的相位用 2t
+        srli  r24, r22, 8
+        andi  r24, r24, 1
+        sub   r24, r0, r24
+        xor   r22, r22, r24
+        andi  r22, r22, 0xFF
+        slli  r22, r22, 8
+        andi  r23, r12, 0xFF      ; b = tri(3t + base_b)
+        add   r23, r23, r28
+        srli  r24, r23, 8
+        andi  r24, r24, 1
+        sub   r24, r0, r24
+        xor   r23, r23, r24
+        andi  r23, r23, 0xFF
+        or    r12, r21, r22       ; color = alpha | r | g | b
+        or    r12, r12, r23
+        or    r12, r12, r27
         tmov  r16, tid            ; lane id
         wmov  r15, wid            ; warp id
         slli  r15, r15, 3

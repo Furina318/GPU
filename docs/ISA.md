@@ -609,25 +609,24 @@ add  r3, r1, r2         ; 无前缀 = @p0 = 不谓词化
 
 | 类别(§1 的条数) | 被内核覆盖 | **未被内核覆盖,必须另做定向单元测试** |
 |---|---|---|
-| 整数 ALU(15) | `add`(§7 各处)、`divu`(§7.1)、`sub` `and` `srl`(§7 覆盖表里的 `anim`/`car`/`car_vtx` 演示内核) | `or` `xor` `sll` `sra` `slt` `sltu` `mul` `div` `rem` `remu`(10 条) |
+| 整数 ALU(15) | `add` `sub` `and` `or` `xor` `mul` `divu`(§7.1 的 `clear`)、`srl`(`anim`) | `sll` `sra` `slt` `sltu` `div` `rem` `remu`(7 条) |
 | FP32 算术(7) | `fadd` `fsub`(§7.4 取负)`fmul`(§7.2/§7.3) | `fmin` `fmax` `f2i` `i2f`,以及 NaN/次正规/f2i 饱和的边界向量 |
 | 融合乘加(5) | `fma.f32`(§7.2/§7.3)、`imad`(§7.2/§7.3) | `fmsub.f32` `fnmsub.f32` `fnmadd.f32`(符号组合必须逐条测) |
 | setp(1 条指令 / 18 种编码) | 条件 `eq`(§7.1 的 T==0 判定)`ltu` `ne` `flt` | 条件 `lt` `ge` `le` `gt`、无符号 `geu`/`leu`/`gtu`、FP 的 `feq`/`fne`/`fge`/`fle`/`fgt`(12 种编码) |
-| 立即数 ALU(9) | `addi` `slli`、`srli` `andi`(`anim`/`car`) | `slti` `sltiu` `xori` `srai` `ori`(5 条) |
+| 立即数 ALU(9) | `addi` `slli`、`srli` `andi`(`anim`) | `slti` `sltiu` `xori` `srai` `ori`(5 条) |
 | 大立即数(1) | `lui` | — |
 | 访存(4) | `ld.g` `st.g` `ld.s` `st.s`、合并 burst、共享广播 | 子 burst、bank 冲突、BAD_ALIGN 错误路径 |
 | 控制与特殊(5) | `ipdom` `bar.sync` `exit` `tmov` `wmov` | SIMT_OVF / BAR_DIVERGENT / ERR_NO_RECOV 等**错误路径**,栈深 2 与 8 |
 | 分支(1) | `br.simt`(均匀与发散两种情形) | — |
 
-> 合计: 48 条里 **26 条**被内核实际执行过,**22 条**只有定向单元测试能覆盖(setp 按"1 条指令、18 种编码"计,其中 4 种编码被覆盖:`eq`/`ne` 走有符号、`ltu` 走无符号、`flt` 走 FP)。
+> 合计: 48 条里 **29 条**被内核实际执行过,**19 条**只有定向单元测试能覆盖(setp 按"1 条指令、18 种编码"计,其中 4 种编码被覆盖:`eq`/`ne` 走有符号、`ltu` 走无符号、`flt` 走 FP)。
 >
-> 这张表的数字是**跑出来的,不是估的**:`sim/simulator --check` 每个内核跑完会打印"指令分布",六个内核的并集即上表(复算脚本见本节末的可执行自检清单)。
+> 这张表的数字是**跑出来的,不是估的**:`sim/simulator --check` 每个内核跑完会打印"指令分布",五个内核的并集即上表(复算脚本见本节末的可执行自检清单)。
 >
-> **`sw/kernels/` 里还有三个演示内核**(不在 §7.1-§7.4 的 ISA 验收序列里,是"能动的画面"):
-> `anim.s`(斜条纹背景 + 弹跳菱形块 ⇒ `sim/simulator` 的 `make anim`)、`car.s`(草地/公路/虚线 + 透明键精灵小车,
-> 每个线程算一批像素 ⇒ `make car-shader`)与 `car_vtx.s`(每 lane 只算一个顶点、共 6 个顶点, 交给 2D 引擎光栅化 ⇒ `make car`);
-> `car.s` 与 `car_vtx.s` 画的是**同一幅画**, 用来对比"像素由 SIMT 核算"与"像素由固定功能单元算"(GFX.md §9.3)。`car_vtx.s` 没有引入新的指令: 它用的 `fma.f32`/`imad`/`setp.eq|ne|ltu`/谓词化 `mov`/`st.g` 都已在覆盖表里;
-> 它们的价值在"把 ISA 用满"(谓词拼复合条件、`imad` 算精灵地址、环绕距离用 `and` 取模)与"给人看",详细用法见 `sw/demo/README.md`。
+> **`sw/kernels/` 里还有一个演示内核** `anim.S`(斜条纹背景 + 弹跳菱形块 ⇒ `sim/simulator` 的
+> `make anim`):它的价值在"把 ISA 用满"(谓词拼复合条件、`imad` 算地址、环绕距离用 `and` 取模)与
+> "给人看",详细用法见 `sw/demo/README.md`。2D 引擎的像素工作不再由逐像素内核承担,改由
+> `sw/tests/gfx2d_ops/` 的清单用例驱动(见 `sw/frontend/README.md`)。
 
 - **clear/gouraud/matmul 三个内核的分支全是均匀的**(循环控制由全体 lane 相同的标量计数器驱动),所以它们**完全不碰 SIMT 栈**;§7.4 专门给一个真发散的 kernel 来验证栈
 - **本文档的可执行自检**(改 ISA 或改内核后跑 `cd sim/simulator && make test`):
@@ -636,11 +635,12 @@ add  r3, r1, r2         ; 无前缀 = @p0 = 不谓词化
   - `tests/run_tests.py` —— 四个内核的结果校验 + §2.6 的每条架构错误 + 运行模式,共 56 项
   - `tests/*.S` —— 错误路径与栈压力的测试内核(`err_misalign`/`err_bar_div`/`err_deadlock`/`err_recov`/`err_mmio`/`nested7`/`spin`)
 
-### 7.1 clear: 帧缓冲填充(谓词 + 合并访存 + 均匀循环)
+### 7.1 clear: 帧缓冲填充 + 逐帧变色(谓词 + 合并访存 + 均匀循环)
 
 ```
-; clear.s — 用单一颜色填充整个帧缓冲
-; 常量: [0]=N(像素数) [4]=color(ARGB8888) [8]=stride_elems
+; clear.s — 用"随时间变化"的颜色填充整个帧缓冲(逐帧动画的最小内核)
+; 常量: [0]=N(像素数) [4]=base_color(ARGB8888,第 0 帧的颜色) [8]=stride_elems
+;       [12]=frame(host 每帧改这一个字) [16]=speed(每帧色相推进量)
 ; 驱动契约: stride_elems == num_warps*8(必须严格相等!各 warp 的 idx = tid + wid*8
 ;   恰好覆盖 0..num_warps*8-1 且无重叠无空洞,前提就是这个步长;写成 ≥8 会漏元素)
 ; divu 除零会给出全 1,所以 stride_elems 不能为 0;N = 0 由下面的 T==0 判定挡住
@@ -650,6 +650,12 @@ add  r3, r1, r2         ; 无前缀 = @p0 = 不谓词化
         ld.g  r11, 0(r9)          ; N        ← 8 lane 同地址 → 合并器广播
         ld.g  r12, 4(r9)          ; color
         ld.g  r13, 8(r9)          ; stride_elems
+        ld.g  r19, 12(r9)         ; frame
+        ld.g  r20, 16(r9)         ; speed
+        mul   r26, r19, r20       ; t = frame*speed
+        ; 三个通道各走一条三角波: r=tri(t+base_r) g=tri(2t+base_g) b=tri(3t+base_b)
+        ; tri(x): x&511 在 0..255 上升、256..511 下降;t==0 时 tri(base_ch)==base_ch
+        ; (下面省略这段 ~30 条整数运算,完整展开见 sw/kernels/clear.S)
         tmov  r16, tid            ; lane id
         wmov  r15, wid            ; warp id
         slli  r15, r15, 3
@@ -684,7 +690,9 @@ done:
 - **N = 0 时 T = 0 ⇒ 死循环**: do-while 会先执行一次循环体再比较 `i != T`,而那时 i = 1、T = 0,之后 i 只会继续增加、永不等于 0。用 `setp.eq p3, r17, r0` + 均匀跳转把退化情形挡在循环之外(代价:2 条指令,在循环外)
 - **`stride_elems`(本内核,元素单位)与 §7.2 的 `stride_bytes`(字节单位)必须不同名**:单位不同却同名,错一个 ×4 就是整屏错位
 
-**这个内核验证了什么**: `tmov`/`wmov`、常量广播读、谓词化 warp 级存储、跨 lane 合并 burst、均匀条件分支(含显式收敛点)、`divu`、常量物化(`lui`)。
+**为什么"延时变色"要放在内核里而不是每帧重发颜色**: 常量区每帧只改 `frame` 一个字,`base_color`/`speed` 不动;颜色公式(含三角波的下降沿)由内核算,参考模型用同一套整数运算,才能逐位对齐。若改成 host 端算色再下发,`--param 4=…` 这类覆盖语义会更复杂,而且每帧多一次 3 字 PARAMS。
+
+**这个内核验证了什么**: `tmov`/`wmov`、常量广播读、谓词化 warp 级存储、跨 lane 合并 burst、均匀条件分支(含显式收敛点)、`divu`、`mul`、`add`/`sub`/`and`/`or`/`xor`/`andi`/`srli`/`slli`、常量物化(`lui`)。
 
 ### 7.2 gouraud: 顶点变换(FP32 + 谓词化访存 + imad)
 

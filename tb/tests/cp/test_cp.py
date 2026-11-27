@@ -768,3 +768,109 @@ async def test_async_launch_timeout(dut):
     sb.check_int(code, E.CPERR_TIMEOUT, "CP_ERROR = TIMEOUT")
     sb.check_int(tb.mem.peek(sem), 0, "超时不写信号量")
     sb.report()
+
+
+# ─────────────────────────── CP-? 异步 2D ───────────────────────────
+@cocotb.test()
+async def test_async_2d_completes_and_signals(dut):
+    """异步 2D: 2D 还在跑时 CP 继续执行 SIGNAL; 完成监视器补信号量/IRQ。"""
+    sb = Scoreboard("async-2d")
+    tb = CpTb(dut)
+    await tb.bring_up()
+    tb.eng.run_cycles = 120
+    tb.q.pad = 64
+
+    sem = E.SEM_BASE + 1 * 4
+    marker = E.SEM_BASE + 2 * 4
+    await tb.q.submit(E.make_cmd(E.CMD_2D_FILL,
+                                 [E.FB_BASE, 0x1122_3344, 0, (8 << 16) | 8],
+                                 signal_id=1, flags=E.CFLAG_ASYNC_2D))
+    await tb.q.submit(E.make_cmd(E.CMD_SIGNAL, [marker, 0xA5A5_5A5A]))
+    await tb.q.submit(E.make_cmd(E.CMD_WAIT, [sem, 1]))
+    await tb.q.doorbell()
+
+    seen = False
+    overlapped = False
+    for _ in range(120):
+        if tb.mem.peek(marker) == 0xA5A5_5A5A:
+            seen = True
+            overlapped = bool(tb.eng.busy)
+            break
+        await RisingEdge(dut.clk)
+    sb.check_int(seen, 1, "2D 未完成时 CP 已执行后续 SIGNAL")
+    sb.check_int(overlapped, 1, "SIGNAL 时 2D 仍在跑(真正重叠)")
+
+    await E.wait_idle(dut)
+    sb.check_int(await E.axil_read(dut, E.MMIO_CP_ERROR), E.CPERR_NONE, "无 CP 错误")
+    sb.check_int(tb.mem.peek(sem), 1, "2D 完成信号量")
+    sb.check_int(len(tb.eng.cmds), 1, "只提交一条 2D")
+    sb.check_int((await E.axil_read(dut, E.MMIO_IRQ_STATUS)) & (1 << 3), 1 << 3,
+                 "IRQ_2D_DONE")
+    sb.report()
+
+
+@cocotb.test()
+async def test_async_2d_engine_fault(dut):
+    """异步 2D 引擎报错: CP_ERROR=ENGINE_FAULT, 不写信号量。"""
+    sb = Scoreboard("async-2d-fault")
+    tb = CpTb(dut)
+    await tb.bring_up()
+    tb.eng.run_cycles = 200
+    tb.q.pad = 64
+    sem = E.SEM_BASE + 1 * 4
+    await tb.q.submit(E.make_cmd(E.CMD_2D_FILL,
+                                 [E.FB_BASE, 0x1122_3344, 0, (8 << 16) | 8],
+                                 signal_id=1, flags=E.CFLAG_ASYNC_2D))
+    await tb.q.doorbell()
+    for _ in range(80):
+        if tb.eng.busy:
+            break
+        await RisingEdge(dut.clk)
+    tb.eng.error = 1
+    tb.eng.err_code = 7
+
+    code = 0
+    for _ in range(300):
+        code = await E.axil_read(dut, E.MMIO_CP_ERROR)
+        if code != 0:
+            break
+        await RisingEdge(dut.clk)
+    sb.check_int(code, E.CPERR_ENGINE_FAULT, "CP_ERROR = ENGINE_FAULT")
+    sb.check_int(tb.mem.peek(sem), 0, "出错不写信号量")
+    sb.report()
+
+
+@cocotb.test()
+async def test_async_2d_timeout(dut):
+    """异步 2D 等不到 DONE: CP_ERROR=TIMEOUT, 不写信号量。"""
+    sb = Scoreboard("async-2d-timeout")
+    tb = CpTb(dut)
+    await tb.bring_up(timeout_cycles=20)
+    tb.eng.run_cycles = 400
+    tb.q.pad = 64
+    sem = E.SEM_BASE + 1 * 4
+    await tb.q.submit(E.make_cmd(E.CMD_2D_FILL,
+                                 [E.FB_BASE, 0x1122_3344, 0, (8 << 16) | 8],
+                                 signal_id=1, flags=E.CFLAG_ASYNC_2D))
+    await tb.q.doorbell()
+    code = 0
+    for _ in range(400):
+        code = await E.axil_read(dut, E.MMIO_CP_ERROR)
+        if code != 0:
+            break
+        await RisingEdge(dut.clk)
+    sb.check_int(code, E.CPERR_TIMEOUT, "CP_ERROR = TIMEOUT")
+    sb.check_int(tb.mem.peek(sem), 0, "超时不写信号量")
+    sb.report()
+
+
+@cocotb.test()
+async def test_async_2d_flush_is_sync_only(dut):
+    """2D_FLUSH 是显式屏障, 不允许 ASYNC_2D 标志。"""
+    sb = Scoreboard("async-2d-flush")
+    tb = CpTb(dut)
+    await tb.bring_up()
+    await tb.q.submit(E.make_cmd(E.CMD_2D_FLUSH, [], flags=E.CFLAG_ASYNC_2D))
+    code = await tb.q.run_expect_error()
+    sb.check_int(code, E.CPERR_CMD, "异步 FLUSH 被拒")
+    sb.report()

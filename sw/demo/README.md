@@ -6,13 +6,11 @@
 |---|---|
 | `sw/demo/demo.hpp` | **公共框架**(header-only): 所有 demo 共用的样板 |
 | `sw/demo/anim.cpp` + `sw/kernels/anim.S` | demo 1: 画面**由 shader 逐像素算出来** |
-| `sw/demo/car.cpp` + `sw/kernels/car_vtx.S` | demo 2(默认): **2D 引擎**画 —— shader 只算 6 个顶点, 填充/搬移/光栅化交给固定功能单元 |
-| `sw/demo/car.cpp --shader` + `sw/kernels/car.S` | demo 2(另一条路): 逐像素 shader 版, 与上面**同一幅画** |
 | `sw/demo/d3d.hpp` | 3D demo 的**公共框架**(header-only): 向量/矩阵/相机/网格/`Frame`(寄存器+上传+清屏+draw)/`View` |
-| `sw/demo/cube.cpp` | demo 3: **3D 引擎**画 —— 旋转立方体, Y/X 双轴翻滚 |
-| `sw/demo/pyramid.cpp` | demo 4: N 棱锥(RGB565 像素格式) |
-| `sw/demo/blocks.cpp` | demo 5: 半透明方块场(alpha 混合 + 深度) |
-| `sw/demo/split.cpp` | demo 6: 左右分屏对比**深度测试开/关**(一帧两次 draw + 裁剪框) |
+| `sw/demo/cube.cpp` | demo 2: **3D 引擎**画 —— 旋转立方体, Y/X 双轴翻滚 |
+| `sw/demo/pyramid.cpp` | demo 3: N 棱锥(RGB565 像素格式) |
+| `sw/demo/blocks.cpp` | demo 4: 半透明方块场(alpha 混合 + 深度) |
+| `sw/demo/split.cpp` | demo 5: 左右分屏对比**深度测试开/关**(一帧两次 draw + 裁剪框) |
 
 驱动直接链接模拟器静态库 `sim/simulator/build/libsimu.a`,用与真实驱动相同的命令路径
 (`LOAD_KERNEL` → 逐帧 `PARAMS/LAUNCH/WAIT` → 读回帧缓冲)
@@ -36,7 +34,7 @@
 | `params_for(FrameCtx)` | **每帧参数块**(与内核常量布局一一对应) |
 | `verify(fb, params, ctx)` | 参考模型逐像素校验(空 = 不校验) |
 | `extra_cmds(cp, ctx, err)` | **每帧的附加命令**: 在 LAUNCH 之后、WAIT 之前提交(2D 引擎命令走这里) |
-| `image_override()` | 镜像替换(命令行没给 `--image` 时生效): `car --shader` 靠它切到另一个内核 |
+| `image_override()` | 镜像替换(命令行没给 `--image` 时生效): 例如切到备用内核 |
 | `custom_opt(opt, val)` | demo 特有选项(返回 1=已处理 / 0=不归我 / -1=错误) |
 | `extra_usage` | 追加进 `--help` 的文本 |
 
@@ -46,8 +44,8 @@
 
 - 一帧 = `PARAMS(0, params)` → `LAUNCH(entry, warps, flags, signal_id=0)` → *(可选 `extra_cmds`)*
   → `WAIT(SEM[0] >= frame+1)`;`signal_id=0` 被框架占用: LAUNCH 完成时 `SEM[0] += 1`(§4.3),出错不打信号量;
-- 2D 命令写在 `extra_cmds` 里(见 `car.cpp`): 它们排在 LAUNCH 之后 ⇒ 队列顺序天然保证"顶点算完再画",
-  同时 `2D_DRAW` 还带上 `wait_id=0` 把依赖显式写出来(GFX.md §7.1);
+- 2D/3D 命令写在 `extra_cmds` 里(见 `cube.cpp`): 它们排在 LAUNCH 之后 ⇒ 队列顺序天然保证
+  "顶点算完再画", 也可以带上 `wait_id` 把依赖显式写出来(GFX.md §7.1);
 - 驱动契约: stride 类参数必须严格等于 `warps*8`(各内核注释里都有说明);
 - 驱动契约: 框架建好 CP 后立刻 `cp.set_submit_pad(64)` —— 每条命令补到 64B 边界(CMDS §2 的约定)。
   变长命令 + 4096B 的环, 不补齐时会在某一帧正好剩 4 字节, 而 `NOP` 至少 2 字(§6.1)⇒ 没有合法填法;
@@ -58,7 +56,7 @@
 
 1. 写内核 `sw/kernels/foo.S`(常量区布局写进头注释);
 2. 写驱动 `sw/demo/foo.cpp`: 参数块 (可选 + 参考模型) + 填 `Spec`,最后 `return demo::run(argc, argv, spec);`
-3. `sim/simulator/Makefile` 里 `DEMOS += foo` 并仿照 anim/car 加一个运行入口;
+3. `sim/simulator/Makefile` 里 `DEMOS += foo` 并仿照 anim/cube 加一个运行入口;
 4. `make foo [DEMO_ARGS=...]`。
 
 ## 通用命令行选项
@@ -76,10 +74,8 @@
 
 ```bash
 cd sim/simulator
-make demo                                  # 编译全部 demo(anim、car、cube、pyramid、blocks、split)
+make demo                                  # 编译全部 demo(anim、cube、pyramid、blocks、split)
 make anim DEMO_ARGS="--ascii --fps 20"     # 终端真彩色动画(SSH 里也能看)
-make car  DEMO_ARGS="--view"               # 2D 引擎路径;按 ESC/关窗退出
-make car-shader DEMO_ARGS="--ascii"        # 同一幅画, 但由逐像素 shader 算
 make cube                                  # 3D 引擎: SDL 窗口里旋转的立方体(默认一直转)
 make cube DEMO_ARGS="--ascii --frames 60"  # 没有图形环境时: 终端真彩色
 make cube DEMO_ARGS="--rot 4 --rotx 3"     # 绕 Y 与绕 X **同时**转(Y/X 双轴翻滚)
@@ -88,31 +84,6 @@ make blocks                                # 半透明方块场(alpha 混合的�
 make split                                 # 左右分屏: 左边深度测试正确, 右边 ALWAYS
 ffmpeg -framerate 30 -i /tmp/frames/frame_%04d.ppm out.mp4    # PPM 序列合成视频
 ```
-
-## car demo: 两种画法, 同一幅画
-
-`make car`(默认)与 `make car-shader` 渲染的是**同一场景**,区别只在谁来画像素:
-
-| | 默认(2D 引擎) | `--shader`(逐像素) |
-|---|---|---|
-| 内核 | `car_vtx.S`: 每个 lane 算一个顶点 | `car.S`: 每个线程算一批像素 |
-| 每帧命令 | `PARAMS → LAUNCH → SET_REG → FILL → BLIT → DRAW → WAIT` | `PARAMS → LAUNCH → WAIT` |
-| 背景(草地/公路/虚线) | `2D_FILL`(固定功能, 不占发射槽) | 每像素用 `setp` 拼条件 |
-| 小车精灵 | `2D_BLIT` + 颜色键(`COLKEY_EN`) | 每像素 `ld.g` 精灵位图 + 透明键判断 |
-| 车顶高光 | `2D_DRAW`(shader 算顶点 + 重心插值 + `SRC_OVER` 混合) | 无 |
-| 参考模型 | 背景公式 + 精灵合成 + 高光几何(面积 = `body_w×body_h`) | 背景公式 + 精灵合成(全图逐像素) |
-| 成本口径 | launch/顶点与引擎像素**分开计** | SM 发射槽（含像素计算） |
-
-这就是 GFX.md §1 里"顶点由 shader 算、像素由 2D 引擎算"的分工示例。**不要把 demo 打印的周期
-当作整帧成本**：它只覆盖 `PARAMS → LAUNCH` 的顶点阶段；2D 引擎的像素工作在同一份命令流里另计，
-且占主口带宽。把两者直接相比会得到数量级上的错误结论（GFX §9.3）。
-注意高光是**平色**的: 同色顶点经重心插值后逐像素为常量, demo 的参考模型才能精确对拍;
-渐变的插值由 `make test` 的 `draw_blend` 用例守(GFX.md §5.4)。
-
-`--shader` 路径与默认路径的背景/精灵像素**必须完全一致** —— 这不是巧合: 两条路用的
-虚线相位(8px 实/8px 虚)、精灵位图与配色都来自同一个 `Scene` 结构, 参考模型也是同一份。
-
----
 
 ## cube demo: 3D 引擎(没有内核参与)
 

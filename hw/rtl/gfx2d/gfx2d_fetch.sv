@@ -9,7 +9,8 @@
 // ============================================================================
 
 module gfx2d_fetch #(
-    parameter int LINES = 4
+    parameter int LINES  = 4,
+    parameter int DATA_W = 32
 ) (
     input  wire        clk,
     input  wire        rst,
@@ -21,6 +22,9 @@ module gfx2d_fetch #(
     input  wire [31:2]  req_addr,
     output logic       rsp_valid,
     output logic [31:0] rsp_data,
+    output logic       rsp_hit,
+    output logic [31:0] rsp_hit_data,
+    output logic [7:0][31:0] rsp_line_data,
     output logic       rsp_err,
     output logic       busy,
 
@@ -34,7 +38,7 @@ module gfx2d_fetch #(
 
     input  wire         m_rvalid,
     output logic        m_rready,
-    input  wire [31:0]  m_rdata,
+    input  wire [DATA_W-1:0] m_rdata,
     input  wire [1:0]   m_rresp,
     input  wire         m_rlast
 );
@@ -88,11 +92,15 @@ module gfx2d_fetch #(
 
     assign req_ready = (state == S_IDLE) && !rsp_valid;
     assign busy      = (state != S_IDLE) || rsp_valid;
+    assign rsp_hit   = (state == S_IDLE) && req_valid && hit;
+    assign rsp_hit_data = data_mem[hit_idx][req_addr[4:2]];
+    // 行快路径用: 命中取命中行, miss 时取刚填好的 victim 行.
+    assign rsp_line_data = (state == S_IDLE) ? data_mem[hit_idx] : data_mem[victim];
 
     assign m_arvalid = (state == S_AR);
     assign m_araddr  = {req_line_q, 5'b0};
-    assign m_arlen   = 8'd7;
-    assign m_arsize  = 3'b010;
+    assign m_arlen   = (DATA_W == 64) ? 8'd3 : 8'd7;
+    assign m_arsize  = (DATA_W == 64) ? 3'b011 : 3'b010;
     assign m_arburst = 2'b01;
     assign m_rready  = (state == S_READ);
 
@@ -146,10 +154,17 @@ module gfx2d_fetch #(
                 end
                 S_READ: begin
                     if (m_rvalid) begin
-                        data_mem[victim][beat] <= m_rdata;
+                        if (DATA_W == 64) begin
+                            data_mem[victim][beat * 2]     <= m_rdata[31:0];
+                            data_mem[victim][beat * 2 + 1] <= 32'(m_rdata >> 32);
+                            if ((beat * 2) == req_word_q)     rsp_data <= m_rdata[31:0];
+                            if ((beat * 2 + 1) == req_word_q) rsp_data <= 32'(m_rdata >> 32);
+                        end else begin
+                            data_mem[victim][beat] <= m_rdata[31:0];
+                            if (beat == req_word_q) rsp_data <= m_rdata[31:0];
+                        end
                         if (m_rresp != 2'b00) err_q <= 1'b1;
-                        if (beat == req_word_q) rsp_data <= m_rdata;
-                        if (m_rlast || (beat == 3'd7)) begin
+                        if (m_rlast || (beat == ((DATA_W == 64) ? 3'd3 : 3'd7))) begin
                             vld[victim]     <= (m_rresp == 2'b00) && !err_q;
                             tag_mem[victim] <= req_line_q;
                             rr              <= victim + 1'b1;

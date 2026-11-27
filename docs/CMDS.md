@@ -105,7 +105,8 @@ word2..: 命令参数(各命令自定,见 §4/§6)
 | 0 | SYNC | 该命令完成前,CP 不取后续命令(强制串行点) |
 | 1 | IRQ_ON_DONE | 完成时置 `IRQ_STATUS[IRQ_CMD_DONE]`(§7.4) |
 | 2 | ASYNC_LAUNCH | **仅 `LAUNCH` 可用**: 分发后 CP 不阻塞, 完成监视器在 `SM_DONE` 时补信号量/IRQ(§4.3) |
-| 3..7 | 保留 | **必须为 0**,否则 `CMD_ERROR` |
+| 3 | ASYNC_2D | **仅 2D 命令(0x10..0x17)可用, `2D_FLUSH` 除外**: CP 分发后不阻塞, 完成监视器在 `2D_STATUS.DONE` 时补信号量/IRQ(§4.4) |
+| 4..7 | 保留 | **必须为 0**,否则 `CMD_ERROR` |
 
 > 保留字段不定义,实现者就会各写一个含义:**保留位非 0 一律报 `CMD_ERROR`**(与 ISA 的 `ILLEGAL_INSTR` 同一原则),不静默忽略。
 
@@ -217,7 +218,19 @@ CP 连续打包(ISA §2.2 的硬性规则):
 **异步 LAUNCH(`cmd_flags[2] = 1`)**: CP 分发后立即推进 `HEAD` 继续取下一条命令, 不阻塞;完成监视器在 `SM_DONE` 时补 `SEM[signal_id] += 1` 与 `IRQ_LAUNCH_DONE`, SM 报错/超时则置 `CP_ERROR` 且不写信号量。异步 kernel 在跑时:
 - `LOAD_KERNEL` 允许执行, 写入**非活跃 bank**(双 I-SRAM bank), 为下一个 kernel 预加载;
 - `WAIT` / `PARAMS` / 下一次 `LAUNCH` / `FENCE` 会先等 kernel 空闲再执行(常量区与下一 kernel 不能被并发改写);
-- `SIGNAL` / `WRITE_REG` / `READ_REG` / `IRQ` / `NOP` 可以继续执行。
+
+### 4.4 异步 2D(`cmd_flags[3] = 1`)
+
+`ASYNC_2D` 只允许出现在 2D 命令 `0x10..0x17` 上，`2D_FLUSH` 必须同步执行（带 bit3 ⇒ `CMD_ERROR`）。
+CP 把命令头与参数完整交给 2D 引擎后立即推进 `HEAD`，不等待引擎完成；同一时刻最多一条异步 2D 在飞。
+
+- 下一条 **2D 命令**、`WAIT`、`FENCE` 会先等当前异步 2D 完成；`LAUNCH` / `PARAMS` / `LOAD_KERNEL` /
+  `SIGNAL` / `WRITE_REG` / `READ_REG` / `IRQ` / `NOP` 可以继续执行，从而与 shader 重叠。
+- 完成判据是 `2D_STATUS.BUSY=0 && DONE=1`；成功时若有 `signal_id` 则补 `SEM[signal_id] += 1` 与
+  `IRQ_2D_DONE`，`IRQ_ON_DONE` 置位时同时补 `IRQ_CMD_DONE`。
+- 引擎报错（`2D_STATUS.ERROR`）⇒ `CP_ERROR=ENGINE_FAULT`，不写信号量；超时 ⇒ `CP_ERROR=TIMEOUT`，不写信号量。
+- `2D_FLUSH` 是显式屏障：它等待之前所有 2D 写缓冲落到内存，供后续 `FENCE`/shader 读取。
+- `2D_STATUS` 的 `DONE` 在新命令头被引擎接受时清 0，因此完成监视器不会把上一条命令的 `DONE` 当成新命令完成。
 
 ---
 

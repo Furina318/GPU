@@ -86,6 +86,18 @@ SOC_SOURCES = (
 )
 
 DUTS: dict[str, Dut] = {
+    "axi_width_up": Dut(
+        name="axi_width_up",
+        toplevel="axi_width_up_wrap",
+        sources=[
+            RTL_DIR / "mem" / "axi_width_up.sv",
+            TB_RTL_DIR / "axi_ram_model.sv",
+            TB_RTL_DIR / "axi_width_up_wrap.sv",
+        ],
+        test_module="tests.mem.test_axi_width_up",
+        essential=False,
+        include_dirs=RTL_INCLUDES,
+    ),
     # -- leaf blocks, purely combinational: cheapest place to start --------
     "fpu_decoder": Dut(
         name="fpu_decoder",
@@ -199,6 +211,25 @@ DUTS: dict[str, Dut] = {
         parameters={"DDR_WORDS": 1 << 19},
         test_module="tests.gfx2d.test_soc_2d",
     ),
+    "gfx2d64": Dut(
+        name="gfx2d64",
+        toplevel="gfx2d_wrap",
+        sources=(
+            GFX2D_DIR / "gfx2d_regs.sv",
+            GFX2D_DIR / "gfx2d_rop.sv",
+            GFX2D_DIR / "gfx2d_cmd.sv",
+            GFX2D_DIR / "gfx2d_fetch.sv",
+            GFX2D_DIR / "gfx2d_blend.sv",
+            GFX2D_DIR / "gfx2d.sv",
+            TB_RTL_DIR / "axi_ram_model.sv",
+            TB_RTL_DIR / "gfx2d_wrap.sv",
+        ),
+        test_module="tests.gfx2d.test_gfx2d",
+        essential=False,
+        include_dirs=RTL_INCLUDES,
+        parameters={"DATA_W": 64, "RAM_WORDS": 1 << 14},
+    ),
+
     "gfx2d": Dut(
         name="gfx2d",
         toplevel="gfx2d_wrap",

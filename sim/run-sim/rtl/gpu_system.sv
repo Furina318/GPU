@@ -309,18 +309,29 @@ module gpu_system #(
                              (|gm1_arid) | (|gm1_awid) | (|gm1_bid) |
                              (|arb_arid) | (|arb_awid) | (|m_arsize) | (|m_awsize) |
                              (|m_arburst) | (|m_awburst) |
-                             (|cp_sm_err_clr) | (|sm_core_busy) | (|sm_gm_busy);
+                             (|cp_sm_err_clr) | (|sm_core_busy) | (|sm_gm_busy) |
+                             (|d_arsize) | (|d_awsize) | (|d_arburst) | (|d_awburst);
     /* verilator lint_on UNUSEDSIGNAL */
 
     // 0 = CP, 1 = SM0, 2 = SM1, 3 = 2D
-    logic [3:0]        a_arvalid, a_arready, a_rvalid, a_rready, a_rlast;
-    logic [3:0]        a_awvalid, a_awready, a_wvalid, a_wready, a_wlast;
-    logic [3:0]        a_bvalid, a_bready;
-    logic [3:0][31:0]  a_araddr, a_awaddr, a_rdata, a_wdata;
-    logic [3:0][7:0]   a_arlen, a_awlen;
-    logic [3:0][2:0]   a_arsize, a_awsize;
-    logic [3:0][1:0]   a_arburst, a_awburst, a_rresp, a_bresp;
-    logic [3:0][3:0]   a_wstrb;
+    logic [2:0]        a_arvalid, a_arready, a_rvalid, a_rready, a_rlast;
+    logic [2:0]        a_awvalid, a_awready, a_wvalid, a_wready, a_wlast;
+    logic [2:0]        a_bvalid, a_bready;
+    logic [2:0][31:0]  a_araddr, a_awaddr, a_rdata, a_wdata;
+    logic [2:0][7:0]   a_arlen, a_awlen;
+    logic [2:0][2:0]   a_arsize, a_awsize;
+    logic [2:0][1:0]   a_arburst, a_awburst, a_rresp, a_bresp;
+    logic [2:0][3:0]   a_wstrb;
+
+    // 2D 专用 64-bit 通道
+    logic        d_arvalid, d_arready, d_rvalid, d_rready, d_rlast;
+    logic        d_awvalid, d_awready, d_wvalid, d_wready, d_wlast;
+    logic        d_bvalid, d_bready;
+    logic [31:0] d_araddr, d_awaddr;
+    logic [63:0] d_rdata, d_wdata;
+    logic [7:0]  d_arlen, d_awlen, d_wstrb;
+    logic [2:0]  d_arsize, d_awsize;
+    logic [1:0]  d_arburst, d_awburst, d_rresp, d_bresp;
 
     // CP 适配器 → 主 0
     cp_mem_adapter u_cp_ad (
@@ -472,7 +483,8 @@ module gpu_system #(
     );
 
     // 2D 固定功能引擎: CP 命令流 + 独立 AXI4 写 master (主 3)
-    gfx2d u_gfx2d (
+
+    gfx2d #(.DATA_W(64)) u_gfx2d (
         .clk         (clk             ),
         .rst         (rst             ),
         .cmd_valid   (cp_eng_valid    ),
@@ -487,36 +499,36 @@ module gpu_system #(
         .err_clr     (cp_eng_err_clr[1]),
         .fb_base     (cp_fb_base      ),
         .rop_max_used(gfx2d_rop_max_used),
-        .m_awvalid   (a_awvalid[3]    ),
-        .m_awready   (a_awready[3]    ),
-        .m_awaddr    (a_awaddr[3]     ),
-        .m_awlen     (a_awlen[3]      ),
-        .m_awsize    (a_awsize[3]     ),
-        .m_awburst   (a_awburst[3]    ),
-        .m_wvalid    (a_wvalid[3]     ),
-        .m_wready    (a_wready[3]     ),
-        .m_wdata     (a_wdata[3]      ),
-        .m_wstrb     (a_wstrb[3]      ),
-        .m_wlast     (a_wlast[3]      ),
-        .m_bvalid    (a_bvalid[3]     ),
-        .m_bready    (a_bready[3]     ),
-        .m_bresp     (a_bresp[3]      ),
-        .m_arvalid   (a_arvalid[3]    ),
-        .m_arready   (a_arready[3]    ),
-        .m_araddr    (a_araddr[3]     ),
-        .m_arlen     (a_arlen[3]      ),
-        .m_arsize    (a_arsize[3]     ),
-        .m_arburst   (a_arburst[3]    ),
-        .m_rvalid    (a_rvalid[3]     ),
-        .m_rready    (a_rready[3]     ),
-        .m_rdata     (a_rdata[3]      ),
-        .m_rresp     (a_rresp[3]      ),
-        .m_rlast     (a_rlast[3]      )
+        .m_awvalid   (d_awvalid    ),
+        .m_awready   (d_awready    ),
+        .m_awaddr    (d_awaddr     ),
+        .m_awlen     (d_awlen      ),
+        .m_awsize    (d_awsize     ),
+        .m_awburst   (d_awburst    ),
+        .m_wvalid    (d_wvalid     ),
+        .m_wready    (d_wready     ),
+        .m_wdata     (d_wdata      ),
+        .m_wstrb     (d_wstrb      ),
+        .m_wlast     (d_wlast      ),
+        .m_bvalid    (d_bvalid     ),
+        .m_bready    (d_bready     ),
+        .m_bresp     (d_bresp      ),
+        .m_arvalid   (d_arvalid    ),
+        .m_arready   (d_arready    ),
+        .m_araddr    (d_araddr     ),
+        .m_arlen     (d_arlen      ),
+        .m_arsize    (d_arsize     ),
+        .m_arburst   (d_arburst    ),
+        .m_rvalid    (d_rvalid     ),
+        .m_rready    (d_rready     ),
+        .m_rdata     (d_rdata      ),
+        .m_rresp     (d_rresp      ),
+        .m_rlast     (d_rlast      )
     );
 
     assign cp_twod_error[7:4] = 4'h0;
 
-    axi_arb #(.NUM_M(4), .ADDR_W(32), .DATA_W(32), .ID_W(4), .LEN_W(8)) u_arb (
+    axi_arb #(.NUM_M(3), .ADDR_W(32), .DATA_W(32), .ID_W(4), .LEN_W(8)) u_arb (
         .clk(clk), .rst(rst),
         .s_arvalid(a_arvalid), .s_arready(a_arready), .s_araddr(a_araddr),
         .s_arlen(a_arlen), .s_arsize(a_arsize), .s_arburst(a_arburst),
@@ -531,47 +543,39 @@ module gpu_system #(
         .m_arlen(m_arlen), .m_arsize(m_arsize), .m_arburst(m_arburst), .m_arid(arb_arid),
         .m_rvalid(m_rvalid), .m_rready(m_rready), .m_rdata(m_rdata),
         .m_rresp(m_rresp), .m_rlast(m_rlast),
-        .m_awvalid(m_awvalid), .m_awready(m_awready), .m_awaddr(m_awaddr),
+        .m_awvalid(m_awvalid), .m_awready(m_awready), .m_awaddr(m_awaddr[31:0]),
         .m_awlen(m_awlen), .m_awsize(m_awsize), .m_awburst(m_awburst), .m_awid(arb_awid),
         .m_wvalid(m_wvalid), .m_wready(m_wready), .m_wdata(m_wdata),
         .m_wstrb(m_wstrb), .m_wlast(m_wlast),
         .m_bvalid(m_bvalid), .m_bready(m_bready), .m_bresp(m_bresp)
     );
 
-    wire [31:0] ddr_araddr = loc_addr(m_araddr);
-    wire [31:0] ddr_awaddr = loc_addr(m_awaddr);
+    wire [31:0] ddr_araddr = loc_addr(m_araddr[31:0]);
+    wire [31:0] ddr_awaddr = loc_addr(m_awaddr[31:0]);
+    wire [31:0] ddr_daraddr = loc_addr(d_araddr);
+    wire [31:0] ddr_dawaddr = loc_addr(d_awaddr);
     wire [31:0] ddr_haaddr = loc_addr(ram_addr);
 
-    axi_ram_model #(.DEPTH_WORDS(DDR_WORDS)) u_ddr (
-        .clk         (clk        ), 
-        .rst         (rst        ),
-        .m_arvalid   (m_arvalid  ), 
-        .m_arready   (m_arready  ), 
-        .m_araddr    (ddr_araddr ),
-        .m_arlen     (m_arlen    ),
-        .m_rvalid    (m_rvalid   ), 
-        .m_rready    (m_rready   ), 
-        .m_rdata     (m_rdata    ),
-        .m_rresp     (m_rresp    ), 
-        .m_rlast     (m_rlast    ),
-        .m_awvalid   (m_awvalid  ), 
-        .m_awready   (m_awready  ), 
-        .m_awaddr    (ddr_awaddr ),
-        .m_awlen     (m_awlen    ),
-        .m_wvalid    (m_wvalid   ), 
-        .m_wready    (m_wready   ), 
-        .m_wdata     (m_wdata    ),
-        .m_wstrb     (m_wstrb    ), 
-        .m_wlast     (m_wlast    ),
-        .m_bvalid    (m_bvalid   ), 
-        .m_bready    (m_bready   ), 
-        .m_bresp     (m_bresp    ),
-        .host_we     (ram_we     ), 
-        .host_addr   (ddr_haaddr ),
-        .host_wdata  (ram_wdata  ), 
-        .host_rdata  (ram_rdata  ),
-        .stat_ar_cnt (ctr_ar     ), 
-        .stat_aw_cnt (ctr_aw     )
+    axi_ram_dual #(.DEPTH_WORDS(DDR_WORDS/2)) u_ddr (
+        .clk(clk), .rst(rst),
+        .a_arvalid(m_arvalid), .a_arready(m_arready), .a_araddr(ddr_araddr),
+        .a_arlen(m_arlen), .a_rvalid(m_rvalid), .a_rready(m_rready),
+        .a_rdata(m_rdata), .a_rresp(m_rresp), .a_rlast(m_rlast),
+        .a_awvalid(m_awvalid), .a_awready(m_awready), .a_awaddr(ddr_awaddr),
+        .a_awlen(m_awlen), .a_wvalid(m_wvalid), .a_wready(m_wready),
+        .a_wdata(m_wdata), .a_wstrb(m_wstrb), .a_wlast(m_wlast),
+        .a_bvalid(m_bvalid), .a_bready(m_bready), .a_bresp(m_bresp),
+        .b_arvalid(d_arvalid), .b_arready(d_arready), .b_araddr(ddr_daraddr),
+        .b_arlen(d_arlen), .b_rvalid(d_rvalid), .b_rready(d_rready),
+        .b_rdata(d_rdata), .b_rresp(d_rresp), .b_rlast(d_rlast),
+        .b_awvalid(d_awvalid), .b_awready(d_awready), .b_awaddr(ddr_dawaddr),
+        .b_awlen(d_awlen), .b_wvalid(d_wvalid), .b_wready(d_wready),
+        .b_wdata(d_wdata), .b_wstrb(d_wstrb), .b_wlast(d_wlast),
+        .b_bvalid(d_bvalid), .b_bready(d_bready), .b_bresp(d_bresp),
+        .stat_a_ar_cnt(ctr_ar), .stat_a_aw_cnt(ctr_aw),
+        .stat_b_ar_cnt(), .stat_b_aw_cnt(),
+        .host_we(ram_we), .host_addr(ddr_haaddr), .host_wdata(ram_wdata),
+        .host_rdata(ram_rdata)
     );
 
     //  性能计数器: 行请求数 = 仲裁器主口上的 AR/AW 握手

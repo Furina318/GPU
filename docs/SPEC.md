@@ -1,6 +1,6 @@
 # SPEC.md —— SimpleGPU 系统规格与模块接口
 
-版本 0.14 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
+版本 0.18 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
 
 > **读者指引**
 >
@@ -57,32 +57,6 @@
 | **内存子系统** | MMIO 从口、DDR/帧缓冲主口、写合并缓冲 | --- | `sim/simulator/src/memory.cpp` |
 | **host 接口** | MMIO 寄存器表 + 命令环 + 信号量区 | `CMDS.md` §2/§7/§10 | 同上 |
 
-### 1.1 实现状态矩阵
-
-“已实现/未实现”在本仓库有四个层次：规格、C++ 模型、Python 参考、RTL。以后用这张表说话，避免
-“GFX 说 2D 没实现、SPEC 说已实现”这类歧义。
-
-| 能力 | 规格 | C++ 模型 | Python 参考 | RTL | 回归入口 |
-|---|---|---|---|---|---|
-| CP 命令/MMIO/信号量 | `CMDS.md` | ✅ | ✅ `sim/simulator/src/cp.cpp` | ✅ | cocotb cp + run-sim |
-| SM ISA | `ISA.md` | ✅ | ✅ | ✅ | cocotb core + run-sim |
-| 2D FILL/BLIT/DRAW/SET_REG/FLUSH | `GFX.md` §2–§7 | ✅ | ✅ `gfx2d_ref.py` | ✅ ARGB8888/RGB565、翻转/颜色键、非紧凑 stride、scissor、字节 strobe、目标读 + `BLEND_MODE` 0/1/2、DRAW 光栅化、重叠拒绝、`BUS_ERROR` | cocotb gfx2d + soc_2d smoke + car + run-sim 构建 |
-| 2D 纹理 / `0x15–0x17` | `GFX.md` §4.6 | ❌ | ❌ | ❌ | — |
-| 3D 变换/深度/透视校正 | `GFX.md` §10 | ✅ | ✅ `gfx3d_ref.py` | ❌ | run_tests ⑭ + cube/pyramid/blocks/split |
-| 3D 近平面裁剪/纹理/strip/MSAA | `GFX.md` §10.9 | ❌ | ❌ | ❌ | — |
-| 矩阵引擎 INT8 | `CMDS.md` §6.11 | ✅ 标量参考 | — | ❌ | — |
-
-> “3D 的 C++ 模型已实现”指的是 `Gfx3D` 的功能模型（FP32 确定性插值，GFX §10.10），不是 RTL。
-> 2D 引擎已有**最小 RTL**（`hw/rtl/gfx2d/`）：`SET_REG`/`FILL`/`BLIT`/`DRAW`/`FLUSH`、ARGB8888/RGB565、字节 strobe、8 项 ROP、AXI4 读/写、目标读 + `BLEND_MODE` 0/1/2、DRAW 光栅化；BLIT 重叠拒绝，AXI 错误映射 `BUS_ERROR`。
-> `axi_arb` 已扩为 **4 个主口**（CP/SM0/SM1/2D）；3D 引擎仍无 RTL。
-
-**规模(定值,来自 `ISA.md` §2.2/§3.2)**:2 SM × 4 warp × 8 lane = 最多 64 线程;
-指令 SRAM **2×16KB/SM**(双 bank,每 bank 4096 条,**无 icache**;一 bank 运行、另一 bank 可预加载);共享内存 16KB/SM(每 SM 私有);
-SIMT 栈 8 深/warp(12B/帧,96B/warp)。
-
-**参考模型的代码布局**(与模块一一对应,见 `sim/simulator/README.md` §4):
-`shader/` = SIMT 核 · `2D-engine/` = 固定功能 2D 引擎 · `src/` = CP/内存/前端/工具 · `include/` = 公共头。
-
 ---
 
 ## 2. 地址空间与归属
@@ -106,7 +80,7 @@ SIMT 栈 8 深/warp(12B/帧,96B/warp)。
   参考模型默认 640×480；具体像素数由驱动参数决定，内核从常量区拿自己的 `N`/`W`。
   内核不需要知道帧缓冲几何:它从常量区参数拿自己的 `N`/`W`(§7-2 已关闭)。
 - **2D 引擎的状态/错误**在 CP MMIO 的 `2D_STATUS`(0x68)/`2D_ERROR`(0x6C),编码见 `GFX.md` §7.2/§7.3。
-  **C++ 参考模型已实现；RTL 未实现**，所以 RTL 侧读回 0（见 §1.1）。
+  **C++ 参考模型已实现；RTL 未实现**，所以 RTL 侧读回 0（成熟度见 §3.5）。
 - **3D 引擎的状态/错误**在 CP MMIO 的 `3D_STATUS`(0x70)/`3D_ERROR`(0x74)，编码见 `GFX.md` §10.6/§10.7；
   当前只有模拟器实现（§3.6），RTL 未实现。
 - **MMIO 基址定为 `0x0000_0000`**。
@@ -138,6 +112,7 @@ SIMT 栈 8 深/warp(12B/帧,96B/warp)。
 1. `LOAD_KERNEL` 只在 CP `IDLE` 且队列为空时执行(镜像在取指脚下,不支持原地改)。
 2. LAUNCH 默认阻塞到"涉及的 SM 全部 `SM_DONE=1` 且 `SM_ERROR==0`"才处理下一条命令;带 `cmd_flags[2]=ASYNC_LAUNCH` 时改为非阻塞,完成监视器在 `SM_DONE` 时补信号量/IRQ,`WAIT`/`PARAMS`/下一次 `LAUNCH`/`FENCE` 仍等 kernel 空闲,`LOAD_KERNEL` 可写非活跃 I-SRAM bank(`CMDS.md` §4.3);
    `SM_DONE` 由 CP 在**分发时**清(warp 侧只读),否则第二个 kernel 会看到残留的 `SM_DONE=1` 而立刻"完成"。
+2b. 2D 默认同步等待 `2D_STATUS.DONE`;带 `cmd_flags[3]=ASYNC_2D` 时 CP 分发后立即推进,完成监视器在 `2D_STATUS.DONE` 补信号量/IRQ,错误/超时置 `CP_ERROR` 且不写信号量;下一条 2D/`WAIT`/`FENCE` 等它完成,`LAUNCH`/`PARAMS`/`LOAD_KERNEL` 可继续,`2D_FLUSH` 必须同步(`CMDS.md` §4.4)。
 3. 依赖:`wait_id` 在分发前等 `SEM[id]`;`signal_id` 在完成后 `SEM[id] += 1`;超过 `TIMEOUT_CYCLES` ⇒ `TIMEOUT`。
 4. 任一 SM 出错 ⇒ `CP_ERROR = SM_FAULT`,不写信号量、不执行依赖它的命令(ISA §2.5)。
 5. **MMIO 访问模型(一份状态,两个访问口)**:CP 的状态机**直接读写自己的寄存器**(每拍可见,不经总线);
@@ -214,7 +189,7 @@ SIMT 栈 8 深/warp(12B/帧,96B/warp)。
 - **完成/错误**:完成且无错 ⇒ `SEM[id] += 1` + `IRQ_2D_DONE`;引擎错误 ⇒ `2D_ERROR`(权威)+ `CP_ERROR = ENGINE_FAULT`;
 - **成熟度**: **C++ 参考模型已实现**(`2D-engine/gfx2d.cpp`),并有独立 Python 参考模型逐像素对拍
   (`tests/gfx2d_ref.py`,`make test` 第 ⑪ 节);**RTL 最小版已实现** `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`
-  (`hw/rtl/gfx2d/`，25 个 cocotb 用例 + 3 个 `soc_2d` CP→2D smoke)，FILL/BLIT/DRAW 支持目标读 + `BLEND_MODE` 0/1/2，DRAW 使用 s32.16 边方程/top-left/bbox；v1 不含纹理与 `0x15–0x17`
+  (`hw/rtl/gfx2d/`，33 个 cocotb 用例 + 33 个 `gfx2d64` + 3 个 `soc_2d` CP→2D smoke)，FILL/BLIT/DRAW 支持目标读 + `BLEND_MODE` 0/1/2，DRAW 使用 s32.16 边方程/top-left/bbox；v1 不含纹理与 `0x15–0x17`
   三条保留命令（§7-1）。
 
 host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CMDS.md` §10),三条路径的编码互不重叠。
@@ -252,7 +227,7 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 数据宽度 | 32b;访存只支持字对齐(byte/half 见 §7-5) | `ISA.md` §3.2、`ISA.md` §10 |
 | 错误语义 | 能用一个比较器换来的"报错即定位"一律换;**不静默继续** | `ISA.md` D14 |
 | 性能模型 | 每 SM 每周期 1 条(FGMT);发散块两条路径串行;2D/3D 像素流水为固定功能，取舍见 `GFX.md` §8 | `ISA.md` §8.1、`GFX.md` §8 |
-| 内存主口 | 32b AXI4 主口;更宽主口/多 outstanding 列入 §7-14 | 本文档 §3.4、`GFX.md` §8 |
+| 内存主口 | CP/SM 32b AXI4 + 2D 专用 64b AXI;更宽主口/多 outstanding 列入 §7-14 | 本文档 §3.4、`GFX.md` §8 |
 | 完成语义 | 只有 `exit` 之后的 `SM_DONE` 才算完成(不能用"发射完毕"代替) | `ISA.md` §2.5 |
 
 **实测基线**：功能模拟器只用于验证发射模型与相对趋势，不作为签核数据；具体周期/像素数随实现
@@ -279,9 +254,10 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 
 | 入口 | 覆盖内容 |
 |---|---|
-| `cd sim/simulator && make test` | 文档审计(`tests/doc_consistency_check.py`:章节引用、目录锚点、变更记录编号、跨文档编码一致)+ ISA 表↔汇编器↔译码器往返(`isa_ref_check.py`)+ SIMT 栈状态机的独立实现(`stack_model_check.py`)+ 功能回归(`tests/run_tests.py`:错误路径、运行模式、2D/3D 引擎逐像素对拍、car/cube/pyramid/blocks/split demo、`sg` 编译器) |
+| `cd sim/simulator && make test` | 文档审计(`tests/doc_consistency_check.py`:章节引用、目录锚点、变更记录编号、跨文档编码一致)+ ISA 表↔汇编器↔译码器往返(`isa_ref_check.py`)+ SIMT 栈状态机的独立实现(`stack_model_check.py`)+ 功能回归(`tests/run_tests.py`:错误路径、运行模式、2D/3D 引擎逐像素对拍、2D 清单用例、cube/pyramid/blocks/split demo、`sg` 编译器) |
 | `cd tb && python3 run.py --all` | cocotb + Verilator 的全部 RTL 用例;`--werror` 打开严格 lint |
-| `cd sim/run-sim && make check` | RTL 全系统仿真:CP + 2×SM + 内存子系统 + DDR 连起来跑 `clear`/`gouraud`/`matmul`,结果与参考模型逐位对拍 |
+| `cd sim/simulator && make check-cli` / `cd sim/run-sim && make check-cli` | CLI 选项矩阵(`sw/frontend/tests/cli_matrix.py`):把 `--help` 里的每个选项在两个后端的真实二进制上跑一遍,断言退出码/输出/产物与错误路径 |
+| `cd sim/run-sim && make check` | RTL 全系统仿真:CP + 2×SM + 内存子系统 + DDR 连起来跑 `clear`/`gouraud`/`matmul`/`abs`/`anim` + `sw/tests/gfx2d_ops/`、`sw/tests/hybrid_frame/` 清单,结果与参考模型逐位对拍 |
 
 - **参考模型是独立的第二实现**:shader 核(`sim/simulator/shader/`)、2D 引擎(`2D-engine/gfx2d.cpp` + `tests/gfx2d_ref.py`)、3D 引擎(`3D-engine/gfx3d.cpp` + `tests/gfx3d_ref.py`)、CP(`src/cp.cpp`)、内存子系统(`sim/simulator/src/memory.cpp`)。RTL 与模型逐位对齐,不允许"自证":同一个 `.S` 内核在两套实现上跑,结果按位比较(`sim/run-sim/`)。
 - **3D 的精度契约**：GFX §10.10 的 FP32 确定性算法由 C++ 与 Python 两个模型逐操作实现；`run_tests.py` 第 ⑭ 节逐像素/逐深度值对拍，**不设容差**。改运算顺序必须同时改两个模型并登记 ADR。
@@ -301,7 +277,7 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 7 | 中断的消费方式(轮询 vs 物理中断线) | `IRQ_STATUS`/`IRQ_ENABLE` 轮询 | 平台 |
 | 8 | 命令环尾部的填充粒度 | 已关闭:`CMD_QUEUE_SIZE` 必须 **≥ 8 且为 8 的倍数**(尾部剩 4B 时没有合法 `NOP` 可填,`CMDS.md` §2.1) | — |
 | 9 | 随机/故障注入回归的覆盖深度 | ISA §2.6 每类错误各有一例 | 工具投入 |
-| 10 | **3D RTL**：CP 译码 `0x1A–0x1C`、`axi_arb` 第 4 主口、`0x70/0x74`、`IRQ_3D_DONE` | C++/Python 模型已实现并逐位对拍；RTL 未实现（§3.6） | RTL 引擎 |
+| 10 | **3D RTL**：CP 译码 `0x1A–0x1C`、`axi_arb` 新增第 4 主口（3D 预留）、`0x70/0x74`、`IRQ_3D_DONE` | C++/Python 模型已实现并逐位对拍；RTL 未实现（§3.6） | RTL 引擎 |
 | 11 | 3D 近平面裁剪/guard-band、三角形带/索引、纹理与 uv、MSAA | 全部列入 `GFX.md` §10.9；`0x19`/`0x1D–0x1F`/`0x44–0xFF` 预留 | GFX v2 |
 | 12 | 3D 精度契约的 RTL 落地（FP32 数据通路、`1/A`/`1/iw`） | v1 已是 FP32 确定性（GFX §10.10）；RTL 未实现 | RTL 引擎 |
 | 13 | 2D/3D 引擎计数器（tested/covered、depth/color R/W、clear words） | 文档已给验收原则（GFX §8.1/§10.11）；模型尚未打印 | 模拟器/性能 |
@@ -321,11 +297,15 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 5 | v0.6 | §6 增加 RTL 全系统仿真入口(`sim/run-sim/`,22 个 RTL DUT 配置);内存子系统落到 RTL 后 `memory.cpp` 正式列为第二实现 |
 | 6 | v0.7(本次) | §3.4 写合并缓冲的写出时机按 RTL 写清(不再有独立的冲刷请求端口);§6 用例数更新 |
 | 7 | v0.8 | §3.2/§3.4 补实现约束:SM 内部 4 warp 共用一个取指口(轮转 + 同地址合并);写合并缓冲正在交出的那一项拒绝新合并 |
-| 8 | v0.9 | 3D 入 SPEC:§1 模块表/§1.1 状态矩阵/§3.6 3D 接口;§2 修正 ARGB8888 与 2D/3D 状态表述;§4 补 32b 主口假设;§5 权威表改 2D/3D;§6 补 3D 对拍与 FP32 契约;§7 增 10–15 待定项;性能/成本数值移出，改为设计原则 |
-| 9 | v0.10 | 2D 最小 RTL 回填:§1 模块表/§1.1 状态矩阵/§3.5 成熟度;`axi_arb` 扩到 4 主(CP/SM0/SM1/2D);明确 RTL v0 只做 SET_REG/FILL/FLUSH,BLIT/DRAW 仍只有模型 |
+| 8 | v0.9 | 3D 入 SPEC:§1 模块表/状态矩阵/§3.6 3D 接口;§2 修正 ARGB8888 与 2D/3D 状态表述;§4 补 32b 主口假设;§5 权威表改 2D/3D;§6 补 3D 对拍与 FP32 契约;§7 增 10–15 待定项;性能/成本数值移出，改为设计原则 |
+| 9 | v0.10 | 2D 最小 RTL 回填:§1 模块表/状态矩阵/§3.5 成熟度;`axi_arb` 扩到 4 主(CP/SM0/SM1/2D);明确 RTL v0 只做 SET_REG/FILL/FLUSH,BLIT/DRAW 仍只有模型 |
 | 10 | v0.11 | P0 收口:2D ROP 8×32B;CP `FB_BASE` 侧带;`gfx2d` 增加 FILL 窗口校验;新增 `soc_2d` CP→2D 端到端 smoke;用例 119/154 |
 | 11 | v0.12 | P1 读通路 + `2D_BLIT`:AXI4 读 master/4×32B 行 cache、ARGB↔RGB565、翻转/颜色键/非紧凑 stride/scissor;BLIT v1 仅 `BLEND_MODE=0`;`gfx2d` 20、`soc_2d` 2,用例 128/164 |
 | 12 | v0.13 | P2 目标读 + 混合:ROP 读转发、`gfx2d_blend`(整数精确 SRC_OVER/ADD)、FILL/BLIT 支持 `BLEND_MODE` 0/1/2;DRAW 仍无 RTL;用例数不变 128/164 |
-| 13 | v0.14(本次) | P3 `2D_DRAW` + 重叠/AXI 错误:s32.16 边方程/top-left/bbox/重心颜色插值;BLIT 源/目标重叠 `BAD_PARAM`;AXI 读/写错误 `BUS_ERROR(7)`;25 个 gfx2d + 3 个 soc_2d,用例 133/170 |
+| 13 | v0.14 | P3 `2D_DRAW` + 重叠/AXI 错误:s32.16 边方程/top-left/bbox/重心颜色插值;BLIT 源/目标重叠 `BAD_PARAM`;AXI 读/写错误 `BUS_ERROR(7)`;25 个 gfx2d + 3 个 soc_2d,用例 133/170 |
+| 14 | v0.15 | P4+P5 完整性与性能:新增 5 个 gfx2d 用例(保留 opcode、AXI 读/写错误、随机 scissor、共享边 top-left、性能阈值);ROP 总线错误 sticky;BLIT cache 命中直通和 DRAW 直通推进,BLIT 32×32 -36%、DRAW 16×16 -31%;修复翻转 BLIT 跨行/目标行未对齐的 ROP 早出队,新增 2 个回归用例;32 个 gfx2d + 3 个 soc_2d,用例 140/177 |
+| 15 | v0.16 | 异步 2D:CP 新增 `CFLAG_ASYNC_2D=3`,2D 分发后不阻塞,完成监视器补 `SEM`/`IRQ_2D_DONE`,错误/超时置 `CP_ERROR`;下一条 2D/`WAIT`/`FENCE` gate,`2D_FLUSH` 必须同步;`hybrid_frame` 改为顶部同步 FILL + 底部异步 FILL 与顶部 shader 重叠,前端 `cmd ... async` 支持;CP 用例 24、`gfx2d` 33、`soc_2d` 3 |
+| 16 | v0.17 | 2D Stage1 行快路径:FILL 32B 整行写、BLIT 整行 fetch+整行写;不改变 AXI 32-bit/8-beat;FILL 1480→1424、BLIT 3424→1634、DRAW 599→579;`gfx2d` 33/33、`soc_2d` 3/3;新增 VFlip 行快路径测试;64-bit AXI 未引入 |
+| 17 | v0.18 | 专用 2D 64-bit 通道:CP/SM 保持 32-bit 3 主,2D 独立 64-bit 端口与双口 DDR;`gfx2d64` 33/33、`axi_width_up` 3/3;hybrid 10500 拍;全量 27 DUT/218 用例 |
 
 > 每条改动的理由与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

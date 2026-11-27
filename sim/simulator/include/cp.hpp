@@ -78,7 +78,8 @@ public:
     bool submit_gemm(const uint32_t desc[16], std::string* err);
     // 2D 命令(GFX.md §4): params 是 word2 起的参数,长度由 opcode 决定
     bool submit_2d(uint8_t opcode, const std::vector<uint32_t>& params,
-                   uint16_t signal_id, uint16_t wait_id, std::string* err);
+                   uint16_t signal_id, uint16_t wait_id, std::string* err,
+                   uint8_t flags = 0);
     // 3D 命令(GFX.md §10.4): 长度 4/6/8
     bool submit_3d(uint8_t opcode, const std::vector<uint32_t>& params,
                    uint16_t signal_id, uint16_t wait_id, std::string* err);

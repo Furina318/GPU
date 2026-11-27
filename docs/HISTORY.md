@@ -4,6 +4,7 @@
 
 需要追溯取舍过程、被否掉的方案、跨文档冲突的处置时查这里。逐条提交历史见 `git log`。
 
+| v0.29 | BLIT 行预取：①`gfx2d_cmd` 在 `S_BLIT_LINE_WRITE` 提前向 `gfx2d_fetch` 请求下一段/下一行，`blit_pf_pending/valid` 跟踪，下一 `S_BLIT_LINE_FETCH` 直接使用；②修复多段 BLIT 行尾源步进：非 HFlip 行尾需减 `(per_row-1)*32`，HFlip 加；③新增 16×2 ARGB 多段/跨行与 HFlip 多段回归；④`gfx2d` 38/38、`gfx2d64` 38/38、`soc_2d` 3/3；BLIT 32×32 1634→1507、64-bit 1081→954；hybrid 9436→9422、gfx2d_ops 7630→7616；全量 27 DUT/228、essential 150 |
 | v0.28 | 64-bit 2D ROP 行合并：①`gfx2d_rop` 在 `DATA_W=64` 时检测相邻 `line+1` 的两个 pending 32B 行，一次 `awlen=7`/8 beat 写 64B；②S_IDLE 快照两行，S_AW 同时清两个 vld，W 前后半来自两个 entry；③FILL 32×32 1424→720、FILL 64×36 3184→1600、BLIT 32×32 1634→1081、DRAW 16×16 579→527；ARGB FILL 8×4 AW 4→2、8×8 8→4，BLIT 8×2 AW 2→1；④hybrid 10304→9436 拍、gfx2d_ops 8918→7630 拍；⑤`gfx2d` 36/36、`gfx2d64` 36/36、`soc_2d` 3/3；全量 27 DUT 通过 |
 | v0.27 | 2D 行路径覆盖扩展：①BLIT 行快路径允许 COLKEY 与 HFlip/VFlip，ARGB 整字/RGB565 半字颜色键、行内 32B 反转；②FILL 支持任意宽度、非对齐和部分行，按逐字节 strobe 合并，不再要求 x/w/stride 32B 对齐；③新增 `test_blit_colkey_line_path`、`test_fill_unaligned_partial_lines`、`test_fill_single_pixel_unaligned`，`gfx2d` 36/36、`gfx2d64` 36/36、`soc_2d` 3/3；④全量 27 DUT/224、essential 148，lint 58 modules；⑤hybrid 10500→10304 拍、gfx2d_ops 9268→8918 拍；HFlip 多行用例 5356→4346ns |
 | v0.26 | 专用 2D 64-bit 通道：CP/SM 保持 32-bit 3 主 AXI，2D 独立 64-bit 端口；新增 `axi_ram_dual`（A 32-bit / B 64-bit 共享 DDR）与 `gfx2d DATA_W=64`；hybrid 12922→10500 拍（-18.7%）；全量 27 DUT/218 用例，lint 58 modules |

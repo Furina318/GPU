@@ -860,6 +860,51 @@ async def test_perf_2d(dut):
 
 
 @cocotb.test()
+async def test_blit_line_multichunk(dut):
+    """16x2 ARGB: 每行两段 32B, 跨段/跨行预取必须正确。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_line_multichunk")
+    await set_fb(dut, 16, 2, 0, base=FB6)
+    src = SRC_BASE + 0x800
+    vals = {}
+    for y in range(2):
+        for x in range(16):
+            v = 0x22000000 | (y << 8) | x
+            vals[(x, y)] = v
+            await host_write(dut, src + 4 * (y * 16 + x), v)
+    sb.check_int(await blit(dut, src, FB6, 0, 0, 16, 2), ERR_NONE, "blit error")
+    for y in range(2):
+        for x in range(16):
+            got = await host_read(dut, FB6 + 4 * (y * 16 + x))
+            sb.check_int(got, vals[(x, y)], f"px ({x},{y})")
+    aw_exp = 4 if int(dut.DATA_W.value) == 32 else 2
+    sb.check_int(int(dut.stat_aw_cnt.value), aw_exp, "两行各一次 64B/32B AW")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_flip_x_multichunk(dut):
+    """16x2 ARGB HFlip: 两段/两行都必须整行反转。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_flip_x_multichunk")
+    await set_fb(dut, 16, 2, 0, base=FB7)
+    src = SRC_BASE + 0x1800
+    vals = {}
+    for y in range(2):
+        for x in range(16):
+            v = 0x33000000 | (y << 8) | x
+            vals[(x, y)] = v
+            await host_write(dut, src + 4 * (y * 16 + x), v)
+    sb.check_int(await blit(dut, src, FB7, 0, 0, 16, 2, flags=0x2),
+                 ERR_NONE, "blit error")
+    for y in range(2):
+        for x in range(16):
+            got = await host_read(dut, FB7 + 4 * (y * 16 + x))
+            sb.check_int(got, vals[(15 - x, y)], f"px ({x},{y})")
+    sb.report()
+
+
+@cocotb.test()
 async def test_blit_flip_x_multiline(dut):
     """8x8 FLIP_X 跨行: 每行独立镜像。"""
     await fresh(dut)

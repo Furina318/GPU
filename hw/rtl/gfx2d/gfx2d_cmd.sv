@@ -236,6 +236,8 @@ module gfx2d_cmd (
     // DRAW 顶点/光栅/像素状态
     logic [31:0] d_vtx_addr, d_tri_left;
     logic [15:0] d_word_idx;
+    logic [2:0]  d_line_off;
+    logic [3:0]  d_copy_cnt;
     logic [31:0] vbuf [0:17];
     logic [31:0] d_px, d_py;
     logic [31:0] d_bx0, d_bx1, d_by0, d_by1;
@@ -702,7 +704,9 @@ module gfx2d_cmd (
     end
 
     logic [31:0] d_fetch_addr;
-    assign d_fetch_addr = d_vtx_addr + ({16'h0, d_word_idx} * 32'd4);
+    assign d_fetch_addr = (d_vtx_addr + ({16'h0, d_word_idx} * 32'd4)) & 32'hffff_ffe0;
+    assign d_line_off = (d_vtx_addr[4:2] + d_word_idx[2:0]) & 3'b111;
+    assign d_copy_cnt = 4'd8 - {1'b0, d_line_off};
 
     // BLIT 行路径: 预取下一段/下一行源行.
     always_comb begin
@@ -1247,11 +1251,17 @@ module gfx2d_cmd (
                             error_q <= {28'h0, ERR_BUS_ERROR};
                             state   <= S_ERROR;
                         end else if (fetch_rsp_valid) begin
-                            vbuf[d_word_idx[4:0]] <= fetch_rsp_data;
-                            if (d_word_idx == 16'd17) begin
+                            // 顶点按 32B 行取回；行内偏移不一定为 0，按实际 off 搬.
+                            for (int i = 0; i < 8; i++) begin
+                                if ((16'(i) < {12'h0, d_copy_cnt}) &&
+                                    ((d_word_idx + 16'(i)) < 16'd18))
+                                    vbuf[d_word_idx[4:0] + 5'(i)] <=
+                                        fetch_line_data[d_line_off + 3'(i)];
+                            end
+                            if ((d_word_idx + {12'h0, d_copy_cnt}) >= 16'd18) begin
                                 state <= S_DRAW_SETUP;
                             end else begin
-                                d_word_idx <= d_word_idx + 16'd1;
+                                d_word_idx <= d_word_idx + {12'h0, d_copy_cnt};
                                 state      <= S_DRAW_VTX;
                             end
                         end

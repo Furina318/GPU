@@ -4,6 +4,7 @@
 
 需要追溯取舍过程、被否掉的方案、跨文档冲突的处置时查这里。逐条提交历史见 `git log`。
 
+| v0.32 | DRAW 边方程增量化：①`gfx2d_cmd` 在 `S_DRAW_SETUP` 用 `edge64` 计算 bbox 首像素的 e0/e1/e2 并保存 `d_row_e*`；②`draw_advance` 行内用 `e -= dy*65536`、行首用 `e = row_e + dx*65536` 更新，去掉每像素 3 次 64 位乘法；③新增 64 位 `d_dx*/d_dy*` 步进与行首寄存器，面积换组合深度；④`test_draw_constant_triangle`、gradient、shared-edge、car highlight 全过；`gfx2d` 40/40、`gfx2d64` 40/40、`soc_2d` 3/3；DRAW 16×16 仍 579 拍，收益主要在关键路径/乘法器数量，需综合确认面积 |
 | v0.31 | BLIT RGB565→ARGB 行快路径：①`blit_line_conv` 扩为 2b（1=ARGB→565，2=565→ARGB）；②`blit_line_src_step` 为 16B/32B，565→ARGB 每源行拆两个 16B chunk；③按 `blit_line_src[4]` 选源行低/高半，`rgb565_to_argb` 精确扩展并 alpha=255；④目标每 chunk 写 32B、strobe 全开；⑤新增 `test_blit_565_to_argb_line_path`（16×2）；`gfx2d` 40/40、`gfx2d64` 40/40、`soc_2d` 3/3；全量 27 DUT/232、essential 152 |
 | v0.30 | BLIT ARGB→RGB565 行快路径：①`gfx2d_cmd` 对 `SRC_FMT=ARGB8888`、`FB_FORMAT=RGB565` 的 BLIT 允许整行快路径，快路径条件放宽为 `b_sfmt==0 && fb_format==1`（无 HFlip/颜色键/scissor），源仍 8 px/32B；②`argb_to_565` 使用与参考一致的 `(v*31/63+127)/255` 舍入，8 px 打成 4 个 16b；③按 `blit_line_dst[4]` 放到目标 32B 行的低/高半，避免第二段覆盖第一段；④新增 `test_blit_argb_to_565_line_path`（16×2，两段/两行）；`gfx2d` 39/39、`gfx2d64` 39/39、`soc_2d` 3/3；全量 27 DUT/230、essential 151 |
 | v0.29 | BLIT 行预取：①`gfx2d_cmd` 在 `S_BLIT_LINE_WRITE` 提前向 `gfx2d_fetch` 请求下一段/下一行，`blit_pf_pending/valid` 跟踪，下一 `S_BLIT_LINE_FETCH` 直接使用；②修复多段 BLIT 行尾源步进：非 HFlip 行尾需减 `(per_row-1)*32`，HFlip 加；③新增 16×2 ARGB 多段/跨行与 HFlip 多段回归；④`gfx2d` 38/38、`gfx2d64` 38/38、`soc_2d` 3/3；BLIT 32×32 1634→1507、64-bit 1081→954；hybrid 9436→9422、gfx2d_ops 7630→7616；全量 27 DUT/228、essential 150 |

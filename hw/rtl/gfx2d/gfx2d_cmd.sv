@@ -247,11 +247,12 @@ module gfx2d_cmd (
     logic [7:0]  d_r2, d_g2, d_b2, d_a2;
     logic signed [31:0] d_x0, d_y0, d_x1, d_y1, d_x2, d_y2;
     logic signed [63:0] d_area, d_e0, d_e1, d_e2, d_num;
+    logic signed [63:0] d_row_e0, d_row_e1, d_row_e2;
+    logic signed [63:0] d_dx0, d_dy0, d_dx1, d_dy1, d_dx2, d_dy2;
     logic signed [63:0] d_sgn;
     logic        d_tl0, d_tl1, d_tl2;
     logic        d_clip_en;
     logic [3:0]  d_err;
-    logic signed [31:0] d_cx, d_cy;
 
     function automatic logic signed [31:0] f32_to_q16(input logic [31:0] bits);
         logic        sign;
@@ -551,6 +552,13 @@ module gfx2d_cmd (
         d_bbox_valid = (d_bx0 <= d_bx1) && (d_by0 <= d_by1) && (d_maxx >= 0) &&
                        (d_maxy >= 0) && (d_area != 0);
 
+        d_dx0 = (64'($signed(d_x1)) - 64'($signed(d_x0))) <<< 16;
+        d_dy0 = (64'($signed(d_y1)) - 64'($signed(d_y0))) <<< 16;
+        d_dx1 = (64'($signed(d_x2)) - 64'($signed(d_x1))) <<< 16;
+        d_dy1 = (64'($signed(d_y2)) - 64'($signed(d_y1))) <<< 16;
+        d_dx2 = (64'($signed(d_x0)) - 64'($signed(d_x2))) <<< 16;
+        d_dy2 = (64'($signed(d_y0)) - 64'($signed(d_y2))) <<< 16;
+
         d_sx = {16'h0, scissor_x};
         d_sy = {16'h0, scissor_y};
         d_sw = {16'h0, scissor_w};
@@ -559,12 +567,6 @@ module gfx2d_cmd (
 
     // 当前像素的覆盖/插值；d_px/d_py 由 FSM 维护。
     always_comb begin
-        d_cx = d_px * 32'sd65536 + 32'sd32768;
-        d_cy = d_py * 32'sd65536 + 32'sd32768;
-        d_e0 = d_sgn * edge64(d_x0, d_y0, d_x1, d_y1, d_cx, d_cy);
-        d_e1 = d_sgn * edge64(d_x1, d_y1, d_x2, d_y2, d_cx, d_cy);
-        d_e2 = d_sgn * edge64(d_x2, d_y2, d_x0, d_y0, d_cx, d_cy);
-
         d_cur_addr = fb_base
                    + (d_py * stride_eff32)
                    + (d_px * bpp_bytes);
@@ -944,10 +946,19 @@ module gfx2d_cmd (
             end else begin
                 d_px <= d_bx0;
                 d_py <= d_py + 32'd1;
+                d_row_e0 <= d_row_e0 + d_dx0;
+                d_row_e1 <= d_row_e1 + d_dx1;
+                d_row_e2 <= d_row_e2 + d_dx2;
+                d_e0 <= d_row_e0 + d_dx0;
+                d_e1 <= d_row_e1 + d_dx1;
+                d_e2 <= d_row_e2 + d_dx2;
                 state <= S_DRAW_PIX;
             end
         end else begin
             d_px <= d_px + 32'd1;
+            d_e0 <= d_e0 - d_dy0;
+            d_e1 <= d_e1 - d_dy1;
+            d_e2 <= d_e2 - d_dy2;
             state <= S_DRAW_PIX;
         end
     endtask
@@ -1249,6 +1260,24 @@ module gfx2d_cmd (
                         end else begin
                             d_px <= d_bx0;
                             d_py <= d_by0;
+                            d_row_e0 <= d_sgn * edge64(d_x0, d_y0, d_x1, d_y1,
+                                                       d_bx0 * 32'sd65536 + 32'sd32768,
+                                                       d_by0 * 32'sd65536 + 32'sd32768);
+                            d_row_e1 <= d_sgn * edge64(d_x1, d_y1, d_x2, d_y2,
+                                                       d_bx0 * 32'sd65536 + 32'sd32768,
+                                                       d_by0 * 32'sd65536 + 32'sd32768);
+                            d_row_e2 <= d_sgn * edge64(d_x2, d_y2, d_x0, d_y0,
+                                                       d_bx0 * 32'sd65536 + 32'sd32768,
+                                                       d_by0 * 32'sd65536 + 32'sd32768);
+                            d_e0 <= d_sgn * edge64(d_x0, d_y0, d_x1, d_y1,
+                                                   d_bx0 * 32'sd65536 + 32'sd32768,
+                                                   d_by0 * 32'sd65536 + 32'sd32768);
+                            d_e1 <= d_sgn * edge64(d_x1, d_y1, d_x2, d_y2,
+                                                   d_bx0 * 32'sd65536 + 32'sd32768,
+                                                   d_by0 * 32'sd65536 + 32'sd32768);
+                            d_e2 <= d_sgn * edge64(d_x2, d_y2, d_x0, d_y0,
+                                                   d_bx0 * 32'sd65536 + 32'sd32768,
+                                                   d_by0 * 32'sd65536 + 32'sd32768);
                             state <= S_DRAW_PIX;
                         end
                     end

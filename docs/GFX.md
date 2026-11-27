@@ -1,6 +1,6 @@
 # 图形引擎(2D 填充 / 位块传送 / 三角形 + 3D 变换 / 深度 / 透视校正)规格 —— GFX.md
 
-版本 0.17 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ CMDS.md(命令集)· 变更记录见 [附录 B](#附录-b-变更记录)
+版本 0.18 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ CMDS.md(命令集)· 变更记录见 [附录 B](#附录-b-变更记录)
 
 > **读者指引**:本文档是 **2D 引擎(§1–§9)与 3D 引擎(§10)** 的**唯一权威** —— 命令参数编码(§4)、引擎寄存器(§3)、顶点与帧缓冲格式(§2)、光栅化与混合规则(§5/§6)都只在这里定义。
 > 写驱动/内核先读 §2 与 §4;实现引擎先读 §5 与 §6(逐像素可复现的规则);3D 的精度契约见 §10.10,性能设计原则见 §8/§8.1;查"为什么这么定"见 §2.1 与 `docs/HISTORY.md` §2。
@@ -455,7 +455,7 @@ span 只改变访问范围/顺序，不改变 `e_i`、`l_i` 的定义。
 | 系统 | 驱动 → CP → 2D → 读回帧缓冲 | `shader→2D` 用例(`gouraud` → `2D_DRAW`)与**清单用例 `sw/tests/gfx2d_ops/`**: `SET_REG`+`FILL`+`BLIT`(COLKEY/FLIP)+scissor+`FLUSH`,两个后端逐字一致;`sw/tests/hybrid_frame/` 在同一条命令流里混排 2D 与 shader 内核 |
 | 边界 | 格式与舍入 | ARGB8888/RGB565、颜色键、翻转、裁剪框、`SRC_OVER` 混合、五类引擎错误都各有断言 |
 
-**RTL 最小版(v1)**:`2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH` 已实现并有 38 个 cocotb 用例（ARGB8888 整字、RGB565 半字 strobe、ARGB↔RGB565、翻转、颜色键、非紧凑 stride、scissor、FILL/BLIT 任意宽度/非对齐行快路径、目标读 + `BLEND_MODE` 0/1/2、DRAW 常量/渐变三角形、重叠拒绝、错误码、空 FLUSH）；FILL/BLIT/DRAW 支持 AXI4 源读与目标读。RTL 已作为独立 64-bit AXI master 接入 `sim/run-sim`（CP/SM 仍为 32-bit 3 主 arbiter，双口共享 DDR）；CP→2D 的真实 FILL/BLIT/DRAW 端到端 smoke 已覆盖（`soc_2d`，3 个用例），当前验证是 DUT 直连 + CP→2D smoke + `sw/tests/gfx2d_ops/` 清单用例 + 全系统构建/内核回归。
+**RTL 最小版(v1)**:`2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH` 已实现并有 39 个 cocotb 用例（ARGB8888 整字、RGB565 半字 strobe、ARGB↔RGB565、翻转、颜色键、非紧凑 stride、scissor、FILL/BLIT 任意宽度/非对齐行快路径、目标读 + `BLEND_MODE` 0/1/2、DRAW 常量/渐变三角形、重叠拒绝、错误码、空 FLUSH）；FILL/BLIT/DRAW 支持 AXI4 源读与目标读。RTL 已作为独立 64-bit AXI master 接入 `sim/run-sim`（CP/SM 仍为 32-bit 3 主 arbiter，双口共享 DDR）；CP→2D 的真实 FILL/BLIT/DRAW 端到端 smoke 已覆盖（`soc_2d`，3 个用例），当前验证是 DUT 直连 + CP→2D smoke + `sw/tests/gfx2d_ops/` 清单用例 + 全系统构建/内核回归。
 
 **未实现(v2)**:纹理路径(`TEX_*` 寄存器可写但引擎不用)、带 uv 的顶点格式、`0x15–0x17` 三条保留命令
 (收到即报 `BAD_PARAM`,**不假装成功**)。CP 对 `0x10–0x17` 只做 CMDS §2.4 的长度校验(GFX.md §4 的固定长度),
@@ -906,4 +906,5 @@ v1 的 3D 插值**不使用 double 中间量**。参考模型 `tests/gfx3d_ref.p
 | 15 | v0.15 | 2D 行路径覆盖扩展:BLIT COLKEY/HFlip/VFlip 行快路径(ARGB 整字/RGB565 半字颜色键、行内反转),FILL 支持任意宽度/非对齐/部分行(逐字节 strobe);`gfx2d` 36/36、`gfx2d64` 36/36、`soc_2d` 3/3、全量 27 DUT/224、essential 148;hybrid 10500→10304 拍,gfx2d_ops 9268→8918 拍 |
 | 16 | v0.16 | 64-bit ROP 行合并:2D 64-bit 出口把相邻两条 32B 行合成一次 64B INCR(`awlen=7`、8 beat),减少 AW/B 次数;ARGB FILL 8×4 的 AW 4→2、8×8 的 8→4,BLIT 8×2 的目标 AW 2→1;FILL 32×32 1424→720 拍、FILL 64×36 3184→1600、BLIT 32×32 1634→1081、DRAW 16×16 579→527;hybrid 10304→9436 拍、gfx2d_ops 8918→7630 拍;`gfx2d` 36/36、`gfx2d64` 36/36 |
 | 17 | v0.17 | BLIT 行预取:32B 行写期间提前读下一段/下一行源行,命中行 cache 时下一拍直接使用;`gfx2d` 38/38、`gfx2d64` 38/38、`soc_2d` 3/3;BLIT 32×32 1634→1507、64-bit 1081→954;hybrid 9436→9422、gfx2d_ops 7630→7616;全量 27 DUT/228、essential 150 |
+| 18 | v0.18 | BLIT ARGB8888→RGB565 行快路径:8 像素转 4 个 16b 目标,按目标 32B 行内偏移放到低/高半并逐字 strobe;支持 x/w 8 像素对齐、32B 对齐、无翻转/颜色键/scissor;`gfx2d` 39/39、`gfx2d64` 39/39、`soc_2d` 3/3;全量 27 DUT/230、essential 151 |
 > 每条改动的理由(含被否决的方案,如定点顶点格式)见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

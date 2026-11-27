@@ -859,6 +859,33 @@ async def test_perf_2d(dut):
     sb.report()
 
 
+def pack565(r: int, g: int, b: int) -> int:
+    return (((r * 31 + 127) // 255) << 11) | (((g * 63 + 127) // 255) << 5) | ((b * 31 + 127) // 255)
+
+
+@cocotb.test()
+async def test_blit_argb_to_565_line_path(dut):
+    """ARGB8888 -> RGB565 走整行转换快路径, 每行两段 16B 目标."""
+    await fresh(dut)
+    sb = Scoreboard("blit_argb_to_565_line")
+    await set_fb(dut, 16, 2, 1, base=FB6)
+    src = SRC_BASE + 0x2000
+    vals = {}
+    for y in range(2):
+        for x in range(16):
+            r, g, b = (x * 16) & 0xFF, (y * 64) & 0xFF, (x * 8 + y) & 0xFF
+            v = 0xFF000000 | (r << 16) | (g << 8) | b
+            vals[(x, y)] = pack565(r, g, b)
+            await host_write(dut, src + 4 * (y * 16 + x), v)
+    sb.check_int(await blit(dut, src, FB6, 0, 0, 16, 2), ERR_NONE, "blit error")
+    for y in range(2):
+        for x in range(16):
+            word = await host_read(dut, FB6 + y * 32 + (x // 2) * 4)
+            got = (word >> (16 * (x % 2))) & 0xFFFF
+            sb.check_int(got, vals[(x, y)], f"px ({x},{y})")
+    sb.report()
+
+
 @cocotb.test()
 async def test_blit_line_multichunk(dut):
     """16x2 ARGB: 每行两段 32B, 跨段/跨行预取必须正确。"""

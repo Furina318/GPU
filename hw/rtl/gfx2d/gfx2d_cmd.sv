@@ -217,6 +217,8 @@ module gfx2d_cmd (
     logic [3:0]  blit_out_strb;
     logic [31:0] blit_line_src, blit_line_dst;
     logic [31:0] blit_line_left, blit_line_per_row, blit_line_y;
+    logic [31:0] blit_line_dst_step;
+    logic        blit_line_conv;
     logic [7:0][31:0] blit_line_data;
     logic [7:0][3:0]  blit_line_strb;
     logic             blit_pf_pending;
@@ -784,6 +786,20 @@ module gfx2d_cmd (
         end
     end
 
+    // ARGB8888 -> RGB565, 8 像素一行.
+    function automatic [15:0] argb_to_565(input [23:0] p);
+        logic [7:0] r, g, b;
+        logic [4:0] r5, b5;
+        logic [5:0] g6;
+        r = p[23:16];
+        g = p[15:8];
+        b = p[7:0];
+        r5 = 5'((r * 31 + 127) / 255);
+        g6 = 6'((g * 63 + 127) / 255);
+        b5 = 5'((b * 31 + 127) / 255);
+        argb_to_565 = {r5, g6, b5};
+    endfunction
+
     // BLIT 行快路径的 HFlip + 颜色键 strobe.
     task automatic blit_line_load(input logic [7:0][31:0] raw);
         logic [7:0][31:0] rev;
@@ -795,14 +811,37 @@ module gfx2d_cmd (
                 rev[w] = raw[7-w];
         end
         for (int w = 0; w < 8; w++) begin
-            blit_line_data[w] <= rev[w];
-            if (!b_ckey_en) begin
-                blit_line_strb[w] <= 4'hf;
-            end else if (fb_format == 8'd1) begin
-                blit_line_strb[w][1:0] <= (rev[w][15:0] == b_colkey[15:0]) ? 2'b00 : 2'b11;
-                blit_line_strb[w][3:2] <= (rev[w][31:16] == b_colkey[15:0]) ? 2'b00 : 2'b11;
+            if (blit_line_conv) begin
+                // 8 px 转成 16B: 根据目标 32B 行内偏移放到低/高半.
+                if (blit_line_dst[4]) begin
+                    if (w >= 4) begin
+                        blit_line_data[w] <= {argb_to_565(raw[2*(w-4)+1][23:0]),
+                                              argb_to_565(raw[2*(w-4)][23:0])};
+                        blit_line_strb[w] <= 4'hf;
+                    end else begin
+                        blit_line_data[w] <= 32'h0;
+                        blit_line_strb[w] <= 4'h0;
+                    end
+                end else begin
+                    if (w < 4) begin
+                        blit_line_data[w] <= {argb_to_565(raw[2*w+1][23:0]),
+                                              argb_to_565(raw[2*w][23:0])};
+                        blit_line_strb[w] <= 4'hf;
+                    end else begin
+                        blit_line_data[w] <= 32'h0;
+                        blit_line_strb[w] <= 4'h0;
+                    end
+                end
             end else begin
-                blit_line_strb[w] <= (rev[w] == b_colkey) ? 4'h0 : 4'hf;
+                blit_line_data[w] <= rev[w];
+                if (!b_ckey_en) begin
+                    blit_line_strb[w] <= 4'hf;
+                end else if (fb_format == 8'd1) begin
+                    blit_line_strb[w][1:0] <= (rev[w][15:0] == b_colkey[15:0]) ? 2'b00 : 2'b11;
+                    blit_line_strb[w][3:2] <= (rev[w][31:16] == b_colkey[15:0]) ? 2'b00 : 2'b11;
+                end else begin
+                    blit_line_strb[w] <= (rev[w] == b_colkey) ? 4'h0 : 4'hf;
+                end
             end
         end
     endtask
@@ -1130,15 +1169,20 @@ module gfx2d_cmd (
                             blit_line_src     <= (b_fy ? (b_src + (b_h - 32'd1) * b_sstride_eff) : b_src)
                                                    + (b_fx ? ((b_w / fill_lpx) - 32'd1) * 32'd32 : 32'd0);
                             blit_line_dst     <= b_dst;
-                            blit_line_per_row <= b_w / fill_lpx;
-                            blit_line_left    <= b_w / fill_lpx;
+                            blit_line_per_row <= b_w / ((b_sfmt == 8'd1) ? 32'd16 : 32'd8);
+                            blit_line_left    <= b_w / ((b_sfmt == 8'd1) ? 32'd16 : 32'd8);
                             blit_line_y       <= 32'd0;
+                            blit_line_conv    <= (b_sfmt == 8'd0) && (fb_format == 8'd1) &&
+                                                 (b_sfmt != fb_format) && !b_fx && !b_ckey_en;
+                            blit_line_dst_step<= ((b_sfmt == 8'd0) && (fb_format == 8'd1))
+                                                 ? 32'd16 : 32'd32;
                             blit_pf_pending   <= 1'b0;
                             blit_pf_valid     <= 1'b0;
                             if (b_has_pixels && (blend_mode == 2'h0) &&
-                                (b_sfmt == fb_format) &&
-                                ((b_x % fill_lpx) == 32'd0) &&
-                                ((b_w % fill_lpx) == 32'd0) &&
+                                ((b_sfmt == fb_format) ||
+                                 ((b_sfmt == 8'd0) && (fb_format == 8'd1) && !b_fx && !b_ckey_en)) &&
+                                ((b_x % ((b_sfmt == 8'd1) ? 32'd16 : 32'd8)) == 32'd0) &&
+                                ((b_w % ((b_sfmt == 8'd1) ? 32'd16 : 32'd8)) == 32'd0) &&
                                 (b_src[4:0] == 5'h0) && (b_dst[4:0] == 5'h0) &&
                                 (b_sstride_eff[4:0] == 5'h0) &&
                                 (stride_eff32[4:0] == 5'h0) && !scissor_en)
@@ -1379,13 +1423,13 @@ module gfx2d_cmd (
                                                    + (b_fx ? (blit_line_per_row - 32'd1) * 32'd32
                                                            : (32'd0 - (blit_line_per_row - 32'd1) * 32'd32));
                                     blit_line_dst <= blit_line_dst + stride_eff32
-                                                   - (blit_line_per_row - 32'd1) * 32'd32;
+                                                   - (blit_line_per_row - 32'd1) * blit_line_dst_step;
                                     blit_line_left<= blit_line_per_row;
                                     state         <= S_BLIT_LINE_FETCH;
                                 end
                             end else begin
                                 blit_line_src  <= blit_line_src + (b_fx ? -32'd32 : 32'd32);
-                                blit_line_dst  <= blit_line_dst + 32'd32;
+                                blit_line_dst  <= blit_line_dst + blit_line_dst_step;
                                 blit_line_left <= blit_line_left - 32'd1;
                                 state          <= S_BLIT_LINE_FETCH;
                             end

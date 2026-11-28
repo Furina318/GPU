@@ -25,7 +25,7 @@ make anim DEMO_ARGS="--ascii"     # 动画 demo(sw/demo/anim.cpp, 见 sw/demo/RE
 --max-cycles/--dump/--json/--manifest`(退出码见 §2)。选项表与解析器在 `sw/frontend/cli.h`,清单格式见
 [`sw/frontend/README.md`](../../sw/frontend/README.md);`--help` 由同一张表生成。
 
-构建产物:`build/libsimu.a`(除命令行前端外的全部源码)+ `build/simulator` + `build/anim`。
+构建产物:`build/libsimu.a`(除命令行前端外的全部源码)+ `build/simulator` + `build/anim` 等 demo 可执行文件(含 `build/gfx2d`)。
 库的形式是为了让 `sw/demo/` 里的 **host 驱动**能直接链接同一套 Machine/CP API —— 也就是
 host 驱动走完整流程: 写命令 → 引擎执行 → 读回验证"。
 
@@ -155,6 +155,18 @@ flush
 `make anim` 跑 `sw/demo/anim.cpp`:画面由 `sw/kernels/anim.S` 逐像素算出,驱动每帧只推进
 `PARAMS(帧号+调色板) → LAUNCH(signal) → WAIT`,再读回帧缓冲显示(SDL 窗口 / 终端真彩色 / PPM 序列)。
 默认 64×64 约 7.8k 周期/帧(≈30 fps 墙钟),128×128 约 31k 周期/帧。细节与实测表见 `sw/demo/README.md`。
+
+`make gfx2d` 跑 `sw/demo/gfx2d.cpp`:**纯 2D 引擎程序**,一帧里没有 `PARAMS`/`LAUNCH`,只有
+`SET_REG`/`FILL`/`BLIT`(颜色键、FLIP_X/Y)/`FLUSH`,最后用 `FLUSH` 的 `sig=0` 打信号量、下一帧 `WAIT`。
+每帧约 33 条 2D 命令,逐帧与 demo 内置的 CPU 参考模型逐像素比对:
+
+```bash
+make gfx2d DEMO_ARGS="--frames 120 --ppm-dir /tmp/out"
+./build/gfx2d --view --frames 120
+```
+
+框架的"纯 2D 模式"由 `Spec.image` 留空触发(`sw/demo/demo.hpp`):跳过镜像加载与 `LOAD_KERNEL`,
+只跑 `extra_cmds`。清单形式的 2D 验收仍走 `sw/tests/gfx2d_ops/` 与 `sw/tests/hybrid_frame/`。
 
 ## 7. 明确的边界
 

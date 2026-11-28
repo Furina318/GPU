@@ -61,6 +61,7 @@ make -C sim/run-sim run ARGS="--image matmul --warps 8"
 make -C sim/run-sim run ARGS="--image abs --warps 4"
 make -C sim/run-sim run ARGS="--manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta"  # 2D 清单用例
 make -C sim/run-sim run ARGS="--manifest sw/tests/hybrid_frame/hybrid_frame.kmeta"  # 2D + shader 混合帧
+make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"       # 2D 应用场景(纯 2D, 无内核)
 make -C sim/run-sim run ARGS="--image clear --fst wave.fst"   # 存波形
 make -C sim/run-sim run ARGS="--help"                         # 全部选项
 ```
@@ -261,6 +262,7 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 | `anim.S` | `make anim` | 每帧约 14855 拍(32×32),逐帧逐像素一致 |
 | `gfx2d_ops`(清单) | `make check` 的清单项 | 13 条命令,3072 字帧缓冲与黄金图逐位一致;7168 拍 |
 | `hybrid_frame`(清单) | `make check` 的清单项 | 7 条命令 + 1 次内核,2D 异步底 + shader 着色带 + 2D 精灵,9100 拍 |
+| `--scene gfx2d` | `sw/demo/gfx2d.cpp` 同源的 `gfx2d_scene::Ref` | 64×48,每帧约 33 条 2D 命令,约 10173 拍/帧,逐帧逐像素一致(60 帧) |
 
 (上面的周期数是 4 warp、带 CP 命令缓存 `hw/rtl/cache/cmd_cache.sv` 的实测值;
 命令环的 64B 行在缓存里,取指不再每条命令都等一次行读。)
@@ -290,6 +292,29 @@ CP 命令流**里提交；2D 可异步执行，与后续内核命令重叠，下
 `BLIT`、scissor 下的裁剪 `FILL` 和 `FLUSH`;退出码、`--json` 报告与 `--update-golden`
 在两个后端上完全一致。黄金图由模拟器生成并随仓库提交:`--update-golden` 只在故意改
 用例时使用,改完要重新跑 `make -C sim/simulator check` 与 `make -C sim/run-sim check`。
+
+### 2D 应用场景(`--scene gfx2d`)
+
+同一个精灵动画在三个地方跑,几何、命令序列、参考模型只写一份,在
+`sw/demo/gfx2d_scene.h`:`sw/demo/gfx2d.cpp`(C++ 全系统模拟器)、本测试台的
+`--scene gfx2d`(RTL 上真实跑 2D 引擎)、以及 `gfx2d_scene::Ref`(逐像素参考模型)。
+场景每帧是一条完整命令流:`SET_REG`(首帧写画布/stride/格式)、关 scissor、整屏 `FILL`
+底色、横幅 `FILL`、开 scissor、两个 `BLIT`(COLKEY;一个带 FLIP_X/FLIP_Y)、最后
+`FLUSH` 打信号量。60 帧在 RTL 上约 61.0 万拍(10173 拍/帧),逐帧与参考模型逐像素一致。
+
+```bash
+make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"        # 逐帧校验
+make -C sim/run-sim scene2d ARGS="--debug"                      # 带显示/单步的调试入口
+make -C sim/run-sim run ARGS="--scene gfx2d --frames 3 --json r.json"
+```
+
+`--scene` 与 `--image`/`--kernel` 互斥;清单、内核镜像、场景三条路径共用同一套 CLI、
+退出码和 `--json` 字段。场景模式没有镜像,所以不需要 `make images`。
+
+**已知 RTL 问题(与本会话无关,已报给 RTL 侧)**:2D `BLIT` 在"目标起点 `x` 是 8 的倍数、
+且宽度 16"时会丢每 8 像素组的第 2、5 个像素;宽度 8 或起点不对齐时不丢。最小复现在
+工作区 `temp/rtl_repro/`(未入库)。场景因此把精灵 `x` 取奇数规避;bug 修好后把
+`gfx2d_scene.h` 里的 `| 1` 去掉即可。
 
 ## 选项回归(CLI 矩阵)
 

@@ -20,6 +20,7 @@
 #include "api/gpu_api.h"           
 #include "frontend/cli.h"
 #include "frontend/image_path.h"
+#include "demo/gfx2d_scene.h"
 #include "frontend/manifest.h"
 #include "frontend/runner.h"
 
@@ -498,7 +499,7 @@ static std::string base_name(std::string path)
 
 static void usage(const char* prog)
 {
-    fe::print_help(stdout, prog, fe::kRtl, " [IMAGE|NAME] [--manifest FILE]");
+    fe::print_help(stdout, prog, fe::kRtl, " [IMAGE|NAME] [--manifest FILE] [--scene gfx2d]");
 }
 
 // 清单模式(rtl 侧): 控制流在 sw/frontend/runner.h, 这里只把 5 个原语接到 RTL 端口上
@@ -562,6 +563,7 @@ int main(int argc, char** argv)
     if (p.has("help")) { usage(argv[0]); return 0; }
 
     std::string image = "clear";           // 统一默认: clear(不再随前端不同而变)
+    std::string scene;                     // 非空 = 场景模式: 逐帧 2D 命令(目前只有 gfx2d)
     std::string kernel, manifest, json_out, dump, fb_out, ppm_dir, fst_path, vcd_path;
     std::vector<std::string> dump_specs;
     bool image_given = false, kernel_given = false;
@@ -586,9 +588,14 @@ int main(int argc, char** argv)
     if (p.has("image"))  { image = p.get("image"); image_given = true; }
     if (p.has("kernel")) { kernel = p.get("kernel"); kernel_given = true; }
     manifest      = p.get("manifest");
+    scene         = p.get("scene");
     json_out      = p.get("json");
-    if (!json_out.empty() && manifest.empty())
-        return bad("--json 只在 --manifest 模式下有定义");
+    if (!scene.empty()) {
+        if (scene != "gfx2d") return bad("未知场景: " + scene + " (目前只有: gfx2d)");
+        if (image_given || kernel_given) return bad("--scene 不能和 --image/--kernel 同时用");
+    }
+    if (!json_out.empty() && manifest.empty() && scene.empty())
+        return bad("--json 只在 --manifest/--scene 模式下有定义");
     update_golden = p.has("update-golden");
     quiet         = p.has("quiet");
     if (p.has("warps")) {
@@ -704,37 +711,69 @@ int main(int argc, char** argv)
             std::fprintf(stderr, "写不了 JSON 报告 %s\n", json_out.c_str());
         if (!fst_path.empty() || !vcd_path.empty())
             std::fprintf(stderr, "提示: 清单模式的波形支持尚未接入(需要的话先跑内核模式)\n");
+        for (const std::string& spec : dump_specs) {
+            uint64_t addr = 0, len = 0;
+            std::string file;
+            size_t p1 = spec.find(',');
+            size_t p2 = (p1 == std::string::npos) ? std::string::npos : spec.find(',', p1 + 1);
+            bool ok = p1 != std::string::npos;
+            if (ok) {
+                bool b1 = false, b2 = false;
+                addr = fe::parse_u64(spec.substr(0, p1), &b1);
+                len  = (p2 == std::string::npos) ? fe::parse_u64(spec.substr(p1 + 1), &b2)
+                                                 : fe::parse_u64(spec.substr(p1 + 1, p2 - p1 - 1), &b2);
+                ok = b1 && b2;
+                if (p2 != std::string::npos) file = spec.substr(p2 + 1);
+            }
+            if (!ok) { std::fprintf(stderr, "--dump 需要 A,L[,FILE]: %s\n", spec.c_str()); delete top; return 1; }
+            FILE* g = file.empty() ? stdout : std::fopen(file.c_str(), "wb");
+            if (!g) { std::fprintf(stderr, "写不了 %s\n", file.c_str()); delete top; return 1; }
+            for (uint64_t i = 0; i < len; ++i) {
+                const uint32_t w = g_port.peek(uint32_t(addr + 4 * i));
+                if (file.empty()) std::printf("%08llx: %08x\n", (unsigned long long)(addr + 4 * i), w);
+                else std::fwrite(&w, 4, 1, g);
+            }
+            if (!file.empty()) std::fclose(g);
+        }
         delete top;
         return rc;
     }
 
 
-    // ---- 1. 镜像进 DDR ----
+    // ---- 1. 镜像进 DDR(场景模式没有镜像) ----
+    uint32_t entry = 0, img_flags = 0, img_bytes = 0;
     std::vector<std::string> tried;
-    {
-        const std::string resolved = resolve_image(image, &tried);
-        if (resolved.empty()) {
-            std::fprintf(stderr, "找不到镜像 %s。试过:\n", image.c_str());
-            for (const std::string& t : tried) std::fprintf(stderr, "  %s\n", t.c_str());
-            std::fprintf(stderr, "先编内核镜像: cd sim/simulator && make images\n");
+    if (scene.empty()) {
+        {
+            const std::string resolved = resolve_image(image, &tried);
+            if (resolved.empty()) {
+                std::fprintf(stderr, "找不到镜像 %s。试过:\n", image.c_str());
+                for (const std::string& t : tried) std::fprintf(stderr, "  %s\n", t.c_str());
+                std::fprintf(stderr, "先编内核镜像: cd sim/simulator && make images\n");
+                std::fprintf(stderr, "想在 RTL 上跑 2D 应用场景(gfx2d), 用: --scene gfx2d\n");
+                return 1;
+            }
+            image = resolved;
+        }
+        // 镜像落地 + 本地校验(魔数/entry/size/payload/CRC)交给 sw/driver/mem_loader.h;
+        // CP 的 LOAD_KERNEL 之后还会自己再校验一遍(CMDS §8)。
+        gpu::driver::ImageHeader img;
+        const gpu::driver::ImageError ie = gpu::driver::load_image(g_port, IMG_BASE, image, &img);
+        if (ie != gpu::driver::ImageError::kOk) {
+            std::fprintf(stderr, "镜像 %s 不合法: %s\n", image.c_str(), gpu::driver::image_error_name(ie));
+            if (image.size() < 5 || image.compare(image.size() - 4, 4, ".bin") != 0)
+                std::fprintf(stderr, "提示: %s 像是 demo 可执行文件而不是内核镜像;"
+                                     " 在 RTL 上跑 2D 场景请用 --scene gfx2d\n", image.c_str());
             return 1;
         }
-        image = resolved;
-    }
-    // 镜像落地 + 本地校验(魔数/entry/size/payload/CRC)交给 sw/driver/mem_loader.h;
-    // CP 的 LOAD_KERNEL 之后还会自己再校验一遍(CMDS §8)。
-    gpu::driver::ImageHeader img;
-    const gpu::driver::ImageError ie = gpu::driver::load_image(g_port, IMG_BASE, image, &img);
-    if (ie != gpu::driver::ImageError::kOk) {
-        std::fprintf(stderr, "镜像 %s 不合法: %s\n", image.c_str(), gpu::driver::image_error_name(ie));
-        return 1;
-    }
-    const uint32_t entry     = img.entry_off;
+        entry     = img.entry_off;
     // 镜像头 word3 = 标志位(uses_barrier / uses_shared / global_write)。LAUNCH 的 flags 必须
     // 与之一致(CMDS §5 交叉核对, 不匹配 CP 就报 CMD_ERROR), 所以驱动要把镜像的标志传下去。
-    const uint32_t img_flags = img.flags;
-    std::printf("镜像 %s: %u 字节, entry=0x%x, flags=0x%x, warp=%u\n",
-                image.c_str(), img.size_bytes, entry, img_flags, warps);
+        img_flags = img.flags;
+        img_bytes = img.size_bytes;
+        std::printf("镜像 %s: %u 字节, entry=0x%x, flags=0x%x, warp=%u\n",
+                    image.c_str(), img.size_bytes, entry, img_flags, warps);
+    }
 
     // ---- 2. 画面尺寸与默认视口 ----
     // 内核自己的画布约束(如 anim 要方形 2 的幂)与"不写帧缓冲时把输出区当画面"的默认,
@@ -747,49 +786,67 @@ int main(int argc, char** argv)
     vctx.fb_w          = disp_w;
     vctx.fb_h          = disp_h;
     vctx.lanes         = lanes;
-    {
+    if (scene.empty()) {
         uint32_t vw = disp_w, vh = disp_h;
         gpu::verify::canvas(kernel.c_str(), &vw, &vh, vlog);
         if (!w_given) disp_w = vw;
         if (!h_given) disp_h = vh;
         vctx.fb_w = disp_w;
         vctx.fb_h = disp_h;
+        if (disp_w == 0) disp_w = lanes;
+        if (disp_h == 0) disp_h = 1;
+        vctx.fb_w = disp_w;
+        vctx.fb_h = disp_h;
+        gpu::verify::view(kernel.c_str(), vctx);      // 补 fb_base / w / h 的默认值
+        if (!fb_base_given) fb_base = vctx.fb_base;
+        if (!w_given) disp_w = vctx.fb_w;
+        if (!h_given) disp_h = vctx.fb_h;
+    } else {
+        if (!w_given) disp_w = 64;                    // gfx2d 的默认画布
+        if (!h_given) disp_h = 48;
     }
-    if (disp_w == 0) disp_w = lanes;
-    if (disp_h == 0) disp_h = 1;
-    vctx.fb_w = disp_w;
-    vctx.fb_h = disp_h;
-    gpu::verify::view(kernel.c_str(), vctx);          // 补 fb_base / w / h 的默认值
-    if (!fb_base_given) fb_base = vctx.fb_base;
-    if (!w_given) disp_w = vctx.fb_w;
-    if (!h_given) disp_h = vctx.fb_h;
     vctx.fb_base = fb_base;
     vctx.fb_w = disp_w;
     vctx.fb_h = disp_h;
     if (frames < 0) frames = view ? 0 : 1;   // 只有交互窗口才默认一直跑
 
     // ---- 3. 常量区参数 + 输入缓冲: 表在 sw/kernels + sw/verify, 这里只做查表 ----
-    if (const kernels::Spec* spec = kernels::find(kernel)) {
-        kernels::Env env;
-        env.fb_w  = disp_w;
-        env.fb_h  = disp_h;
-        env.warps = warps;
-        kernels::fill(*spec, env, vctx.params);
+    if (scene.empty()) {
+        if (const kernels::Spec* spec = kernels::find(kernel)) {
+            kernels::Env env;
+            env.fb_w  = disp_w;
+            env.fb_h  = disp_h;
+            env.warps = warps;
+            kernels::fill(*spec, env, vctx.params);
+        }
+        gpu::verify::init(kernel.c_str(), vctx);
     }
-    gpu::verify::init(kernel.c_str(), vctx);
     // 显式覆盖: --param 按字节偏移, --params 的旧写法按字下标依次给值(解析时已折算成偏移)
     for (const auto& kv : params) vctx.params[kv.first] = kv.second;
     // ---- 4. 命令环: LOAD_KERNEL 先跑完, 之后的每一帧再追加 PARAMS/LAUNCH/WAIT ----
     gpu::api::Gpu gpu(g_port);
-    const uint64_t cyc_load0 = cyc;
-    if (!gpu.load_kernel(image, IMG_BASE, 0x3, max_cycles)) {
-        std::fprintf(stderr, "LOAD_KERNEL 失败: %s\n", gpu.error().c_str());
-        gpu.dump(stderr);
-        return 1;
+    const std::vector<uint32_t> sprite = scene.empty() ? std::vector<uint32_t>{}
+                                                       : gfx2d_scene::make_sprite();
+    if (scene.empty()) {
+        const uint64_t cyc_load0 = cyc;
+        if (!gpu.load_kernel(image, IMG_BASE, 0x3, max_cycles)) {
+            std::fprintf(stderr, "LOAD_KERNEL 失败: %s\n", gpu.error().c_str());
+            gpu.dump(stderr);
+            return 1;
+        }
+        std::printf("LOAD_KERNEL 完成: %llu 周期(%u 字, %.2f 拍/字)\n",
+                    (unsigned long long)(cyc - cyc_load0), img_bytes / 4,
+                    double(cyc - cyc_load0) / double(img_bytes / 4));
+    } else {
+        // 场景模式: 精灵位图进全局内存, 设帧缓冲基址, 之后每帧只提交 2D 命令
+        g_port.mmio_write(gpu::driver::kRegFbBase, fb_base);
+        const uint32_t spr_base = gfx2d_scene::spr_addr(fb_base);
+        for (uint32_t i = 0; i < sprite.size(); ++i)
+            g_port.poke(spr_base + 4 * i, sprite[i]);
+        std::printf("场景 %s: 画面 %ux%u, 帧数 %s, 校验 %s(纯 2D 命令, 无内核)\n",
+                    scene.c_str(), disp_w, disp_h, frames == 0 ? "0 = 一直跑" : std::to_string(frames).c_str(),
+                    verify ? "开" : "关");
     }
-    std::printf("LOAD_KERNEL 完成: %llu 周期(%u 字, %.2f 拍/字)\n",
-                (unsigned long long)(cyc - cyc_load0), img.size_bytes / 4,
-                double(cyc - cyc_load0) / double(img.size_bytes / 4));
 
 #if defined(RUNSIM_HAVE_SDL)
     Viewer viewer;
@@ -802,10 +859,11 @@ int main(int argc, char** argv)
     }
 #endif
 
-    std::printf("内核 %s: 画面 %ux%u, warp %u(%u lane), 帧数 %s, 校验 %s\n",
-                kernel.c_str(), disp_w, disp_h, warps, lanes,
-                frames == 0 ? "0 = 一直跑" : std::to_string(frames).c_str(),
-                verify ? "开" : "关");
+    if (scene.empty())
+        std::printf("内核 %s: 画面 %ux%u, warp %u(%u lane), 帧数 %s, 校验 %s\n",
+                    kernel.c_str(), disp_w, disp_h, warps, lanes,
+                    frames == 0 ? "0 = 一直跑" : std::to_string(frames).c_str(),
+                    verify ? "开" : "关");
 
     // ---- 5. 逐帧: PARAMS(可选) → LAUNCH → WAIT → 读回 → 校验 → 显示 ----
     const uint64_t c0 = cyc;
@@ -828,9 +886,20 @@ int main(int argc, char** argv)
 
         // 每帧都把环回卷到基址再写: 否则环绕满后 CP 会重放上一轮的旧命令
         gpu.rewind();
-        gpu.launch(P, /*signal_id=*/0, /*wait_id=*/gpu::cmd::SEM_NONE, warps, img_flags);
-        gpu.wait_sem(SEM_BASE, frame + 1);
-        if (int rc = flush_and_wait(gpu, max_cycles, (kernel == "anim") ? "动画帧" : "内核")) return rc;
+        if (scene.empty()) {
+            gpu.launch(P, /*signal_id=*/0, /*wait_id=*/gpu::cmd::SEM_NONE, warps, img_flags);
+            gpu.wait_sem(SEM_BASE, frame + 1);
+        } else {
+            const gfx2d_scene::Scene sc = gfx2d_scene::Scene::for_size(int(disp_w), int(disp_h));
+            for (const gfx2d_scene::Cmd& c : gfx2d_scene::frame_cmds(sc, frame, fb_base))
+                if (!gpu.push(gpu::cmd::two_d(c.op, c.args, c.sig, gpu::cmd::SEM_NONE, 0))) {
+                    std::fprintf(stderr, "提交 2D 命令失败(帧 %u): %s\n", frame, gpu.error().c_str());
+                    return 1;
+                }
+        }
+        if (int rc = flush_and_wait(gpu, max_cycles,
+                                    scene.empty() ? ((kernel == "anim") ? "动画帧" : "内核") : "2D 场景"))
+            return rc;
         {
             uint32_t cp_err = 0;
             axil_read(0x04, &cp_err);
@@ -844,7 +913,20 @@ int main(int argc, char** argv)
         ++n_frames;
 
         // 校验: 参考模型同样来自 sw/verify 的用例表(没有用例的内核只跑不校验)
-        if (verify) {
+        if (!scene.empty()) {
+            if (verify) {
+                gfx2d_scene::Ref ref(gfx2d_scene::Scene::for_size(int(disp_w), int(disp_h)));
+                const std::vector<uint32_t>& want = ref.render(frame, sprite);
+                const size_t ndiff = gfx2d_scene::diff(want, fb, disp_w, frame);
+                if (ndiff) {
+                    if (!bad_frames) bad_first = frame;
+                    ++bad_frames;
+                    if (bad_frames <= 3)
+                        std::fprintf(stderr, "帧 %u: %zu 个像素与参考模型不符(场景 %s)\n", frame, ndiff,
+                                     scene.c_str());
+                }
+            }
+        } else if (verify) {
             if (gpu::verify::verify(kernel.c_str(), vctx)) {
                 if (!bad_frames) bad_first = frame;
                 ++bad_frames;
@@ -881,7 +963,7 @@ int main(int argc, char** argv)
     }
 
     std::printf("%s 完成: %u 帧, 共 %llu 周期(%.1f 周期/帧)\n",
-                kernel.c_str(), n_frames, (unsigned long long)(cyc - c0),
+                (scene.empty() ? kernel : scene).c_str(), n_frames, (unsigned long long)(cyc - c0),
                 n_frames ? double(cyc - c0) / double(n_frames) : 0.0);
     std::printf("统计: 行请求 %u, MMIO %u, 未映射 %u\n",
                 top->ctr_lines, top->ctr_mmio, top->ctr_unmapped);
@@ -895,6 +977,20 @@ int main(int argc, char** argv)
         std::printf("          发布 %u 次, 全片失效 %u 次, 镜像旁路 %u 行\n",
                     unsigned(top->ctr_cc_pub), unsigned(top->ctr_cc_inval),
                     unsigned(top->ctr_cc_stream));
+    }
+
+    if (!json_out.empty() && !scene.empty()) {
+        fe::Manifest mj;
+        mj.name = scene;
+        fe::RunResult rr;
+        rr.exit_code = bad_frames ? fe::kCheck : fe::kOk;
+        rr.cycles    = cyc - c0;
+        rr.checks    = verify ? int(n_frames) : 0;
+        rr.failed    = int(bad_frames);
+        const gfx2d_scene::Scene sc = gfx2d_scene::Scene::for_size(int(disp_w), int(disp_h));
+        for (uint32_t f = 0; f < n_frames; ++f) rr.commands += int(gfx2d_scene::frame_cmds(sc, f, fb_base).size());
+        if (!fe::write_json(json_out, mj, "rtl", rr))
+            std::fprintf(stderr, "写不了 JSON 报告 %s\n", json_out.c_str());
     }
 
     if (!fb_out.empty()) {

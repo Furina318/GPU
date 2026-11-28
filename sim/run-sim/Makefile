@@ -80,13 +80,14 @@ ARGS   ?=
 # 运行入口: 不 cd(镜像由测试台自己按名字找), 参数原样透传
 RUN := $(abspath $(BIN))
 
-.PHONY: all run lint check check-cli demo demo-headless clean images clear gouraud matmul abs anim
+.PHONY: all run lint check check-cli demo demo-headless scene2d clean images clear gouraud matmul abs anim
 
 all: $(BIN)
 
 $(BIN): rtl/gpu_system.sv tb_main.cpp $(SRCS) $(wildcard $(ROOT)/sw/frontend/*.h) \
         $(wildcard $(ROOT)/sw/kernels/*.h) $(wildcard $(ROOT)/sw/verify/*.h) \
-        $(wildcard $(ROOT)/sw/driver/*.h) $(wildcard $(ROOT)/sw/api/*.h)
+        $(wildcard $(ROOT)/sw/driver/*.h) $(wildcard $(ROOT)/sw/api/*.h) \
+        $(wildcard $(ROOT)/sw/demo/*.h)
 	@mkdir -p $(BUILD)
 	$(VERILATOR) --cc --exe --build $(VERILATOR_FLAGS) \
 	    --top-module gpu_system $(RTL_INC) \
@@ -122,6 +123,11 @@ anim: $(BIN)
 	$(RUN) --image anim --warps $(WARPS) --w $(W) --h $(H) \
 	    --box $(BOX) $(if $(FRAMES),--frames $(FRAMES),--frames 4) $(ARGS)
 
+# 在 RTL 上跑 2D 应用场景: 与 sw/demo/gfx2d.cpp 共用 sw/demo/gfx2d_scene.h,
+# 同一个画面在 C++ 模型与 RTL 上必须逐像素一致。
+scene2d: $(BIN)
+	$(RUN) --scene gfx2d $(if $(FRAMES),--frames $(FRAMES),--frames 30) --view $(ARGS)
+
 # 动画 demo: SDL 窗口逐帧重算画面(关窗或按 ESC 结束)
 demo: $(BIN)
 	$(RUN) --image anim --warps $(WARPS) --w $(W) --h $(H) \
@@ -145,6 +151,9 @@ check: $(BIN) images
 	if $(RUN) --manifest $(ROOT)/sw/tests/gfx2d_ops/gfx2d_ops.kmeta --quiet \
 	        >build/gfx2d_ops.log 2>&1; then echo "清单用例通过"; \
 	else echo "✗ 失败(退出码 $$?), 详见 build/gfx2d_ops.log"; fail=1; fi; \
+	printf '%-10s ' 2d-demo; \
+	if $(RUN) --scene gfx2d --frames 3 --quiet >build/scene2d.log 2>&1; then echo "2D 场景通过"; \
+	else echo "✗ 失败(退出码 $$?), 详见 build/scene2d.log"; fail=1; fi; \
 	printf '%-10s ' hybrid; \
 	if $(RUN) --manifest $(ROOT)/sw/tests/hybrid_frame/hybrid_frame.kmeta --quiet \
 	        >build/hybrid_frame.log 2>&1; then echo "混合帧通过"; \

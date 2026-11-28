@@ -11,6 +11,7 @@
 | `sw/demo/pyramid.cpp` | demo 3: N 棱锥(RGB565 像素格式) |
 | `sw/demo/blocks.cpp` | demo 4: 半透明方块场(alpha 混合 + 深度) |
 | `sw/demo/split.cpp` | demo 5: 左右分屏对比**深度测试开/关**(一帧两次 draw + 裁剪框) |
+| `sw/demo/gfx2d.cpp` | demo 6: **纯 2D 引擎**程序 —— 精灵队列(FILL/BLIT/颜色键/翻转/scissor), 一帧里没有 shader |
 
 驱动直接链接模拟器静态库 `sim/simulator/build/libsimu.a`,用与真实驱动相同的命令路径
 (`LOAD_KERNEL` → 逐帧 `PARAMS/LAUNCH/WAIT` → 读回帧缓冲)
@@ -40,6 +41,10 @@
 
 `FrameCtx` 由框架填充:`frame`(帧号)、`w/h`(画布)、`warps`、`fb_base`。
 
+**纯 2D 模式**:`Spec.image` 留空即表示"这个 demo 没有内核"。框架会跳过镜像加载、
+`LOAD_KERNEL`、`PARAMS/LAUNCH`,一帧只提交 `extra_cmds` 里的 2D 命令,再 `WAIT` 由最后一条
+命令(`FLUSH`, `sig=0`)打的信号量。`gfx2d.cpp` 用的就是这个模式;`verify` 仍然拿到逐帧帧缓冲。
+
 **框架约定**(与 docs/CMDS.md 一致):
 
 - 一帧 = `PARAMS(0, params)` → `LAUNCH(entry, warps, flags, signal_id=0)` → *(可选 `extra_cmds`)*
@@ -51,6 +56,29 @@
   变长命令 + 4096B 的环, 不补齐时会在某一帧正好剩 4 字节, 而 `NOP` 至少 2 字(§6.1)⇒ 没有合法填法;
 - 退出码: `0` 正常 / `1` 用法·命令错误 / `2` SM 架构错误 / `3` 画面校验不符;
 - `DEMO_DEBUG=1` 环境变量: 首帧打印 entry/flags/常量区/命令流历史。
+
+**2D 引擎 demo**(`sw/demo/gfx2d.cpp`):
+
+```bash
+cd sim/simulator
+make gfx2d DEMO_ARGS="--frames 120 --ppm-dir /tmp/out"   # 逐帧校验 + 导出 PPM
+./build/gfx2d --view                                    # SDL 窗口(SDL2)
+./build/gfx2d --ascii --frames 20                       # 终端 ASCII
+```
+
+它每帧提交约 33 条 2D 命令: `SET_REG`(尺寸/stride/格式) → 整屏 `FILL` 底色 → 横幅 `FILL`
+→ 设 scissor → 两个 `BLIT`(颜色键;其中一个 FLIP_X|FLIP_Y) → 关 scissor → `FLUSH`(打信号量)。
+几何、命令序列和参考模型写在 `sw/demo/gfx2d_scene.h` 里,不依赖模拟器头文件,所以同一份
+场景也能在 RTL 上跑:
+
+```bash
+make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"   # RTL: 逐帧提交 2D 命令 + 真实 2D 引擎
+```
+
+模拟器上的 demo 走 `sim/simulator/2D-engine/gfx2d.cpp` 的 C++ 模型(零延迟,不产生周期),
+RTL 上的 `--scene gfx2d` 走真实 2D 引擎并给出周期数;两边共用 `gfx2d_scene::Ref` 校验,
+所以"同一张画面"在三处(模型/demo/RTL)是同一套定义。静态验收仍由清单用例
+(`sw/tests/gfx2d_ops/`、`sw/tests/hybrid_frame/`)承担。
 
 **新增 demo 的步骤**(以 foo 为例):
 

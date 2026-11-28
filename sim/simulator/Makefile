@@ -33,10 +33,10 @@ LDLIBS   += $(SDL_LIBS)
 # 这样 sw/demo/ 里的 host 驱动可以直接链接同一套 Machine/CP API。
 LIB_SRCS := $(filter-out src/main.cpp,$(SRCS))
 LIB_OBJS := $(patsubst %.cpp,$(OBJDIR)/%.o,$(LIB_SRCS))
-DEMOS     := anim cube pyramid blocks split
+DEMOS     := anim cube pyramid blocks split gfx2d
 DEMO_BINS := $(addprefix $(BUILD)/,$(DEMOS))
 
-.PHONY: all run debug check check-cli test images sg demo anim cube pyramid blocks split clean help
+.PHONY: all run debug check check-cli test images sg demo anim cube pyramid blocks split gfx2d clean help
 
 all: $(BUILD)/simulator $(DEMO_BINS)
 
@@ -48,7 +48,7 @@ help:
 	@echo "make check                                              跑全部内核 + 2D 清单用例"
 	@echo "make check-cli                                          逐个选项跑真实二进制(CLI 矩阵)"
 	@echo "make test                                               回归测试(正例 + 错误路径 + 运行模式)"
-	@echo "make anim/cube/pyramid/blocks/split [DEMO_ARGS=...]     运行对应 demo"
+	@echo "make anim/cube/pyramid/blocks/split/gfx2d [DEMO_ARGS=...]     运行对应 demo"
 	@echo "make demo                                               只编译 demo(不运行)"
 	@echo "make images                                             只汇编出镜像"
 	@echo "make sg                                                 sw/sg/*.sg → build/sg/*.bin(compiler.py)"
@@ -80,6 +80,10 @@ blocks: $(BUILD)/blocks
 
 split: $(BUILD)/split
 	$(BUILD)/split $(DEMO_ARGS)
+
+## 纯 2D 引擎 demo: 不加载内核, 一帧只有 2D 命令(SET_REG/FILL/BLIT/FLUSH)
+gfx2d: $(BUILD)/gfx2d
+	$(BUILD)/gfx2d $(DEMO_ARGS)
 
 ## make demo → 只编译(不运行), 便于单独调
 demo: $(DEMO_BINS)
@@ -138,9 +142,12 @@ $(BUILD)/simulator: $(OBJDIR)/src/main.o $(BUILD)/libsimu.a
 	$(CXX) $^ -o $@ $(LDLIBS)
 
 # 通用 demo 规则: sw/demo/<name>.cpp → build/<name>(链接 libsimu.a)。
-$(BUILD)/%: ../../sw/demo/%.cpp $(BUILD)/libsimu.a | $(OBJDIR)
-	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $(OBJDIR)/demo_$*.o
-	$(CXX) $(OBJDIR)/demo_$*.o $(BUILD)/libsimu.a -o $@ $(LDLIBS)
+# 目标文件单独成规则, 这样 demo.hpp / 驱动头文件改动也会触发重编(.d 依赖才生效)。
+$(OBJDIR)/demo_%.o: ../../sw/demo/%.cpp | $(OBJDIR)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
+
+$(BUILD)/%: $(OBJDIR)/demo_%.o $(BUILD)/libsimu.a
+	$(CXX) $^ -o $@ $(LDLIBS)
 
 $(OBJDIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)

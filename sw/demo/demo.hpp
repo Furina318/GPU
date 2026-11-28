@@ -21,6 +21,8 @@
 #include "sdl_show.hpp"
 #endif
 
+#include <sys/stat.h>
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -152,6 +154,17 @@ inline bool parse_args(int argc, char** argv, const Spec& spec, Options& o) {
     return true;
 }
 
+// 逐段 mkdir(与 run-sim 的 ensure_dir 同语义): --ppm-dir 指向不存在的目录时也能用
+inline void ensure_dir(const std::string& path) {
+    std::string cur;
+    for (size_t i = 0; i <= path.size(); ++i) {
+        if (i == path.size() || path[i] == '/') {
+            if (!cur.empty()) ::mkdir(cur.c_str(), 0777);
+        }
+        if (i < path.size()) cur.push_back(path[i]);
+    }
+}
+
 inline bool write_ppm(const std::string& path, const std::vector<uint32_t>& px, int w, int h) {
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
@@ -216,33 +229,42 @@ inline int run(int argc, char** argv, const Spec& spec) {
 
     if (spec.setup) spec.setup(gpu);                     // demo 预置全局内存(精灵位图等)
 
-    // 驱动把镜像放进全局内存, 然后走真正的 LOAD_KERNEL 命令(镜像头/CRC 都会被校验)
-    if (gpu.mem.load_file_to_global(o.image.c_str(), KERNEL_IMG_BASE, &err) < 0) {
-        std::fprintf(stderr, "读镜像失败: %s\n", err.c_str());
-        return 1;
-    }
-    FILE* f = std::fopen(o.image.c_str(), "rb");
-    if (!f) { std::fprintf(stderr, "打不开镜像 %s\n", o.image.c_str()); return 1; }
-    std::fseek(f, 0, SEEK_END);
-    const long isize = std::ftell(f);
-    std::fclose(f);
+    // 纯 2D demo: image 留空 ⇒ 不加载内核, 一帧里只有 extra_cmds 提交的 2D 命令。
+    const bool pure2d = o.image.empty();
 
-    if (!cp.submit_load_kernel(KERNEL_IMG_BASE, uint32_t(isize), 0x3, &err)) {
-        std::fprintf(stderr, "提交 LOAD_KERNEL 失败: %s\n", err.c_str());
-        return 1;
-    }
-    cp.doorbell();
-    if (cp.in_error()) { std::fprintf(stderr, "LOAD_KERNEL 失败\n"); return 1; }
+    uint32_t entry = 0, flags = 0;
+    if (!pure2d) {
+        // 驱动把镜像放进全局内存, 然后走真正的 LOAD_KERNEL 命令(镜像头/CRC 都会被校验)
+        if (gpu.mem.load_file_to_global(o.image.c_str(), KERNEL_IMG_BASE, &err) < 0) {
+            std::fprintf(stderr, "读镜像失败: %s\n", err.c_str());
+            return 1;
+        }
+        FILE* f = std::fopen(o.image.c_str(), "rb");
+        if (!f) { std::fprintf(stderr, "打不开镜像 %s\n", o.image.c_str()); return 1; }
+        std::fseek(f, 0, SEEK_END);
+        const long isize = std::ftell(f);
+        std::fclose(f);
 
-    const uint32_t entry = gpu.mem.img[0].entry;
-    const uint32_t flags = gpu.mem.img[0].flags;
-    const uint32_t fb    = gpu.fb_base;
+        if (!cp.submit_load_kernel(KERNEL_IMG_BASE, uint32_t(isize), 0x3, &err)) {
+            std::fprintf(stderr, "提交 LOAD_KERNEL 失败: %s\n", err.c_str());
+            return 1;
+        }
+        cp.doorbell();
+        if (cp.in_error()) { std::fprintf(stderr, "LOAD_KERNEL 失败\n"); return 1; }
+        entry = gpu.mem.img[0].entry;
+        flags = gpu.mem.img[0].flags;
+    }
+    const uint32_t fb = gpu.fb_base;
 
     if (!o.quiet) {
         std::printf("SimpleGPU demo: %s\n", spec.about.c_str());
-        std::printf("  画布 %dx%d(= %d 像素), %d warp = %d 线程, 内核 %s\n",
-                    o.w, o.h, o.w * o.h, o.warps, o.warps * WARP_SIZE, o.image.c_str());
-        std::printf("  每帧: PARAMS → LAUNCH(signal) → WAIT ⇒ 画面由 shader 重算\n");
+        if (pure2d)
+            std::printf("  画布 %dx%d(= %d 像素), 纯 2D 命令(无内核)\n", o.w, o.h, o.w * o.h);
+        else
+            std::printf("  画布 %dx%d(= %d 像素), %d warp = %d 线程, 内核 %s\n",
+                        o.w, o.h, o.w * o.h, o.warps, o.warps * WARP_SIZE, o.image.c_str());
+        std::printf("  每帧: %s\n", pure2d ? "2D 命令 → FLUSH(signal) → WAIT ⇒ 画面由 2D 引擎合成"
+                                          : "PARAMS → LAUNCH(signal) → WAIT ⇒ 画面由 shader 重算");
         std::printf("  显示: %s%s%s\n", o.view ? "SDL 窗口 " : "", o.ascii ? "终端 ASCII " : "",
                     o.ppm_dir.empty() ? "" : ("PPM→" + o.ppm_dir).c_str());
         std::fflush(stdout);
@@ -275,13 +297,22 @@ inline int run(int argc, char** argv, const Spec& spec) {
 
         // 一帧 = 三条命令(参数 → 启动 → 等待依赖)。signal_id=0 让 LAUNCH 完成时 SEM[0] += 1,
         //    下一帧的 WAIT 等 SEM[0] >= frame+1 —— 这就是"顶点算完再跑下一步"的依赖写法。
-        const FrameCtx ctx{frame, o.w, o.h, o.warps, fb};
-        const std::vector<uint32_t> params = spec.params_for(ctx);
-        if (params.empty() || !cp.submit_params(0, params, &err) ||
-            !cp.submit_launch(entry, uint32_t(o.warps), flags, 0, SEM_NONE, &err) ||
-            // 附加命令(2D 引擎等): 排在 LAUNCH 之后 ⇒ 内核算完顶点它们才会被执行
-            (spec.extra_cmds && !spec.extra_cmds(cp, ctx, &err)) ||
-            !cp.submit_wait(cp.sem_base(), frame + 1, &err)) {
+        const FrameCtx ctx{frame, o.w, o.h, pure2d ? 0 : o.warps, fb};
+        const std::vector<uint32_t> params = (pure2d || !spec.params_for) ? std::vector<uint32_t>{}
+                                                                          : spec.params_for(ctx);
+        bool submit_ok;
+        if (pure2d) {
+            // 纯 2D: 只有附加命令; 最后一条 2D 命令带 sig=0, 完成时 SEM[0] += 1
+            submit_ok = spec.extra_cmds && spec.extra_cmds(cp, ctx, &err) &&
+                        cp.submit_wait(cp.sem_base(), frame + 1, &err);
+        } else {
+            submit_ok = !params.empty() && cp.submit_params(0, params, &err) &&
+                        cp.submit_launch(entry, uint32_t(o.warps), flags, 0, SEM_NONE, &err) &&
+                        // 附加命令(2D 引擎等): 排在 LAUNCH 之后 ⇒ 内核算完顶点它们才会被执行
+                        (!spec.extra_cmds || spec.extra_cmds(cp, ctx, &err)) &&
+                        cp.submit_wait(cp.sem_base(), frame + 1, &err);
+        }
+        if (!submit_ok) {
             std::fprintf(stderr, "第 %u 帧提交命令失败: %s\n", frame, err.c_str());
             return 1;
         }
@@ -334,6 +365,7 @@ inline int run(int argc, char** argv, const Spec& spec) {
         }
         if (!o.ppm_dir.empty()) {
             char path[512];
+            detail::ensure_dir(o.ppm_dir);
             std::snprintf(path, sizeof(path), "%s/frame_%04u.ppm", o.ppm_dir.c_str(), frame);
             if (!detail::write_ppm(path, px, o.w, o.h)) { std::fprintf(stderr, "写 %s 失败\n", path); return 1; }
         }
@@ -354,12 +386,20 @@ inline int run(int argc, char** argv, const Spec& spec) {
 
     if (o.ascii) std::printf("\033[?25h\033[0m");           // 恢复光标
     const double wall = std::chrono::duration<double>(Clock::now() - t_start).count();
-    std::printf("\n渲染 %u 帧: 平均 %llu 周期/帧(%llu 条 warp-指令), 仿真合计 %llu 周期;"
-                "墙钟 %.2f 秒 ⇒ %.1f 帧/秒, 仿真速度 %.2f M周期/秒\n",
-                frame, frame ? (unsigned long long)(total_cycles / frame) : 0,
-                frame ? (unsigned long long)(total_instr / frame) : 0,
-                (unsigned long long)total_cycles, wall, wall > 0 ? double(frame) / wall : 0.0,
-                wall > 0 ? double(total_cycles) / wall / 1e6 : 0.0);
+    if (pure2d) {
+        // 2D 模型不计时(引擎在模型里是零延迟执行), 报命令吞吐比报"0 周期"有意义
+        const size_t cmds = cp.history().size();
+        std::printf("\n渲染 %u 帧: 每帧约 %.1f 条 2D 命令(无 shader);墙钟 %.2f 秒 ⇒ %.1f 帧/秒\n",
+                    frame, frame ? double(cmds) / double(frame) : 0.0, wall,
+                    wall > 0 ? double(frame) / wall : 0.0);
+    } else {
+        std::printf("\n渲染 %u 帧: 平均 %llu 周期/帧(%llu 条 warp-指令), 仿真合计 %llu 周期;"
+                    "墙钟 %.2f 秒 ⇒ %.1f 帧/秒, 仿真速度 %.2f M周期/秒\n",
+                    frame, frame ? (unsigned long long)(total_cycles / frame) : 0,
+                    frame ? (unsigned long long)(total_instr / frame) : 0,
+                    (unsigned long long)total_cycles, wall, wall > 0 ? double(frame) / wall : 0.0,
+                    wall > 0 ? double(total_cycles) / wall / 1e6 : 0.0);
+    }
     if (o.verify && spec.verify) std::printf("画面校验: %s\n", verify_fail == 0 ? "全部帧与参考模型一致" : "有不符帧!");
     logger().flush();
     return verify_fail ? 3 : 0;

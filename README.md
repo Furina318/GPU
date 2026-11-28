@@ -46,6 +46,8 @@ make check                # 跑全部内核 + 2D 清单用例
 make run ARGS="--manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta"   # 2D 引擎清单用例
 make anim                 # 动画 demo(单帧渲染)
 make cube                 # 3D demo(旋转立方体)
+make gfx2d                # 纯 2D 引擎 demo(精灵队列: FILL/BLIT/颜色键/翻转/scissor)
+                          # 同一份场景也能跑 RTL: make -C sim/run-sim run ARGS="--scene gfx2d"
 make debug KERNEL=matmul  # 单步调试
 
 # 2) 回归测试
@@ -70,6 +72,7 @@ make -C sim/run-sim check     # clear / gouraud / abs / anim / matmul + 2D 清�
 make -C sim/run-sim check-cli # RTL 侧的 CLI 选项矩阵(与模拟器同一份用例)
 make -C sim/run-sim run ARGS="--manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta"  # 同一份清单跑在 RTL 上
 make -C sim/run-sim run ARGS="--manifest sw/tests/hybrid_frame/hybrid_frame.kmeta"  # 2D + shader 混合帧
+make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D 应用场景(与 demo 同一份场景)
 ```
 
 `--image` 直接给内核名(`clear` / `gouraud` / `matmul` / `abs` / `anim`)或镜像路径,测试台自己到

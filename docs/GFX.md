@@ -503,6 +503,15 @@ make -C sim/run-sim   run ARGS="--manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta"
 在两个后端都跑一遍(`make check` 会覆盖)。这替代了旧版"用一份逐像素 shader 当第二实现"的做法:
 现在的比对对象是**引擎像素 vs 黄金像素**,不再需要一个逐像素 shader 当第二实现。
 
+应用层的 2D 程序是 `sw/demo/gfx2d.cpp`(`make gfx2d`):一帧只提交 `SET_REG`/`FILL`/`BLIT`/`FLUSH`,
+精灵随帧移动、颜色随帧变化,`FLUSH` 的 `sig=0` 打信号量供下一帧 `WAIT`;demo 内部带一份独立的 CPU
+参考模型做逐帧校验。它演示"应用怎么用 2D 引擎",验收基准仍是上面的清单。
+
+场景的几何、命令序列和参考模型都在 `sw/demo/gfx2d_scene.h`,不依赖模拟器头文件,所以同一份
+场景也能在 RTL 上跑:`make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"`。RTL 侧逐帧把
+这些命令推进 CP 命令环、由真实 2D 引擎执行并读回帧缓冲,用同一个 `gfx2d_scene::Ref` 逐像素比较,
+60 帧约 61 万拍(约 10173 拍/帧)。这样"模型/demo/RTL"三处对同一张画面的定义只有一份,不会漂移。
+
 ### 9.4 混合帧: 清单 v2(`sw/tests/hybrid_frame/`)
 
 `schema 2` 的清单在 2D 命令之外增加三种行,描述一次内核调用,并**按文件顺序**与 2D 命令

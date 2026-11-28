@@ -54,6 +54,8 @@ inline const OptSpec* option_table(size_t* n)
          "显示本帮助", "运行", nullptr},
         {"image", 0, true, kBoth, "FILE|NAME",
          "内核镜像; 只给名字时按 build/<名字>.bin 查找(默认 clear)", "运行", nullptr},
+        {"scene", 0, true, kRtl, "NAME",
+         "在 RTL 上跑 2D 应用场景(目前: gfx2d 纯 2D 精灵动画; 与 sw/demo/gfx2d 同一份实现)", "运行", nullptr},
         {"kernel", 0, true, kBoth, "NAME",
          "内核预设名(参数布局/期望值); 省略时按镜像名推断, 推断不出来就只跑不校验", "运行", nullptr},
         {"warps", 0, true, kBoth, "N",

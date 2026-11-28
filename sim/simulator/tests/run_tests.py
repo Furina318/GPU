@@ -332,6 +332,29 @@ def main():
         check("动画 demo: 每帧报告周期数(≈%d)" % 0,
               "周期/帧" in outs, outs[-200:])
 
+    print("\n== ⑨b 2D 引擎 demo(sw/demo/gfx2d.cpp, 纯 2D 命令) ==")
+    g2d = os.path.join(SIMDIR, "build", "gfx2d")
+    if os.path.exists(g2d):
+        frdir2 = os.path.join(OUT, "frames2d")
+        os.makedirs(frdir2, exist_ok=True)
+        for f in os.listdir(frdir2):
+            os.remove(os.path.join(frdir2, f))
+        p5 = subprocess.run([g2d, "--frames", "6", "--ppm-dir", frdir2],
+                            capture_output=True, text=True, timeout=300)
+        outs5 = p5.stdout + p5.stderr
+        check("2D demo: 6 帧全部通过参考模型(纯 2D: FILL/BLIT/COLKEY/FLIP/scissor)",
+              p5.returncode == 0 and "全部帧与参考模型一致" in outs5, outs5[-300:])
+        files5 = sorted(os.listdir(frdir2))
+        hashes5 = {open(os.path.join(frdir2, f), "rb").read() for f in files5}
+        check("2D demo: 6 帧画面互不相同(动画推进)", len(files5) == 6 and len(hashes5) == 6,
+              "文件 %d 个, 不同内容 %d 种" % (len(files5), len(hashes5)))
+        check("2D demo: 没有 shader 参与(每帧只有 2D 命令)", "无 shader" in outs5, outs5[-200:])
+        p6 = subprocess.run([g2d, "--w", "40", "--h", "30", "--frames", "3", "--quiet"],
+                            capture_output=True, text=True, timeout=300)
+        check("2D demo: 换画布(40x30)仍与参考模型一致",
+              p6.returncode == 0 and "全部帧与参考模型一致" in (p6.stdout + p6.stderr),
+              (p6.stdout + p6.stderr)[-300:])
+
     print("\n== ⑩ 与参考模型逐元素比对(matmul C 矩阵, 独立于 --check) ==")
     dump = os.path.join(OUT, "c.txt")
     rc, _ = run([os.path.join(OUT, "matmul.bin"), "--quiet", "--no-check", "--dump", "0x10002000,1024," + dump])

@@ -134,6 +134,12 @@ def cases(backend):
             files=[("wave.fst", 1)])
         add("vcd", ["--image", "clear", "--vcd", "{work}/wave.vcd"], rc=1, err="trace")
         add("box", ["--image", "anim", "--box", "8", "--no-check"])
+        add("scene", ["--scene", "gfx2d", "--frames", "2", "--quiet"], out="校验通过", timeout=600)
+        add("scene-unknown", ["--scene", "bogus"], rc=1, err="未知场景")
+        add("scene-mutex", ["--scene", "gfx2d", "--image", "clear"], rc=1, err="不能和")
+        add("scene-json", ["--scene", "gfx2d", "--frames", "1", "--json", "{work}/scene.json", "--quiet"],
+            files=[("scene.json", 20)],
+            check=lambda c, p: json.loads(c.path("scene.json").read_text())["ok"] is True)
     else:
         add("view", ["--image", "clear", "--view"], timeout=120)
         add("trace-instr", ["--image", "clear", "--trace-instr"])

@@ -67,6 +67,7 @@ async def fresh(dut):
     dut.err_clr.value = 0
     dut.fb_base.value = FB_BASE
     dut.hold_aw.value = 0
+    dut.hold_b.value = 0
     dut.inject_r_err.value = 0
     dut.inject_b_err.value = 0
     dut.host_we.value = 0
@@ -353,6 +354,7 @@ async def test_rop_eight_entries_resident(dut):
         raise AssertionError(f"ROP 未驻留 8 行: max_used={int(dut.rop_max_used.value)}")
     sb.check_int(int(dut.rop_max_used.value), 8, "ROP 最大驻留")
     dut.hold_aw.value = 0
+    dut.hold_b.value = 0
     err = await wait_done(dut, cycles=4000)
     sb.check_int(err, ERR_NONE, "fill error")
     aw_exp = 8 if int(dut.DATA_W.value) == 32 else 4
@@ -494,6 +496,64 @@ async def test_blit_colkey_line_path(dut):
     sb.check_int(int(dut.stat_ar_cnt.value), 1, "源行 AR 数")
     sb.check_int(int(dut.stat_aw_cnt.value), 1, "目标行 AW 数")
     sb.report()
+
+@cocotb.test()
+async def test_fill_pair_4kb_boundary(dut):
+    """64-bit ROP 不得把跨 4KB 的两行合并成一个 AW。"""
+    await fresh(dut)
+    sb = Scoreboard("fill_pair_4kb")
+    base = FB5 + 0xFE0
+    await set_fb(dut, 16, 1, 0, base=base)
+    err = await fill(dut, base, 0x11223344, 0, 0, 16, 1)
+    sb.check_int(err, ERR_NONE, "fill error")
+    for i in range(16):
+        sb.check(await host_read(dut, base + 4 * i), 0x11223344, f"word{i}")
+    sb.check_int(int(dut.stat_aw_cnt.value), 2, "4KB 边界不得 pair")
+    sb.report()
+
+
+@cocotb.test()
+async def test_rop_b_response_overlap(dut):
+    """B 未返回时允许下一笔 AW 发出; 释放 B 后 flush 才完成。"""
+    await fresh(dut)
+    sb = Scoreboard("rop_b_overlap")
+    await set_fb(dut, 16, 2, 0, base=FB5)
+    dut.hold_b.value = 1
+    await send_cmd(dut, OP_FILL,
+                   [FB5, 0x11223344, 0, (2 << 16) | 16])
+    for _ in range(400):
+        if int(dut.rop_outstanding.value) >= 2:
+            break
+        await FallingEdge(dut.clk)
+    sb.check_int(int(dut.rop_outstanding.value), 2, "B 未回时应有 2 笔在飞")
+    sb.check_int(int(dut.status.value) & 0x1, 1, "命令仍在 busy")
+    dut.hold_b.value = 0
+    err = await wait_done(dut, cycles=20000)
+    sb.check_int(err, ERR_NONE, "err")
+    sb.check_int(int(dut.rop_outstanding.value), 0, "完成后 outstanding=0")
+    for i in range(32):
+        sb.check(await host_read(dut, FB5 + 4 * i), 0x11223344, f"word{i}")
+    sb.report()
+
+
+@cocotb.test()
+async def test_blit_colkey_all_hits_no_write(dut):
+    """整行都被 COLKEY 命中时不应分配 Entry, 也不能发空 WSTRB 的 AW。"""
+    await fresh(dut)
+    sb = Scoreboard("blit_colkey_all")
+    await set_fb(dut, 8, 1, 0, base=FB6)
+    src = SRC_BASE + 0x480
+    key = 0x55AA55AA
+    for i in range(8):
+        await host_write(dut, src + 4 * i, key)
+        await host_write(dut, FB6 + 4 * i, 0xDEADBEEF)
+    err = await blit(dut, src, FB6, 0, 0, 8, 1, flags=0x1, colkey=key)
+    sb.check_int(err, ERR_NONE, "blit error")
+    for i in range(8):
+        sb.check(await host_read(dut, FB6 + 4 * i), 0xDEADBEEF, f"word{i}")
+    sb.check_int(int(dut.stat_aw_cnt.value), 0, "全命中不应有 AW")
+    sb.report()
+
 
 @cocotb.test()
 async def test_blit_colkey(dut):

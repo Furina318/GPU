@@ -4,6 +4,9 @@
 
 需要追溯取舍过程、被否掉的方案、跨文档冲突的处置时查这里。逐条提交历史见 `git log`。
 
+| 版本 | 总结 |
+|---|---|
+| v0.36 | ROP 响应计数/在飞写：①全零 `line_wr_strb` 直接 ready 丢弃，不分配 Entry；②64-bit pair 增加 `line_mem[out_idx][6:0] != 7'h7F`，64B burst 不跨 4KB；③删除 `S_RESP`，`outstanding[1:0]` 在 AW/B 上独立加减，允许 2 笔 B 在飞，`flush_done` 等待 outstanding 清零；④新增 4KB 边界、全 COLKEY 无写、B 背压 3 个回归；`gfx2d` 43/43、`gfx2d64` 43/43、`soc_2d` 3/3、全量 27 DUT/235、essential 155；FILL 32×32 1424→1297（-8.9%）、FILL 64×36 3184→2897（-9.0%）、BLIT 32×32 1507→1500、DRAW 16×16 579→555；hybrid 9422→9100（相对最初 14112，-35.5%）、gfx2d_ops 7616→7168（相对最初 9268，-22.7%） |
 | v0.35 | 2D 优化阶段总结：①基线（Stage1 前，32-bit 单口）FILL 32×32 1480、BLIT 32×32 3424、DRAW 16×16 873、hybrid 14112、gfx2d_ops 9268；②当前（2D 专用 64-bit + 行快路径 + ROP 64B 合并 + 顶点行取数）FILL 1424（-3.8%）、BLIT 1507（-56.0%）、DRAW 549（-37.1%）、hybrid 9422（-33.3%）、gfx2d_ops 7616（-17.8%）；③普通 BLIT chunk 由 `S_BLIT_LINE_*` 的 8/16 px 行 chunk 覆盖，剩余逐像素路径只用于 blend/非对齐/scissor，避免重复实现与面积；④Fetch 采用 4×32B 行 cache + 行预取 + DRAW 顶点 32B 行取数，单 outstanding 已能覆盖顺序访问，真正多 outstanding 需改 AXI 队列，当前不是瓶颈；⑤全部 gfx2d 40/40、gfx2d64 40/40、soc_2d 3/3、全量 27 DUT/232、全部六内核/清单、lint 58 modules、doc consistency 通过 |
 | v0.34 | DRAW 顶点行取数：①顶点读取从每 word 一次请求改为按 32B 行取回，`S_DRAW_VTX_WAIT` 一次搬 8 个 word；②按 `(vtx_addr[4:2]+word_idx[2:0])&7` 处理行内偏移，18 word 通常 3–4 次请求；③修正跨 32B 行时 `vbuf` 错位；④DRAW 16×16 579→549 拍（-5.2%）；`gfx2d` 40/40、`gfx2d64` 40/40、`soc_2d` 3/3 |
 | v0.33 | DRAW 颜色插值倒数化：①每个三角形在 `S_DRAW_SETUP` 计算一次 `d_inv_area=(1<<48)/d_area`；②每像素四通道由 `(num + area/2)/area` 的 4 次 64 位除法改为 `(num*inv + 2^47)>>48` 的 4 次乘法；③常量/渐变/共享边/car 高光用例全过；`gfx2d` 40/40、`gfx2d64` 40/40、`soc_2d` 3/3；DRAW 16×16 仍 579 拍，收益主要在去掉每像素 4 个 64 位除法器/组合深度 |

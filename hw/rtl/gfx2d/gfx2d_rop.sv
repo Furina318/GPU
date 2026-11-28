@@ -43,6 +43,7 @@ module gfx2d_rop #(
     output logic       flush_done,
     output logic       busy,
     output logic       wr_err,
+    output logic [1:0] outstanding_dbg,
     output logic [3:0] max_used,     // 调试/验证: 曾经同时驻留的最大行数
 
     // AXI4 write master(由 axi_arb 补 ID, 这里不驱动 awid)
@@ -70,8 +71,7 @@ module gfx2d_rop #(
     typedef enum logic [1:0] {
         S_IDLE,
         S_AW,
-        S_DATA,
-        S_RESP
+        S_DATA
     } state_e;
 
     state_e state;
@@ -88,6 +88,9 @@ module gfx2d_rop #(
     logic [WORDS-1:0][3:0]  be_hold2;
     logic [3:0]            beat;
     logic [3:0]            beat_max;
+    logic [1:0]            outstanding;
+    logic                  aw_hs;
+    logic                  b_hs;
     logic                  flush_seen;
     logic [EIDX_W-1:0]     hold_idx;
     logic [EIDX_W-1:0]     hold2_idx;
@@ -95,6 +98,8 @@ module gfx2d_rop #(
 
     logic [26:0]           wr_line;
     logic [2:0]            word_idx;
+    logic                  line_has_data;
+    logic                  line_act;
     logic                  any_wr;
     logic [26:0]           any_line;
     logic                  empty;
@@ -102,8 +107,10 @@ module gfx2d_rop #(
 
     assign wr_line  = wr_addr[31:5];
     assign word_idx = wr_addr[4:2];
-    assign any_wr   = wr_valid || line_wr_valid;
-    assign any_line = line_wr_valid ? line_wr_line : wr_line;
+    assign line_has_data = |line_wr_strb;
+    assign line_act      = line_wr_valid && line_has_data;
+    assign any_wr        = wr_valid || line_act;
+    assign any_line      = line_act ? line_wr_line : wr_line;
 
     logic [26:0] rd_line;
     logic [2:0]  rd_word;
@@ -159,6 +166,7 @@ module gfx2d_rop #(
         // 命令写入期间不主动出队, 避免 BLIT 的 fetch 气泡把同一 32B 行拆成多次 AW;
         // 只有 flush 或 8 项全满且当前写不同行时才推进。
         leave_now = (state == S_IDLE) && have_out &&
+                    (outstanding < 2'd2) &&
                     (flush_req || (!any_free &&
                      !(any_wr && (any_line == line_mem[out_idx]))));
 
@@ -169,6 +177,7 @@ module gfx2d_rop #(
             for (int i = 0; i < ENTRIES; i++) begin
                 if (!pair_found && (EIDX_W'(i) != out_idx) && vld[i] &&
                     (line_mem[i] == line_mem[out_idx] + 27'd1) &&
+                    (line_mem[out_idx][6:0] != 7'h7F) &&
                     !(any_wr && (any_line == line_mem[i]))) begin
                     pair_found = 1'b1;
                     pair_idx   = EIDX_W'(i);
@@ -192,7 +201,8 @@ module gfx2d_rop #(
     end
 
     assign wr_ready = hit_found || free_found;
-    assign line_wr_ready = hit_found || free_found;
+    assign line_wr_ready = hit_found || free_found ||
+                           (line_wr_valid && !line_has_data);
 
     logic [26:0]           out_line;
     logic [WORDS-1:0][31:0] out_data;
@@ -213,9 +223,13 @@ module gfx2d_rop #(
         end
     end
 
-    // flush 完成 = 没有 pending entry, AXI 也回到 IDLE。
-    assign flush_done = flush_req && !flush_seen && empty && (state == S_IDLE);
-    assign busy       = (state != S_IDLE) || !empty;
+    // flush 完成 = 没有 pending entry, 且所有已发 AW 的 B 都返回。
+    assign aw_hs = m_awvalid && m_awready;
+    assign b_hs  = m_bvalid  && m_bready;
+    assign flush_done = flush_req && !flush_seen && empty &&
+                        (state == S_IDLE) && (outstanding == 2'd0);
+    assign busy       = (state != S_IDLE) || !empty || (outstanding != 2'd0);
+    assign outstanding_dbg = outstanding;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -228,6 +242,7 @@ module gfx2d_rop #(
             hold2_idx  <= '0;
             pair_mode  <= 1'b0;
             beat_max   <= 4'd0;
+            outstanding <= 2'd0;
             line_hold  <= 27'h0;
             data_hold  <= '0;
             be_hold    <= '0;
@@ -241,6 +256,13 @@ module gfx2d_rop #(
             end
         end else begin
             if (err_clr) wr_err <= 1'b0;
+            // B 通道独立于 AW/W: 发完 W 即可发下一笔 AW, 只限制在飞事务数。
+            unique case ({aw_hs, b_hs})
+                2'b10: outstanding <= outstanding + 2'd1;
+                2'b01: outstanding <= outstanding - 2'd1;
+                default: ;
+            endcase
+            if (b_hs && (m_bresp != 2'b00)) wr_err <= 1'b1;
             if (used_count > max_used) max_used <= used_count;
 
             if (!flush_req) flush_seen <= 1'b0;
@@ -248,7 +270,7 @@ module gfx2d_rop #(
 
             // 字地址命中: 按字节 strobe 合并到已有行。
             if (any_wr && (hit_found || free_found) &&
-                (line_wr_valid || (|wr_strb))) begin
+                (line_act || (|wr_strb))) begin
                 if (hit_found) begin
                     for (int w = 0; w < WORDS; w++) begin
                         if (line_wr_valid || (3'(w) == word_idx)) begin
@@ -305,14 +327,8 @@ module gfx2d_rop #(
                 end
                 S_DATA: begin
                     if (m_wready) begin
-                        if (beat == beat_max) state <= S_RESP;
+                        if (beat == beat_max) state <= S_IDLE;
                         else beat <= beat + 4'd1;
-                    end
-                end
-                S_RESP: begin
-                    if (m_bvalid) begin
-                        if (m_bresp != 2'b00) wr_err <= 1'b1;
-                        state <= S_IDLE;
                     end
                 end
                 default: state <= S_IDLE;
@@ -343,6 +359,7 @@ module gfx2d_rop #(
         end
     endgenerate
 
-    assign m_bready = (state == S_RESP);
+    // B 可以在 AW/W 进行中或 IDLE 时返回; 有在飞事务就接收。
+    assign m_bready = (outstanding != 2'd0);
 
 endmodule

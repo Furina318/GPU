@@ -26,6 +26,7 @@ module gfx2d #(
     input  wire        err_clr,
     input  wire [31:0] fb_base,        // CP 侧带: 帧缓冲窗口基址(只读)
     output logic [3:0] rop_max_used,   // 调试/验证: ROP 最大同时驻留行数
+    output logic [1:0] rop_outstanding,// 调试/验证: 在飞 AXI 写事务数
 
     // AXI4 write master
     output logic        m_awvalid,
@@ -243,6 +244,7 @@ module gfx2d #(
         .busy          (rop_busy),
         .wr_err        (rop_err),
         .max_used      (rop_max_used),
+        .outstanding_dbg(rop_outstanding),
         .m_awvalid     (m_awvalid),
         .m_awready     (m_awready),
         .m_awaddr      (m_awaddr),

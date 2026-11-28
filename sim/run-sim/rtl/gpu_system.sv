@@ -194,9 +194,10 @@ module gpu_system #(
 
     /* verilator lint_off UNUSEDSIGNAL */
     logic [3:0] gfx2d_rop_max_used;
+    logic [1:0] gfx2d_rop_outstanding;
     logic unused_eng = cp_eng_valid | cp_eng_wvalid | cp_eng_wlast | (|cp_eng_engine) |
                        (|cp_eng_opcode) | (|cp_eng_len) | (|cp_eng_wdata) | (|cp_eng_err_clr) |
-                       (|gfx2d_rop_max_used);
+                       (|gfx2d_rop_max_used) | (|gfx2d_rop_outstanding);
     /* verilator lint_on UNUSEDSIGNAL */
 
     //  两个 SM
@@ -499,6 +500,7 @@ module gpu_system #(
         .err_clr     (cp_eng_err_clr[1]),
         .fb_base     (cp_fb_base      ),
         .rop_max_used(gfx2d_rop_max_used),
+        .rop_outstanding(gfx2d_rop_outstanding),
         .m_awvalid   (d_awvalid    ),
         .m_awready   (d_awready    ),
         .m_awaddr    (d_awaddr     ),

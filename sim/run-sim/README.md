@@ -259,8 +259,8 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 | `matmul.S` | `make test` → `matmul` | 115480 拍,行请求 1893,1024 个元素逐位一致 |
 | `abs.S` | `make test` → `abs` | 1044 拍,行请求 33,32 个 FP32 元素逐 lane 条件一致(含 -0.0/NaN) |
 | `anim.S` | `make anim` | 每帧约 14855 拍(32×32),逐帧逐像素一致 |
-| `gfx2d_ops`(清单) | `make check` 的清单项 | 13 条命令,3072 字帧缓冲与黄金图逐位一致;7616 拍 |
-| `hybrid_frame`(清单) | `make check` 的清单项 | 7 条命令 + 1 次内核,2D 异步底 + shader 着色带 + 2D 精灵,9422 拍 |
+| `gfx2d_ops`(清单) | `make check` 的清单项 | 13 条命令,3072 字帧缓冲与黄金图逐位一致;7168 拍 |
+| `hybrid_frame`(清单) | `make check` 的清单项 | 7 条命令 + 1 次内核,2D 异步底 + shader 着色带 + 2D 精灵,9100 拍 |
 
 (上面的周期数是 4 warp、带 CP 命令缓存 `hw/rtl/cache/cmd_cache.sv` 的实测值;
 命令环的 64B 行在缓存里,取指不再每条命令都等一次行读。)
@@ -279,7 +279,7 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 把顶部 12 行染成随时间变化的颜色、最后用 `BLIT` 把精灵盖上去,一次 `check` 校验整帧。
 它同时验证三件事:①清单 v2 的 `image/param/launch` 语义;②2D 命令与内核命令在**同一条
 CP 命令流**里提交；2D 可异步执行，与后续内核命令重叠，下一条 2D/WAIT/FENCE 等完成;③同一份清单在 simu 与 RTL 上产出
-同一张黄金图。RTL 上 9422 拍:底部 36 行 2D `FILL` 异步执行,与 `LOAD_KERNEL`/顶部 12 行 shader 重叠,最后 `BLIT` + `FLUSH`;相比最初同步全屏 FILL 版本 14112 拍约 -33.2%，相比 Stage1 32-bit 的 12922 拍约 -27.1%。
+同一张黄金图。RTL 上 9100 拍:底部 36 行 2D `FILL` 异步执行,与 `LOAD_KERNEL`/顶部 12 行 shader 重叠,最后 `BLIT` + `FLUSH`;相比最初同步全屏 FILL 版本 14112 拍约 -35.5%，相比 Stage1 32-bit 的 12922 拍约 -29.6%，相比上一版 9422 拍约 -3.4%。
 
 ### 2D 引擎清单用例(`sw/tests/gfx2d_ops/`)
 

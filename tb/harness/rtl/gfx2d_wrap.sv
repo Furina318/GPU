@@ -25,8 +25,10 @@ module gfx2d_wrap #(
     output wire [3:0]  error,
     input  wire        err_clr,
     output wire [3:0]  rop_max_used,
+    output wire [1:0]  rop_outstanding,
 
     input  wire        hold_aw,        // 测试用: 压住 AW 以观察 ROP 驻留
+    input  wire        hold_b,         // 测试用: 压住 B 以观察 outstanding 写
     input  wire        inject_r_err,   // 测试用: 读响应错误
     input  wire        inject_b_err,   // 测试用: 写响应错误
     output wire [31:0] stat_aw_cnt,
@@ -86,6 +88,7 @@ module gfx2d_wrap #(
         .err_clr    (err_clr),
         .fb_base    (fb_base),
         .rop_max_used (rop_max_used),
+        .rop_outstanding (rop_outstanding),
         .m_awvalid  (m_awvalid),
         .m_awready  (m_awready),
         .m_awaddr   (m_awaddr),
@@ -97,7 +100,7 @@ module gfx2d_wrap #(
         .m_wdata    (m_wdata),
         .m_wstrb    (m_wstrb),
         .m_wlast    (m_wlast),
-        .m_bvalid   (m_bvalid),
+        .m_bvalid   (hold_b ? 1'b0 : m_bvalid),
         .m_bready   (m_bready),
         .m_bresp    (m_bresp),
         .m_arvalid  (m_arvalid),
@@ -145,7 +148,7 @@ module gfx2d_wrap #(
         .m_wlast    (m_wlast),
         .m_bvalid   (m_bvalid),
         .m_bresp    (ram_bresp),
-        .m_bready   (m_bready),
+        .m_bready   (hold_b ? 1'b0 : m_bready),
         .stat_ar_cnt (stat_ar_cnt),
         .stat_aw_cnt (stat_aw_cnt),
         .host_we    (host_we),

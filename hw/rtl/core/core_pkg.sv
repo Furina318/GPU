@@ -47,7 +47,9 @@ package core_pkg;
         FPU_FMIN   = 7'b010_0001,
         FPU_FMAX   = 7'b010_0010,
         FPU_FCVT_W = 7'b011_0000,   // f2i
-        FPU_FCVT_S = 7'b011_0010    // i2f
+        FPU_FCVT_S = 7'b011_0010,   // i2f
+        FPU_FDIV   = 7'b100_0000,   // fdiv
+        FPU_FSQRT  = 7'b110_0000    // fsqrt
     } fpu_op_t;
 
     // 指令格式(用于 trace/调试, 不参与数据通路选择)

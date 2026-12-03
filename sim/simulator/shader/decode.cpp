@@ -113,8 +113,9 @@ bool validate(DecodedInst& d) {
         if (d.funct3 == 0b000) {
             if (d.funct4 > 14) return bad(d, "整数 ALU 保留 funct4=1111");
         } else if (d.funct3 == 0b001) {
-            if (d.funct4 > 6) return bad(d, "FP32 保留 funct4");
-            if (d.funct4 >= 5 && d.rs2 != 0) return bad(d, "f2i/i2f 的 rs2 必须是 r0");
+            if (d.funct4 > 8) return bad(d, "FP32 保留 funct4");
+            if ((d.funct4 == 5 || d.funct4 == 6 || d.funct4 == 8) && d.rs2 != 0)
+                return bad(d, "f2i/i2f/fsqrt 的 rs2 必须是 r0");
         } else {
             return bad(d, "R 型保留 funct3");
         }
@@ -180,6 +181,8 @@ bool decode(uint32_t inst, DecodedInst& out) {
     INSTPAT("010 ??? 0 ????? ????? 001 ????? 0110011", fmax, R);
     INSTPAT("010 ??? 1 ????? ????? 001 ????? 0110011", f2i,  R);
     INSTPAT("011 ??? 0 ????? ????? 001 ????? 0110011", i2f,  R);
+    INSTPAT("011 ??? 1 ????? ????? 001 ????? 0110011", fdiv, R);
+    INSTPAT("100 ??? 0 ????? ????? 001 ????? 0110011", fsqrt, R);
 
     // ── 融合乘加 (R4 型, 无谓词) ──
     INSTPAT("??? ??0 0 ????? ????? 000 ????? 1010011", fma.f32,    R4);

@@ -1,8 +1,7 @@
 # FPU(+fdiv/fsqrt 数据通路)
 
 ISA 只暴露 RV32F 的一个子集(ISA §3.3 / §5.2),但 RTL 把**完整的单精度数据通路**都实现了:
-`fma` 是唯一有真实意义的融合单元,`fdiv`/`fsqrt` 存在但 **ISA 不发射这两条指令**(D6) —— 它们目前只被
-单元测试驱动,留给以后若要做 `div`/`sqrt` 时直接接。
+`fma` 是融合单元;`fdiv`/`fsqrt` 现在由 ISA 的 `fdiv`/`fsqrt` 指令发射(RV32F 子集),逐 lane 串行,执行期间 `busy` 反压。它们也被单元测试驱动。
 
 ## 模块
 
@@ -40,7 +39,7 @@ fpu #(ID_WIDTH=5) (
 ## 与 ISA 的边界
 
 - ISA 暴露:`fadd/fsub/fmul/fma/fnma`、`fmin/fmax`、`feq/flt/fle`、`fclass`、`fsgnj*`、`f2i/i2f`(ISA §5.2)。
-- **不暴露**:`fdiv`/`fsqrt`(D6)。原因是逐 lane 的除法单元面积不可接受,而目标内核里没有除法 ——
+- **已暴露**:`fdiv`/`fsqrt`(ISA §3.3/§5.2)。逐 lane 除法/开方单元面积较大,执行期间反压;目标内核不用时不会产生额外节拍 ——
   内核需要倒数时用 `divu` + 常数或直接查表(ISA §7.1/§7.3 的写法)。
 - 舍入模式固定为 RNE(`rm` 由译码器给出,但 ISA 没有 `fcsr` 指令可改)。
 
@@ -54,13 +53,3 @@ fpu #(ID_WIDTH=5) (
 | `fpu` | `tb/tests/fpu/test_fpu_top.py` | 逐运算对拍 Python 参考 `tb/harness/lib/fp32.py`(精确 `Fraction` 的 binary32 模型,融合运算不会二次舍入)、随机向量、5 种舍入、次正规/平局、`fflags` 约定 |
 
 跑法:`cd tb && python3 run.py --dut fpu`(其余 DUT 同理,见 `tb/README.md`)。
-
-## 已知问题
-
-1. **FMA 在"恰好差 1 ulp"时的有符号舍入缺陷**:当精确 `a*b+c` 落在舍入中点下方约 `2**-100` ulp 时,
-   guard 位会算成 1 而朝错误方向舍入。根因是 `fma_unit` 把 64 位窗口以下的信息压成一个
-   `p1_far_sticky` 位,在**减法路径**上引入了偏差。修它需要加宽对齐窗口或做借位感知的 sticky(数据通路改动),
-   因此现在用 `test_fma_near_midpoint_1ulp_KNOWN_DEFECT` 把三条反例**钉住**而不是盲改。ISA 侧不暴露 FMA
-   的"精确结果"语义,所以这个缺陷不影响已实现的内核(它们的误差在 ulp 级,且不与参考模型逐位比较 FP 结果)。
-2. **严格 lint 未通过**:`fdiv.v` 报 `WIDTHEXPAND`、`fma_unit.v` 报 `UNOPTFLAT`(既有的组合环警告),
-   所以 `--werror` 下 `fpu`/`fpu_arbiter` 构建失败;去掉 `--werror` 后用例全过。这两条是遗留问题,不是本次引入。

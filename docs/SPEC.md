@@ -1,6 +1,6 @@
 # SPEC.md —— SimpleGPU 系统规格与模块接口
 
-版本 0.24 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
+版本 0.25 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
 
 > **读者指引**
 >
@@ -50,7 +50,7 @@
 |---|---|---|---|
 | **CP** | 命令环取指/校验/分发、依赖(信号量)、完成判定、超时与复位 | `CMDS.md` | `sim/simulator/src/cp.cpp` |
 | **SM ×2** | 取指/译码/发射(FGMT)、lane 数据通路、谓词、SIMT 栈、访存合并、共享内存、barrier、错误停机 | `ISA.md` | `sim/simulator/shader/{exec,inst,decode,regfie,trace}.cpp` |
-| **FPU**(在 SM 内) | RV32F 语义的加法/乘法/融合乘加/比较/转换;`fdiv`/`fsqrt` 可以存在于 RTL 模块里,**但 ISA 不暴露这两条指令**(ISA §3.3:D6) | `ISA.md` §3.3/§5.2 | `shader/inst.cpp`(`fp_r`/`fp_fma`) |
+| **FPU**(在 SM 内) | RV32F 语义的加法/乘法/融合乘加/比较/转换,以及 `fdiv`/`fsqrt`;`fdiv`/`fsqrt` 复用 `fdiv.v`/`fsqrt.v`,逐 lane 串行、期间反压 | `ISA.md` §3.3/§5.2 | `shader/inst.cpp`(`fp_r`/`fp_fma`) |
 | **矩阵引擎** | `C = A×B (+C)`,INT8→INT32,重量化(待定) | `CMDS.md` §6.11 | `sim/simulator/src/cp.cpp`(标量参考版) |
 | **2D 引擎** | 填充/位块传送/三角形光栅化/混合/ROP 写缓冲;RTL 最小版做 FILL/BLIT/DRAW/SET_REG/FLUSH(含目标读+混合) | `GFX.md` §1–§9 | `sim/simulator/2D-engine/gfx2d.cpp` + **独立 Python 参考模型** `sim/simulator/tests/gfx2d_ref.py`;RTL `hw/rtl/gfx2d/` |
 | **3D 引擎**（模型） | 齐次顶点 → 透视除法/视口/背面剔除/深度/透视校正；`0x1A–0x1C` | `GFX.md` §10 | `sim/simulator/3D-engine/gfx3d.cpp` + **独立 Python 参考模型** `sim/simulator/tests/gfx3d_ref.py`；RTL 未实现（§3.6） |
@@ -313,5 +313,6 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 21 | v0.22 | BLIT ARGB8888→RGB565 行快路径:每 8 像素转 4 个 16b 目标,放入目标 32B 行的低/高半并逐字 strobe;`gfx2d` 39/39、`gfx2d64` 39/39、`soc_2d` 3/3;全量 27 DUT/230、essential 151 |
 | 22 | v0.23 | BLIT RGB565→ARGB 行快路径:16B 源 chunk(8 px)→32B 目标行,按源 32B 行内偏移选低/高半,565→888 用 `(v*255+15)/31` / `(v*255+31)/63` 精确扩展;`gfx2d` 40/40、`gfx2d64` 40/40、`soc_2d` 3/3;全量 27 DUT/232、essential 152 |
 | 23 | v0.24 | ROP 响应计数/在飞写:删除等待 B 的 `S_RESP`,`outstanding[1:0]` 允许 2 笔 B 在飞;全零 strobe 丢弃不分配 entry;64B pair 不跨 4KB;`gfx2d` 43/43、`gfx2d64` 43/43、`soc_2d` 3/3;FILL 1424→1297、FILL 64×36 3184→2897、BLIT 1507→1500、DRAW 579→555;hybrid 9422→9100、gfx2d_ops 7616→7168;全量 27 DUT/235、essential 155 |
+| 24 | v0.25 | RV32F `fdiv`/`fsqrt` 进入 ISA 与工具链:核心 `fpu_op_t`/`decode` 增加两个操作,汇编器/反汇编、simulator `fp_r`、ISA/FPU 文档同步;新增 core `test_fdiv_fsqrt`;`fpu` 18/18、`core` 18/18、全量 27 DUT/236 |
 
 > 每条改动的理由与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

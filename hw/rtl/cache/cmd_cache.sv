@@ -1,10 +1,3 @@
-// 失效按**范围**而不是全片:host 的发布协议是"先写命令字节,再写 TAIL/DOORBELL",
-// 所以只有 [上次发布的 tail, 这次发布的 tail) 这一段可能变;把它按行失效即可。
-// 这样跨批次的热行不会被门铃打冷(全片失效只留给 CP_RESET 与搬动整个读区域
-// 的
-// 预取由"发布事件"踢一脚:发布一旦发生,缓存就在后台从新区域第一行一路走到
-// 新 tail(期间 CP 可能在等 SM/引擎)。走到头就停;走到环尾的下一条会折返到环首。
-// CP 没发布新命令时缓存不会自己去动内存 —— 队列空时范围为空,自然不动。
 module cmd_cache #(
     parameter int ADDR_W     = 32,
     parameter int CACHE_SIZE = 64,           // 组数
@@ -262,23 +255,31 @@ module cmd_cache #(
             C_IDLE: begin
                 // 优先级:真实请求 > 失效后重来 > 预取
                 if (req_valid && !req_sign) begin
-                    a_line_q <= req_line; idx_q <= cur_idx; tag_q <= cur_tag;
-                    beat_q   <= '0;
-                    is_pf <= 1'b0; fill_acked <= 1'b0; req_sign <= 1'b1;
-                    state <= C_CHK;
+                    a_line_q   <= req_line;
+                    idx_q      <= cur_idx;
+                    tag_q      <= cur_tag;
+                    beat_q     <= '0;
+                    is_pf      <= 1'b0;
+                    fill_acked <= 1'b0;
+                    req_sign   <= 1'b1;
+                    state      <= C_CHK;
                 end
                 else if (rearm) begin
-                    rearm <= 1'b0; fill_acked <= 1'b0;
-                    state <= C_CHK;                    // 同一个请求重来
+                    rearm      <= 1'b0;
+                    fill_acked <= 1'b0;
+                    state      <= C_CHK;                    // 同一个请求重来
                 end
                 else if (pf_pend) begin
                     pf_pend <= 1'b0;
                     // 游标掉到环外(驱动改了基址/大小)就别再预取了
                     if (pf_in_ring) begin
-                        a_line_q <= pf_line_q; idx_q <= cur_idx; tag_q <= cur_tag;
-                        beat_q   <= '0;
-                        is_pf <= 1'b1; fill_acked <= 1'b0;
-                        state <= C_CHK;
+                        a_line_q   <= pf_line_q;
+                        idx_q      <= cur_idx;
+                        tag_q      <= cur_tag;
+                        beat_q     <= '0;
+                        is_pf      <= 1'b1;
+                        fill_acked <= 1'b0;
+                        state      <= C_CHK;
                     end
                 end
             end
@@ -315,7 +316,7 @@ module cmd_cache #(
                     beat_q <= beat_q + {{(BEAT_W-1){1'b0}}, 1'b1};
                     if (m_rd_last) begin
                         err_q <= m_rd_err;
-                        state <= C_RSP;      
+                        state <= C_RSP;
                     end
                 end
                 else if (m_rd_ack) begin

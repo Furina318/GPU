@@ -387,6 +387,45 @@ async def test_fp_alu(dut):
 
 
 @cocotb.test()
+async def test_fdiv_fsqrt(dut):
+    """fdiv/fsqrt 走核心译码 → FPU,检查有限值、除零和负数开方。"""
+    sb = Scoreboard("core-fdiv-fsqrt")
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    gmem = GMem()
+    base = 0x1000_0000
+    gmem.poke(base + 0x00, _fbits(10.0))
+    gmem.poke(base + 0x04, _fbits(4.0))
+    gmem.poke(base + 0x08, _fbits(2.0))
+    gmem.poke(base + 0x0C, _fbits(-1.0))
+    src = """
+        lui   r10, 0x10000
+        ld.g  r1, 0(r10)
+        ld.g  r2, 4(r10)
+        ld.g  r3, 8(r10)
+        ld.g  r4, 12(r10)
+        fdiv  r5, r1, r2
+        st.g  0x40(r10), r5
+        fsqrt r6, r2
+        st.g  0x44(r10), r6
+        fdiv  r7, r1, r0
+        st.g  0x48(r10), r7
+        fsqrt r8, r4
+        st.g  0x4c(r10), r8
+        exit
+    """
+    done, err, _pc = await run_kernel(dut, src, gmem=gmem)
+    sb.check_int(done, 1, "sm_done")
+    sb.check_int(err, 0, "sm_error")
+    sb.check_int(gmem.peek(base + 0x40), _fbits(2.5), "fdiv 10/4")
+    sb.check_int(gmem.peek(base + 0x44), _fbits(2.0), "fsqrt 4")
+    sb.check_int(gmem.peek(base + 0x48), 0x7F80_0000, "fdiv 10/+0 = +inf")
+    sb.check_int(gmem.peek(base + 0x4C), 0x7FC0_0000, "fsqrt -1 = canonical NaN")
+    sb.report()
+
+
+@cocotb.test()
 async def test_fp_per_lane(dut):
     """每 lane 用不同输入做 FP:验证 SM 级共享 FPU 的逐 lane 串行发起与结果回填。"""
     sb = Scoreboard("core-fp-lane")

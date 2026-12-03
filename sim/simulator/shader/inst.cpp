@@ -119,6 +119,8 @@ uint32_t fp_r(uint32_t funct4, uint32_t a, uint32_t b) {
     case 0b0100: return fp_max(a, b);                          // fmax
     case 0b0101: return fp_f2i(a);                             // f2i (rs2 恒为 r0)
     case 0b0110: return fp_i2f(a);                             // i2f
+    case 0b0111: return canon_nan(as_u(as_f(a) / as_f(b)));    // fdiv
+    case 0b1000: return canon_nan(as_u(std::sqrt(as_f(a))));   // fsqrt (rs2 恒为 r0)
     default:     return 0;
     }
 }

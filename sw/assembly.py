@@ -28,7 +28,9 @@ INT_ALU = {'add': 0b0000, 'sub': 0b0001, 'and': 0b0010, 'or': 0b0011, 'xor': 0b0
            'sll': 0b0101, 'srl': 0b0110, 'sra': 0b0111, 'slt': 0b1000, 'sltu': 0b1001,
            'mul': 0b1010, 'div': 0b1011, 'divu': 0b1100, 'rem': 0b1101, 'remu': 0b1110}
 FP_ALU = {'fadd': 0b0000, 'fsub': 0b0001, 'fmul': 0b0010, 'fmin': 0b0011,
-          'fmax': 0b0100, 'f2i': 0b0101, 'i2f': 0b0110}
+          'fmax': 0b0100, 'f2i': 0b0101, 'i2f': 0b0110,
+          'fdiv': 0b0111, 'fsqrt': 0b1000}
+FP_UNARY = frozenset({'f2i', 'i2f', 'fsqrt'})
 FMA = {'fma.f32': 0b00, 'fmsub.f32': 0b01, 'fnmsub.f32': 0b10, 'fnmadd.f32': 0b11}
 IMM_ALU = {'addi': 0b000, 'slli': 0b001, 'slti': 0b010, 'sltiu': 0b011,
            'xori': 0b100, 'srli': 0b101, 'srai': 0b101, 'ori': 0b110, 'andi': 0b111}
@@ -281,7 +283,7 @@ class Assembler:
                          parse_reg(ops[0]))
 
         if mn in FP_ALU:
-            if mn in ('f2i', 'i2f'):
+            if mn in FP_UNARY:
                 self.check_arity(ops, 2, mn)
                 return enc_r(pred, FP_ALU[mn], 0, parse_reg(ops[1]), F3_FP, parse_reg(ops[0]))
             self.check_arity(ops, 3, mn)
@@ -420,7 +422,10 @@ def disasm_body(code: int, pc: int) -> str:
     if op == OP_R:
         f4 = ((code >> 29) & 7) << 1 | ((code >> 25) & 1)
         mn = INT_REV.get(f4) if f3 == F3_INT else FP_REV.get(f4) if f3 == F3_FP else None
-        body = f"{mn} r{rd}, r{rs1}, r{rs2}" if mn else f"illegal R f3={f3} f4={f4}"
+        if mn == 'fsqrt':
+            body = f"{mn} r{rd}, r{rs1}"
+        else:
+            body = f"{mn} r{rd}, r{rs1}, r{rs2}" if mn else f"illegal R f3={f3} f4={f4}"
     elif op == OP_R4:
         f2, rs3 = (code >> 25) & 3, (code >> 27) & 31
         if f3 == F3_FMA_FP and f2 in FMA_REV:

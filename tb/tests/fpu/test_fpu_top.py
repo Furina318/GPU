@@ -408,112 +408,60 @@ async def test_fma_random(dut):
         (R.OP_FNMADD_S, "nmadd"),
         (R.OP_FNMSUB_S, "nmsub"),
     ]
-    deferred_near_midpoint = 0
     for i in range(RANDOM_FMA):
         a, b, c = spike(rng), spike(rng), spike(rng)
         op, kind = variants[i % len(variants)]
         exp_res, exp_flags = R.op_fma(a, b, c, R.RNE, kind=kind)
 
-        # A result whose exact value sits within 2**-60 (relative) of a
-        # rounding midpoint can only be rounded correctly with more sticky
-        # precision than the unit's ~68-bit alignment path carries, and those
-        # are the vectors the RTL gets wrong.  The distribution is sharply
-        # bimodal -- 1.6% of vectors fall below 2**-60 and almost none land
-        # between 2**-60 and 2**-110 -- so this threshold separates the broken
-        # class cleanly without giving up real coverage.  Exact midpoints
-        # (gap == 0) are deliberately *not* deferred: the unit handles
-        # ties-to-even correctly, so they stay checked.  Deferred vectors are
-        # pinned by test_fma_near_midpoint_1ulp_KNOWN_DEFECT.
-        exact = R.exact_mul_add(a, b, c, kind)
-        if exact is not None and exact != 0:
-            gap = R.rounding_gap_ratio(exact)
-            if 0 < gap < Fraction(1, 2**60):
-                deferred_near_midpoint += 1
-                continue
-
+        # The borrow-aware sticky correction keeps the far path's residual
+        # sign, so near-midpoint vectors are no longer deferred.
         txn = FpuTxn(op=op, src1=a, src2=b, src3=c, rm=R.RNE, note=f"fma {kind}")
         got_res, got_flags = await agent.run(txn, RESULT_TIMEOUT_NS)
         sb.check(got_res, exp_res, f"fma {kind} result [{txn.summary()}]")
         sb.check_flags(got_flags, exp_flags, f"fma {kind} fflags [{txn.summary()}]")
 
-    dut._log.info(f"deferred {deferred_near_midpoint} near-midpoint vector(s)")
     sb.log_summary(dut)
     sb.report()
     await agent.stop()
 
 
 @cocotb.test()
-async def test_fma_near_midpoint_1ulp_KNOWN_DEFECT(dut):
-    """Pins a known RTL defect: 1-ulp FMA errors next to a rounding midpoint.
+async def test_fma_near_midpoint_1ulp(dut):
+    """FMA must round correctly when the exact result is a hair off midpoint.
 
-    All three failures below share one signature: the exact ``a*b+c`` sits a
-    hair *below* a binary32 rounding midpoint (by ~2**-100 of an ulp) yet the
-    unit's **guard bit comes out as 1**, so it rounds the wrong way.
+    These three vectors used to expose a 1-ulp error from the old far-path
+    sticky: the alignment window collapsed the residual to one boolean, so a
+    tiny subtractive term could not borrow through the low zeros and the guard
+    bit came out high.  The FMA now injects the residual's sign at the far LSB
+    (borrow-aware sticky), while keeping the three-stage pipeline.
 
-    The cause is the alignment window, not the sticky bit.  ``fma_unit`` keeps
-    64 exact bits plus a 24-bit drop field and collapses everything further down
-    into the single boolean ``p1_far_sticky``.  That collapse is lossy, and on
-    the *subtractive* path -- where one operand's low bits must borrow through
-    the window -- the intermediate sum is biased, which is enough to cross the
-    guard boundary whenever the true remainder is within ~2**-88 ulp of it.
-
-    Why this is not yet fixed: a correct guard needs either the real bits below
-    the window (a wider ``p1_p_fixed``/``p1_c_fixed`` plus a wider drop field) or
-    a borrow-aware sticky that participates in the subtraction.  Both are a
-    datapath change rather than a one-line condition, so it is left pinned here
-    with the diagnosis instead of being patched blindly.
-
-    The vectors below are each off by exactly one ulp::
-
-        FMADD (3.0, 0x3f066a43, -0x8049c3c2)       rtl 0x3fc99f65  correct 0x3fc99f64
-        FNMSUB(0x3fba7d02, -5.0, -0x8047d8ec)      rtl 0x40e91c43  correct 0x40e91c42
-        FMADD (0x80fd8dfe, 0x7e400000, 0x0dd3d860) rtl 0xbfbe2a7f  correct 0xbfbe2a7e
-
-    The third is the interesting calibration point: its exact value is 2**-99.8
-    (relative) from the midpoint, so the unit is not merely missing the last bit
-    or two of sticky -- the decision comes out wrong with ~100 bits of margin.
-
-    The gaps are 2**-127.5, 2**-129.7 and 2**-99.8 relative, so a 53-bit
-    ``numpy`` oracle cannot see any of them -- only exact rational arithmetic
-    can.  ``test_fma_random`` defers vectors within 2**-60 of a midpoint (1.6%
-    of them) and pins them here; invert both when the alignment path is fixed.
+        FMADD (3.0, 0x3f066a43, -0x8049c3c2)       0x3fc99f64
+        FNMSUB(0x3fba7d02, -5.0, -0x8047d8ec)      0x40e91c42
+        FMADD (0x80fd8dfe, 0x7e400000, 0x0dd3d860) 0xbfbe2a7e
     """
     agent = FpuAgent(dut, CLK_NS)
     await agent.start()
-    sb = Scoreboard("fpu.fma_near_midpoint_defect")
+    sb = Scoreboard("fpu.fma_near_midpoint")
 
-    pinned = [
-        ("madd", R.OP_FMADD_S, 0x40400000, 0x3f066a43, 0x8049C3C2,
-         0x3FC99F65, 0x3FC99F64),
-        ("nmsub", R.OP_FNMSUB_S, 0x3FBA7D02, 0xC0A00000, 0x8047D8EC,
-         0x40E91C43, 0x40E91C42),
-        ("madd", R.OP_FMADD_S, 0x80FD8DFE, 0x7E400000, 0x0DD3D860,
-         0xBFBE2A7F, 0xBFBE2A7E),
+    vectors = [
+        ("madd", R.OP_FMADD_S, 0x40400000, 0x3f066a43, 0x8049C3C2, 0x3FC99F64),
+        ("nmsub", R.OP_FNMSUB_S, 0x3FBA7D02, 0xC0A00000, 0x8047D8EC, 0x40E91C42),
+        ("madd", R.OP_FMADD_S, 0x80FD8DFE, 0x7E400000, 0x0DD3D860, 0xBFBE2A7E),
     ]
-    for kind, op, a, b, c, rtl_expected, correct in pinned:
+    for kind, op, a, b, c, correct_rne in vectors:
         exact = R.exact_mul_add(a, b, c, kind)
-        lo, hi = sorted((rtl_expected, correct))
-        mid = (R.value_of(lo) + R.value_of(hi)) / 2
-        sb.check_equal(
-            abs(exact - R.value_of(correct)) < abs(exact - R.value_of(rtl_expected)),
-            True,
-            f"{kind}: vector sanity -- the correct neighbour must be the nearer "
-            f"one (relative gap to the midpoint "
-            f"{float(R.rounding_gap_ratio(exact)):.2e})",
-        )
-        got, _flags = await agent.run(
-            FpuTxn(op=op, src1=a, src2=b, src3=c, note=f"{kind} near-midpoint")
-        )
-        dut._log.info(
-            f"{kind}: rtl 0x{got:08x} vs correct 0x{correct:08x} "
-            f"(exact is {float(abs(exact - mid)):.3e} from the midpoint, "
-            f"relative gap {float(R.rounding_gap_ratio(exact)):.2e})"
-        )
-        sb.check(
-            got, rtl_expected,
-            f"DEFECT: {kind} is one ulp too large near a rounding midpoint; if "
-            f"this fails the FMA sticky path was fixed -- update this test",
-        )
+        for rm in (R.RNE, R.RTZ, R.RDN, R.RUP):
+            correct, _exp_flags = R.op_fma(a, b, c, rm, kind=kind)
+            txn = FpuTxn(op=op, src1=a, src2=b, src3=c, rm=rm,
+                         note=f"{kind} near-midpoint rm={rm}")
+            got, _flags = await agent.run(txn, RESULT_TIMEOUT_NS)
+            dut._log.info(
+                f"{kind} rm={rm}: rtl 0x{got:08x} expected 0x{correct:08x} "
+                f"(exact gap {float(R.rounding_gap_ratio(exact)):.2e})"
+            )
+            sb.check(got, correct, f"{kind} near-midpoint rm={rm}")
+        # Keep the RNE expectation visible as a fixed reference.
+        assert correct_rne == R.op_fma(a, b, c, R.RNE, kind=kind)[0]
 
     sb.log_summary(dut)
     sb.report()

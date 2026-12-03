@@ -132,7 +132,7 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 
 **已知限制**(详细后果见 [ISA §10](docs/ISA.md#10-已知限制与扩展路线))
 
-- 无字节/半字访存、无本地内存/栈、无 FP 除法开方、无 FP16/FP64、无 atomics/ballot、无纹理采样、无指令缓存。
+- 无字节/半字访存、无本地内存/栈、无 FP16/FP64、无 atomics/ballot、无纹理采样、无指令缓存。
 - 每 kernel ≤ 8 warp(用 barrier 时 ≤ 4 且必须同 SM);SIMT 栈深 8;指令 SRAM 4096 条。
 - CP 为阻塞式顺序执行:同一时刻只有一条命令在飞,多个引擎不能并发;长命令流(数百条)无回归覆盖。
 - 矩阵引擎与 GEMM 命令已完成编码与完成语义,引擎 PE 阵列规模与 tile 深度仍在选型。

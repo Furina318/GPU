@@ -103,6 +103,13 @@ module decode (
                 c.fpu_op = FPU_FCVT_S; c.fpu_en = 1'b1;
                 if (|rs2) begin c.illegal = 1'b1; c.ill_code = ILL_RS2_NZ; end
             end
+            32'b011_???_1_?????_?????_001_?????_0110011: begin  // fdiv
+                c.fpu_op = FPU_FDIV; c.fpu_en = 1'b1;
+            end
+            32'b100_???_0_?????_?????_001_?????_0110011: begin  // fsqrt(单源,rs2 必须 r0)
+                c.fpu_op = FPU_FSQRT; c.fpu_en = 1'b1;
+                if (|rs2) begin c.illegal = 1'b1; c.ill_code = ILL_RS2_NZ; end
+            end
 
             // 融合乘加
             32'b?????_00_?????_?????_000_?????_1010011: begin c.fpu_op = FPU_FMADD ; c.fpu_en = 1'b1; end // fma.f32

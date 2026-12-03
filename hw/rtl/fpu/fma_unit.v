@@ -223,8 +223,6 @@ module fma_unit #(
     reg         [26:0] p1_far_c;
     reg                p1_far_sticky;
     reg                p1_far_sticky_c;
-    reg                p1_p_off;
-    reg                p1_c_off;
     reg signed  [10:0] p1_base;
 
     // Stage2 流水寄存器
@@ -242,7 +240,6 @@ module fma_unit #(
     reg                p2_acc_zero;
     reg                p2_deep_sticky;
     reg                p2_deep_pos;
-    reg                p2_cross_exact;
     reg signed  [10:0] p2_base;
 
     function automatic is_younger;
@@ -315,8 +312,6 @@ module fma_unit #(
             p1_far_c     <= 27'd0;
             p1_far_sticky   <= 1'b0;
             p1_far_sticky_c <= 1'b0;
-            p1_p_off        <= 1'b0;
-            p1_c_off        <= 1'b0;
             p1_base      <= 11'sd0;
         end else if (wb_stall) begin
             // p2 的结果还没被取走: 冻结 p0/p1
@@ -338,8 +333,6 @@ module fma_unit #(
             p1_far_c      <= far_v_c;
             p1_far_sticky   <= far_sticky;
             p1_far_sticky_c <= far_sticky_c;
-            p1_p_off        <= p_fully_off;
-            p1_c_off        <= c_fully_off;
             p1_base       <= L - 11'sd51;
 
             p0_valid      <= issue_valid;
@@ -448,9 +441,6 @@ module fma_unit #(
     wire far_sticky = (sh_p > 51) ? (prod != 48'd0) : 1'b0;
     wire far_sticky_c = (sh_c > 51) ? (p0_c_sig != 24'd0) : 1'b0;
 
-    wire p_fully_off = (sh_p >= 99);
-    wire c_fully_off = (sh_c >= 75);
-
     // Stage2
     wire signed [66:0] p_signed = p1_p_sign ? -$signed({3'b000, p1_p_fixed})
                                             :  $signed({3'b000, p1_p_fixed});
@@ -472,8 +462,19 @@ module fma_unit #(
     wire signed [117:0] full_signed = acc_shl +
                                       $signed({{64{drop_signed[26]}}, drop_signed, 27'd0}) +
                                       $signed({{89{far_signed[28]}}, far_signed});
-    wire acc_sign = full_signed[117];
-    wire [117:0] full_mag = acc_sign ? (~full_signed + 118'd1) : full_signed;
+
+    // Borrow-aware sticky: the far path keeps only 27 bits; a nonzero
+    // residual below it must still contribute its sign at the far LSB.
+    // This makes a tiny opposite-signed addend borrow across the low zeros
+    // (and a same-signed one carry), so the guard bit is correct for RNE.
+    // It stays combinational; the 3-stage pipeline is unchanged.
+    wire signed [2:0] deep_corr =
+        (p1_far_sticky   ? (p1_p_sign ? -3'sd1 : 3'sd1) : 3'sd0) +
+        (p1_far_sticky_c ? (p1_c_sign ? -3'sd1 : 3'sd1) : 3'sd0);
+    wire signed [117:0] full_signed_c = full_signed +
+                                        $signed({{115{deep_corr[2]}}, deep_corr});
+    wire acc_sign = full_signed_c[117];
+    wire [117:0] full_mag = acc_sign ? (~full_signed_c + 118'd1) : full_signed_c;
     wire acc_zero = (full_mag == 118'd0);
 
     // Parallel CLZ: 8 aligned blocks (7x16 + 6 bits), two-level priority encode.
@@ -554,13 +555,6 @@ module fma_unit #(
     wire deep_pos    = (p1_far_sticky   & (p1_p_sign == acc_sign)) |
                        (p1_far_sticky_c & (p1_c_sign == acc_sign));
 
-    // 全部被移出窗口外(只剩 sticky)的微小项，若其符号与主项相反，
-    // 真实值严格落在对齐边界之下(净差小于 1 ulp 的无穷小)，
-    // 有向舍入(RTZ/RDN/RUP)必须把结果向回拨 1 ulp。
-    wire p_cross_off = p1_p_off & p1_far_sticky & (p1_p_sign != acc_sign);
-    wire c_cross_off = p1_c_off & p1_far_sticky_c & (p1_c_sign != acc_sign);
-    wire p_cross = p_cross_off;
-    wire c_cross = c_cross_off;
 
     // Stage2 -> Stage3 pipeline
     always @(posedge clk) begin
@@ -579,7 +573,6 @@ module fma_unit #(
             p2_acc_zero  <= 1'b0;
             p2_deep_sticky <= 1'b0;
             p2_deep_pos  <= 1'b0;
-            p2_cross_exact <= 1'b0;
             p2_base      <= 11'sd0;
         end else if (wb_stall) begin
             // p2 的结果还没被取走: 冻结 p2
@@ -598,7 +591,6 @@ module fma_unit #(
             p2_acc_zero   <= acc_zero;
             p2_deep_sticky<= deep_exists;
             p2_deep_pos   <= deep_pos;
-            p2_cross_exact<= p_cross | c_cross;
             p2_base       <= p1_base;
         end
     end
@@ -635,12 +627,7 @@ module fma_unit #(
                        ((sub_d_abs > 14'sd117) ? or_low128({10'd0, p2_full}, 8'd118) :
                         or_low128({10'd0, p2_full}, sub_shift - 7'd2)));
 
-    wire directed_rm = (p2_rm >= 3'd1) && (p2_rm <= 3'd3);
-    wire sub_acc_exact = (sub_shift >= 7'd1) ?
-                         ~or_low128({10'd0, p2_full}, {1'b0, sub_shift}) : 1'b0;
-    wire sub_dec = directed_rm & p2_cross_exact & sub_acc_exact &
-                   (sub_u_wire != 24'd0);
-    wire [23:0] sub_u_eff = sub_dec ? (sub_u_wire - 24'd1) : sub_u_wire;
+    wire [23:0] sub_u_eff = sub_u_wire;
 
     wire [7:0] sub_s_cnt = (sub_shift >= 7'd2) ? (sub_shift - 7'd2) : 8'd0;
     wire sub_round_up_frm;
@@ -713,11 +700,7 @@ module fma_unit #(
         end
     end
 
-    wire norm_acc_exact = (p2_top >= 7'd24) ?
-                          ~or_low128({10'd0, p2_full}, p2_top - 7'd23) :
-                          (p2_full == (118'd1 << p2_top));
-    wire norm_dec = directed_rm & p2_cross_exact & norm_acc_exact;
-    wire [23:0] norm_sig_r_eff = norm_dec ? (norm_sig_r - 24'd1) : norm_sig_r;
+    wire [23:0] norm_sig_r_eff = norm_sig_r;
 
     wire norm_round_up_frm;
     wire norm_inexact;

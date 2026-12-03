@@ -225,9 +225,9 @@ model follows RISC-V (every NaN-producing arithmetic op returns the canonical
 
 ## 5. What is covered
 
-235 tests over 27 DUT configurations: 30 on the FPU (all green on **both**
+236 tests over 27 DUT configurations: 30 on the FPU (all green on **both**
 simulators, stable across `TB_SEED=0..11` -- a 12-seed sweep is a good regression
-to run after any RTL change) plus 197 on the shader core front end, the memory
+to run after any RTL change) plus 198 on the shader core front end, the memory
 subsystem, the LSU, the SM top level, the command processor, its command
 cache, and the minimal 2D engine (Verilator only, see below):
 

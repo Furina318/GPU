@@ -355,7 +355,7 @@ module gfx2d_rop #(
         end else begin : g_w32
             assign m_wdata = data_hold[beat];
             assign m_wstrb = be_hold[beat];
-            assign m_wlast = (state == S_DATA) && (beat == 3'd7);
+            assign m_wlast = (state == S_DATA) && (beat == 4'd7);
         end
     endgenerate
 

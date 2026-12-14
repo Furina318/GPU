@@ -463,11 +463,6 @@ module fma_unit #(
                                       $signed({{64{drop_signed[26]}}, drop_signed, 27'd0}) +
                                       $signed({{89{far_signed[28]}}, far_signed});
 
-    // Borrow-aware sticky: the far path keeps only 27 bits; a nonzero
-    // residual below it must still contribute its sign at the far LSB.
-    // This makes a tiny opposite-signed addend borrow across the low zeros
-    // (and a same-signed one carry), so the guard bit is correct for RNE.
-    // It stays combinational; the 3-stage pipeline is unchanged.
     wire signed [2:0] deep_corr =
         (p1_far_sticky   ? (p1_p_sign ? -3'sd1 : 3'sd1) : 3'sd0) +
         (p1_far_sticky_c ? (p1_c_sign ? -3'sd1 : 3'sd1) : 3'sd0);

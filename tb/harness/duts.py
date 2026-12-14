@@ -46,6 +46,7 @@ class Dut:
 
 
 FPU_ALL_SOURCES = (
+    FPU_DIR / "fpu_pkg.sv",
     FPU_DIR / "fpu.v",
     FPU_DIR / "fma_unit.v",
     FPU_DIR / "fdiv.v",
@@ -70,7 +71,7 @@ SOC_SOURCES = (
     MEM_DIR / "instr_mem.sv", MEM_DIR / "global_mem.sv",
     MEM_DIR / "wcb.sv", MEM_DIR / "axi_arb.sv",
     MEM_DIR / "cp_mem_adapter.sv", MEM_DIR / "mem_perf.sv",
-    FPU_DIR / "fpu.v", FPU_DIR / "fma_unit.v",
+    FPU_DIR / "fpu_pkg.sv", FPU_DIR / "fpu.v", FPU_DIR / "fma_unit.v",
     FPU_DIR / "fdiv.v", FPU_DIR / "fsqrt.v",
     FPU_DIR / "fcvt.v", FPU_DIR / "fquick.v",
     FPU_DIR / "fpu_arbiter.v", FPU_DIR / "frm.v",
@@ -299,8 +300,9 @@ DUTS: dict[str, Dut] = {
             MEM_DIR / "mem_map.sv",
             MEM_DIR / "shared_mem.sv",
             MEM_DIR / "instr_mem.sv",
+            FPU_DIR / "fpu_pkg.sv",
             FPU_DIR / "fpu.v",
-            FPU_DIR / "fma_unit.v",
+                    FPU_DIR / "fma_unit.v",
             FPU_DIR / "fdiv.v",
             FPU_DIR / "fsqrt.v",
             FPU_DIR / "fcvt.v",

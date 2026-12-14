@@ -7,7 +7,8 @@ ISA 只暴露 RV32F 的一个子集(ISA §3.3 / §5.2),但 RTL 把**完整的单
 
 | 文件 | 职责 | 延迟 |
 |---|---|---|
-| `fpu.v` | 顶层:按 `fpu_op` 选择单元、仲裁 5 个子单元的写回口、`flush` 冲刷、`fflags` 汇总 | 各单元不同,见下 |
+| `fpu_pkg.sv` | `fpu_req_t` / `fpu_rsp_t` packed 结构:请求 payload 与写回 payload;`valid/ready`、`fpu_id` 仍单独端口 | — |
+| `fpu.v` | 顶层:按 `req.op` 选择单元、仲裁 5 个子单元的写回口、`flush` 冲刷、`fflags` 汇总 | 各单元不同,见下 |
 | `fpu_decoder.v` | FP32 拆成 `{sign, exp[8:0], sig[23:0]}` 并给出 `zero/subnormal/normal/inf/nan/snan/qnan` 分类位;纯组合 | 0 |
 | `fma_unit.v` | 融合乘加(3 级流水):Booth+Wallace 乘积 → 对齐/粘滞位 → 规范化/次正规化与舍入;`FADD/FSUB/FMUL/FMADD/FMSUB/FNMADD/FNMSUB` 都在这里 | 3 |
 | `fquick.v` | 一周期单元:`FCLASS`/`FMIN`/`FMAX`/`FLT`/`FEQ`/`FLE`/`FSGNJ*` | 1 |
@@ -23,12 +24,12 @@ ISA 只暴露 RV32F 的一个子集(ISA §3.3 / §5.2),但 RTL 把**完整的单
 ```systemverilog
 fpu #(ID_WIDTH=5) (
   clk, rst,
-  valid, ready,                 // 请求握手
-  fpu_op[6:0], rm[2:0],         // 操作码 + 舍入模式
-  src1, src2, src3,             // 三个源操作数(fma 用满 3 个)
+  valid, ready,                 // 请求握手(保持独立)
+  fpu_pkg::fpu_req_t  req,     // {op, rm, src1, src2, src3} packed
   flush, flush_id,              // 冲刷:丢弃 ID 匹配的在途结果(分支误预测/异常)
   fpu_id,                       // 乱序核的指令 ID,写回时原样带回
-  fpu_valid, fpu_id_o, fpu_result, fpu_fflags
+  fpu_valid, fpu_id_o,          // 写回 valid / id
+  fpu_pkg::fpu_rsp_t  fpu_rsp   // {result, fflags} packed
 );
 ```
 

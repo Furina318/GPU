@@ -3,16 +3,13 @@
 module fpu #(
     parameter ID_WIDTH = 5
 )(
+
     input  wire                clk        ,
     input  wire                rst        ,
     
     input  wire                valid      ,
     output wire                ready      ,
-    input  wire [         6:0] fpu_op     ,
-    input  wire [         2:0] rm         ,
-    input  wire [        31:0] src1       ,
-    input  wire [        31:0] src2       ,
-    input  wire [        31:0] src3       ,
+    input  fpu_pkg::fpu_req_t  req        ,
 
     input  wire                flush      ,
     input  wire [ID_WIDTH-1:0] flush_id   ,
@@ -22,9 +19,18 @@ module fpu #(
     
     output wire                fpu_valid  ,
     output wire [ID_WIDTH-1:0] fpu_id_o   ,
-    output wire [        31:0] fpu_result ,
-    output wire [         4:0] fpu_fflags
+    output fpu_pkg::fpu_rsp_t  fpu_rsp
 );
+
+    wire [6:0]  fpu_op = req.op;
+    wire [2:0]  rm     = req.rm;
+    wire [31:0] src1   = req.src1;
+    wire [31:0] src2   = req.src2;
+    wire [31:0] src3   = req.src3;
+    wire [31:0] fpu_result;
+    wire [4:0]  fpu_fflags;
+
+    assign fpu_rsp = '{result: fpu_result, fflags: fpu_fflags};
 
     wire is_fmac = (fpu_op[6:4] == 3'b001);
 

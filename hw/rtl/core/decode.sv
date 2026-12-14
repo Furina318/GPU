@@ -67,10 +67,6 @@ module decode (
     always_comb begin
         c = '0;
 
-        // 注意: 这里刻意用 casez 的"首个匹配优先"语义 —— 后面的兜底分支
-        // (如 "st: funct3>1") 在模式空间上覆盖了前面的合法分支, 写成 unique casez
-        // 会在运行期触发 "multiple matches" 断言。合法性仍由图保障: 每类 opcode 的
-        // 合法 funct 都在兜底分支之前逐一列出。
         casez (in_inst)
             // ALU
             32'b000_???_0_?????_?????_000_?????_0110011: begin c.alu_op = ALU_ADD ; c.alu_en = 1'b1; end // add
@@ -296,7 +292,7 @@ module decode (
     always_ff @(posedge clk) begin
         if (rst) begin
             dec_out.valid <= 1'b0;
-            dec_q     <= '0;
+            dec_q         <= '0;
         end else if (dec_out.ready) begin
             dec_out.valid <= dec_in.valid;
             if (dec_in.valid)

@@ -49,7 +49,7 @@ SRCS := \
   $(ROOT)/hw/rtl/mem/instr_mem.sv $(ROOT)/hw/rtl/mem/global_mem.sv \
   $(ROOT)/hw/rtl/mem/wcb.sv $(ROOT)/hw/rtl/mem/axi_arb.sv \
   $(ROOT)/hw/rtl/mem/cp_mem_adapter.sv $(ROOT)/hw/rtl/mem/mem_perf.sv \
-  $(ROOT)/hw/rtl/fpu/fpu.v $(ROOT)/hw/rtl/fpu/fma_unit.v \
+  $(ROOT)/hw/rtl/fpu/fpu_pkg.sv $(ROOT)/hw/rtl/fpu/fpu.v $(ROOT)/hw/rtl/fpu/fma_unit.v \
   $(ROOT)/hw/rtl/fpu/fdiv.v $(ROOT)/hw/rtl/fpu/fsqrt.v \
   $(ROOT)/hw/rtl/fpu/fcvt.v $(ROOT)/hw/rtl/fpu/fquick.v \
   $(ROOT)/hw/rtl/fpu/fpu_arbiter.v $(ROOT)/hw/rtl/fpu/frm.v \

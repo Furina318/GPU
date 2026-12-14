@@ -725,11 +725,7 @@ async def _burst(dut, agent: FpuAgent, ops: list[int], rng: random.Random):
         agent.forget(idx)
 
         # Present the op (the very first iteration arrives from a falling edge).
-        d.fpu_op.value = op
-        d.rm.value = R.RNE
-        d.src1.value = a
-        d.src2.value = b
-        d.src3.value = 0
+        d.req.value = agent.pack_req(op, R.RNE, a, b)
         d.fpu_id.value = idx
         d.valid.value = 1
 
@@ -966,19 +962,19 @@ async def test_multi_cycle_backpressure(dut):
     txn.tag = agent.alloc_tag()
     await agent.send(txn)
 
-    dut.fpu_op.value = R.OP_FDIV_S
+    dut.req.value = agent.pack_req(R.OP_FDIV_S)
     await Timer(1, unit="ns")
     sb.check_int(int(dut.ready.value), 0, "ready must be low for FDIV while busy")
 
-    dut.fpu_op.value = R.OP_FSQRT_S
+    dut.req.value = agent.pack_req(R.OP_FSQRT_S)
     await Timer(1, unit="ns")
     sb.check_int(int(dut.ready.value), 1, "ready must stay high for FSQRT")
 
-    dut.fpu_op.value = R.OP_FADD_S
+    dut.req.value = agent.pack_req(R.OP_FADD_S)
     await Timer(1, unit="ns")
     sb.check_int(int(dut.ready.value), 1, "ready must stay high for FADD")
 
-    dut.fpu_op.value = R.OP_FMUL_S
+    dut.req.value = agent.pack_req(R.OP_FMUL_S)
     await Timer(1, unit="ns")
     sb.check_int(int(dut.ready.value), 1, "ready must stay high for FMUL")
 

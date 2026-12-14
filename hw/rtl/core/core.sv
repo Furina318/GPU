@@ -236,27 +236,34 @@ module core import core_pkg::*; #(
         else if (fpu_any && fpu_rdy) fpu_ptr <= fpu_sel + WARPS_W'(1);
     end
 
+    fpu_pkg::fpu_req_t fpu_req_packed;
+    fpu_pkg::fpu_rsp_t fpu_rsp_packed;
+
+    always_comb begin
+        fpu_req_packed.op   = f_op[fpu_sel];
+        fpu_req_packed.rm   = f_rm[fpu_sel];
+        fpu_req_packed.src1 = f_src1[fpu_sel];
+        fpu_req_packed.src2 = f_src2[fpu_sel];
+        fpu_req_packed.src3 = f_src3[fpu_sel];
+    end
+
     fpu #(.ID_WIDTH(FPU_TAG_W)) u_fpu (
-        .clk       (clk),
-        .rst       (rst),
-        .valid     (fpu_any),
-        .ready     (fpu_rdy),
-        .fpu_op    (f_op[fpu_sel]),
-        .rm        (f_rm[fpu_sel]),
-        .src1      (f_src1[fpu_sel]),
-        .src2      (f_src2[fpu_sel]),
-        .src3      (f_src3[fpu_sel]),
-        .flush     (1'b0),
-        .flush_id  (FPU_TAG_W'(0)),
+        .clk       (clk           ),
+        .rst       (rst           ),
+        .valid     (fpu_any       ),
+        .ready     (fpu_rdy       ),
+        .req       (fpu_req_packed),
+        .flush     (1'b0          ),
+        .flush_id  (FPU_TAG_W'(0) ),
         .fpu_id    (f_tag[fpu_sel]),
-        .fpu_valid (fpu_out),
-        .fpu_id_o  (fpu_id_o),
-        .fpu_result(f_result),
-        .fpu_fflags(fpu_fflags_unused)
+        .fpu_valid (fpu_out       ),
+        .fpu_id_o  (fpu_id_o      ),
+        .fpu_rsp   (fpu_rsp_packed)
     );
 
+    assign f_result = fpu_rsp_packed.result;
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [4:0] fpu_fflags_keep = fpu_fflags_unused;   // §: FP 异常全非 trapping, 标志位不参与控制
+    wire [4:0] fpu_fflags_keep = fpu_rsp_packed.fflags;   // §: FP 异常全非 trapping, 标志位不参与控制
     /* verilator lint_on UNUSEDSIGNAL */
 
     // ---- 取指口仲裁(N 抢 1, 同地址合并) ----
@@ -315,7 +322,7 @@ module core import core_pkg::*; #(
             // 原来它是寄存器(离开 W_IDLE 时清 0、回到 W_IDLE 后下一拍才置 1),
             // 于是每取一条指令都白等一拍 —— 组合化之后取指到译码少一拍。
             logic                   fet_out_ready;
-            assign fet_out_ready = (wst == W_IDLE);
+            assign fet_out_ready = (wst == W_IDLE) && !dec_in_v;
             logic [31:0]            f_pc, f_inst;
             logic [LANES-1:0]       f_inst_mask;
             logic [31:0]            f_target_pc;
@@ -380,7 +387,7 @@ module core import core_pkg::*; #(
 
             logic [2:0] wst;
             localparam logic [2:0]
-                W_IDLE = 3'd0, W_DEC = 3'd2,
+                W_IDLE = 3'd0,
                 W_EXEC = 3'd3, W_BAR = 3'd4, W_EXIT = 3'd5,
                 W_RETIRED = 3'd6;              // 已退休(等下一次 launch)
 
@@ -640,13 +647,9 @@ module core import core_pkg::*; #(
                     warp_done[W]  <= 1'b0;
                 end else begin
                     ex_en        <= 1'b0;
-                    // warp_exit / warp_bar 只由本 always_ff 驱动(全局块不再写它们,
-                    // 两个 always_ff 写同一位会被综合/仿真当成多驱动)。
                     warp_exit[W] <= 1'b0;
 
                     if (launch) begin
-                        // 新内核: 状态机回到取指。不写这一支的话, 上一轮停在 W_EXIT 的
-                        // warp 会永远留在 W_EXIT —— 一个 SM 只能跑一次内核。
                         wst           <= W_IDLE;
                         warp_bar[W]   <= 1'b0;
                         warp_done[W]  <= 1'b0;
@@ -665,22 +668,23 @@ module core import core_pkg::*; #(
                     end else begin
                         unique case (wst)
                             W_IDLE: begin
-                                // ready 是组合的(wst == W_IDLE), 所以 fetch 停在 S_SENT
-                                // 的那一拍就能直接握手, 收下指令进译码。
-                                if (fet_out_valid && fet_out_ready) begin
-                                    latch_pc      <= f_pc;
-                                    latch_inst    <= f_inst;
-                                    mask_lat      <= f_inst_mask;
-                                    dec_in_v      <= 1'b1;
-                                    wst           <= W_DEC;
-                                end
-                            end
-                            W_DEC: begin
+                                // decode 的输出在本拍有效时直接锁存并发射，省掉 W_DEC 空拍。
+                                // decode 仍是寄存器输出；这里只消费它的 valid/dec_info。
                                 if (dec_out.valid) begin
-                                    dec_in_v     <= 1'b0;
-                                    dec_lat      <= dec_info;
-                                    dec_lat_vld  <= 1'b1;
-                                    wst          <= W_EXEC;
+                                    dec_in_v    <= 1'b0;
+                                    dec_lat     <= dec_info;
+                                    dec_lat_vld <= 1'b1;
+                                    // 控制类指令由 W_EXEC 处理，不能提前送进 EXU。
+                                    if (!dec_info.illegal && !dec_info.is_barrier &&
+                                        !dec_info.is_exit && ex_ready)
+                                        ex_en <= 1'b1;
+                                    wst <= W_EXEC;
+                                end else if (fet_out_valid && fet_out_ready) begin
+                                    // fetch 握手后继续留在 W_IDLE，等 decode 的 valid。
+                                    latch_pc   <= f_pc;
+                                    latch_inst <= f_inst;
+                                    mask_lat   <= f_inst_mask;
+                                    dec_in_v   <= 1'b1;
                                 end
                             end
                             W_EXEC: begin
@@ -701,7 +705,7 @@ module core import core_pkg::*; #(
                                     warp_err_pc[W]    <= dec_lat.pc;
                                     wst               <= W_EXIT;
                                 end else begin
-                                    if (ex_ready) ex_en <= 1'b1;
+                                    if (ex_ready && !wb_valid && !ex_en) ex_en <= 1'b1;
                                     if (wb_valid) begin
                                         dec_lat_vld <= 1'b0;
                                         wst         <= W_IDLE;

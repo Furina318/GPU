@@ -150,12 +150,35 @@ class FpuAgent:
 
     The DUT under test is expected to expose::
 
-        clk, rst, valid, ready, fpu_op, rm, src1, src2, src3,
-        flush, flush_id, fpu_id -> fpu_valid, fpu_id_o, fpu_result, fpu_fflags
+        clk, rst, valid, ready, req (fpu_pkg::fpu_req_t),
+        flush, flush_id, fpu_id -> fpu_valid, fpu_id_o, fpu_rsp (fpu_rsp_t)
 
     Driving happens on the *falling* edge and sampling on the rising edge, so
     the driver and the monitor never race within a cycle.
     """
+
+    #: ``fpu_req_t`` / ``fpu_rsp_t`` 是 packed struct；测试只依赖这一顶层
+    #: 接口，不触碰内部信号或兼容 wrapper。
+    REQ_OP_SHIFT = 99
+    REQ_RM_SHIFT = 96
+    REQ_SRC1_SHIFT = 64
+    REQ_SRC2_SHIFT = 32
+    REQ_SRC3_SHIFT = 0
+    RSP_RESULT_SHIFT = 5
+
+    @classmethod
+    def pack_req(cls, op: int, rm: int = 0, src1: int = 0,
+                 src2: int = 0, src3: int = 0) -> int:
+        return ((op & 0x7F) << cls.REQ_OP_SHIFT |
+                (rm & 0x7) << cls.REQ_RM_SHIFT |
+                (src1 & 0xFFFFFFFF) << cls.REQ_SRC1_SHIFT |
+                (src2 & 0xFFFFFFFF) << cls.REQ_SRC2_SHIFT |
+                (src3 & 0xFFFFFFFF) << cls.REQ_SRC3_SHIFT)
+
+    @classmethod
+    def unpack_rsp(cls, value: int) -> tuple[int, int]:
+        return ((value >> cls.RSP_RESULT_SHIFT) & 0xFFFFFFFF,
+                value & 0x1F)
 
     def __init__(self, dut, clk_period_ns: float = DEFAULT_CLK_NS):
         self.dut = dut
@@ -174,11 +197,7 @@ class FpuAgent:
         """Initialise the DUT, start the clock and the monitor."""
         d = self.dut
         d.valid.value = 0
-        d.fpu_op.value = 0
-        d.rm.value = 0
-        d.src1.value = 0
-        d.src2.value = 0
-        d.src3.value = 0
+        d.req.value = 0
         d.flush.value = 0
         d.flush_id.value = 0
         d.fpu_id.value = 0
@@ -200,8 +219,7 @@ class FpuAgent:
             try:
                 if int(d.fpu_valid.value) == 1:
                     tag = int(d.fpu_id_o.value)
-                    res = int(d.fpu_result.value)
-                    ffl = int(d.fpu_fflags.value)
+                    res, ffl = self.unpack_rsp(int(d.fpu_rsp.value))
                     self._results[tag] = (res, ffl)
                     self.observed.append((tag, res, ffl))
             except ValueError:
@@ -213,7 +231,7 @@ class FpuAgent:
                     f"{cocotb.utils.get_sim_time(unit='ns')} ns "
                     f"(fpu_valid={d.fpu_valid.value!s} "
                     f"fpu_id_o={d.fpu_id_o.value!s} "
-                    f"fpu_result={d.fpu_result.value!s}) "
+                    f"fpu_rsp={d.fpu_rsp.value!s}) "
                     f"-- total {self.x_count}"
                 )
                 self._results[-1] = (-1, -1)
@@ -240,11 +258,7 @@ class FpuAgent:
         self._results.pop(txn.tag, None)
 
         await FallingEdge(self.clk)
-        d.fpu_op.value = txn.op
-        d.rm.value = txn.rm
-        d.src1.value = txn.src1
-        d.src2.value = txn.src2
-        d.src3.value = txn.src3
+        d.req.value = self.pack_req(txn.op, txn.rm, txn.src1, txn.src2, txn.src3)
         d.fpu_id.value = txn.tag
         d.valid.value = 1
 

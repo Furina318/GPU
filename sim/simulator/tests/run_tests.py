@@ -510,6 +510,8 @@ def main():
                             "fill 0x%08x 0xff00ff00 0 0 4 4 1" % FB], "BAD_FORMAT")
     err_case("bad_param", base + ["fill 0x%08x 0xff00ff00 0 0 0 4 1" % FB], "BAD_PARAM")
     err_case("out_of_range", base + ["fill 0x%08x 0xff00ff00 60 60 8 8 1" % FB], "OUT_OF_RANGE")
+    err_case("draw_wrap", base + ["draw 0xffffffc0 3 0 1"], "OUT_OF_RANGE")
+    err_case("blit_wrap", base + ["blit 0xffffffe0 0x10000000 0 0 0 8 2 0 0 1"], "OUT_OF_RANGE")
     err_case("bad_prim", base + ["draw 0x80002000 4 0 1"], "BAD_PRIM")
 
     # ⑦ 成功路径的可观测性: 2D_STATUS.DONE / IRQ_2D_DONE / 信号量(§7.1/§7.2)

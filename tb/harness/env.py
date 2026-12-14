@@ -80,7 +80,8 @@ def _ensure_python_shim() -> Path | None:
 
 def _ensure_ccache_dirs() -> None:
     """Keep ccache inside the workspace when the system asks for it."""
-    if not os.environ.get("USE_CCACHE"):
+    # Verilator may enable ccache at configure time, even without USE_CCACHE.
+    if not os.environ.get("USE_CCACHE") and not shutil.which("ccache"):
         return
     if os.environ.get("CCACHE_DIR") and os.environ.get("CCACHE_TEMPDIR"):
         return

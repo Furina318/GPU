@@ -59,8 +59,9 @@ make sg                   # sw/sg/*.sg → build/sg/*.bin
 
 # 4) RTL 单元/子系统测试(cocotb + Verilator)
 cd tb && make setup       # 一次性:安装固定版本 Verilator 到 tb/.tools
-make test                 # 默认: 12 个关键 DUT / 155 个用例(快速回归)
-make test-all             # 全部 27 个 DUT 配置 / 235 个用例(含叶子模块)
+make test                 # 默认: 14 个关键 DUT / 169 个用例(快速回归)
+make test-all             # 全部 30 个 DUT 配置 / 262 个用例(含叶子模块)
+make diff-2d              # 用 C++ 和 Python 逐像素检查 32/64 位 DRAW 输出
 make dut DUT=cp           # 单个 DUT;可加 TEST=<正则> 过滤用例
 
 # 5) RTL 全系统仿真:整颗 GPU(CP + 2×SM + 内存子系统 + DDR)跑真实内核
@@ -102,7 +103,7 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 | `sim/simulator/` | C++ 全系统模拟器:参考模型(`src/`、`shader/`、`2D-engine/`、`3D-engine/`)、内核校验、demo、调试器 |
 | `sim/run-sim/` | RTL 全系统仿真:Verilator 测试台把 CP + 2×SM + 2D 引擎 + 内存子系统连起来跑 `sw/kernels/*.S` |
 | `sw/` | 汇编器 `assembly.py`、sg 语言编译器 `compiler.py`、内核 `kernels/*.S`、demo `demo/`、语言手册 `grammer.md` |
-| `tb/` | cocotb 测试平台:27 个 DUT 配置、235 个用例;默认 `make test` 跑 12 个关键 DUT,`make test-all` 跑全部;`README.md` 是测试指南 |
+| `tb/` | cocotb 测试平台:30 个 DUT 配置、262 个用例;默认 `make test` 跑 14 个关键 DUT,`make test-all` 跑全部;`README.md` 是测试指南 |
 
 ## 4. 文档地图
 
@@ -124,10 +125,10 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 
 - 指令集与着色器核:`fetch` / `simt_stack` / `instr_mem` / `decode` / `exu` / `lsu` / `core` 全部实现并有 cocotb 覆盖;四个内核在参考模型上全部跑通(clear / gouraud / matmul / abs)。
 - RTL 全系统:`sim/run-sim/` 里 CP + 2×SM + 内存子系统 + 2D 引擎 + DDR 连起来,`clear` / `gouraud` / `matmul` / `abs` / `anim` 五个内核与参考模型**逐位一致**(1862 / 5712 / 115486 / 1050 / 54642 拍),`sw/tests/gfx2d_ops/` 与 `sw/tests/hybrid_frame/`(2D + shader 混合帧)的清单用例在两个后端逐字一致;2D 走独立 64-bit AXI 通道（CP/SM 仍为 32-bit 3 主 arbiter，双口共享 DDR）。
-- FPU:5 个 DUT、30 个用例,Finite/NaN/Subnormal/五种舍入模式全覆盖;C++ 参考模型 `make test` 全绿(95 项)。
+- FPU:5 个 DUT、30 个用例,Finite/NaN/Subnormal/五种舍入模式全覆盖;C++ 参考模型 `make test` 全绿(124 项)。
 - CP:全部命令、MMIO 寄存器、错误码与复位语义实现;24 个 cocotb 用例覆盖同步/异步 2D、协议正例与错误路径,`--werror` 零 lint 警告。
 - 内存子系统:共享内存(bank 并行 + 冲突计费)、合并器、写合并缓冲、行读写、区域解码、3 主 AXI 仲裁(CP/SM0/SM1) + 2D 独立 64-bit 双口通道、性能计数器都有独立用例。
-- 2D 引擎:填充 / 位块传送 / 三角形光栅化 / 混合,与 Python 参考模型逐像素对拍;`sw/tests/gfx2d_ops/` 用清单描述 SET_REG/FILL/BLIT(COLKEY/FLIP)/scissor/FLUSH 并由黄金图逐字校验。**RTL 最小版**已实现 `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`(ARGB8888 整字、RGB565 半字 strobe、scissor 裁剪、`2D_STATUS`/`2D_ERROR`)，并作为独立 64-bit AXI master 接入 SoC;`2D_BLIT` 已实现 v1(源 AXI 读通路、ARGB↔RGB565 转换、翻转、颜色键、非紧凑 stride、scissor),FILL/BLIT 支持目标读 + `BLEND_MODE` 0/1/2;43 个 `gfx2d` + 43 个 `gfx2d64` + 3 个 `soc_2d` CP→2D smoke 覆盖引擎本体、端到端 FILL/BLIT/DRAW;DRAW 用 s32.16 边方程 + top-left + bbox,颜色按重心插值;BLIT 源/目标重叠直接 `BAD_PARAM`,AXI 读/写错误映射 `BUS_ERROR(7)`。
+- 2D 引擎:填充 / 位块传送 / 三角形光栅化 / 混合,与 Python 参考模型逐像素对拍;`sw/tests/gfx2d_ops/` 用清单描述 SET_REG/FILL/BLIT(COLKEY/FLIP)/scissor/FLUSH 并由黄金图逐字校验。**RTL 最小版**已实现 `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`(ARGB8888 整字、RGB565 半字 strobe、scissor 裁剪、`2D_STATUS`/`2D_ERROR`)，并作为独立 64-bit AXI master 接入 SoC;`2D_BLIT` 已实现 v1(源 AXI 读通路、ARGB↔RGB565 转换、翻转、颜色键、非紧凑 stride、scissor),FILL/BLIT 支持目标读 + `BLEND_MODE` 0/1/2;52 个 `gfx2d` + 52 个 `gfx2d64` + 3 个 `soc_2d` CP→2D smoke 覆盖引擎本体、端到端 FILL/BLIT/DRAW;DRAW 用 s32.16 边方程 + top-left + bbox,颜色按重心插值;BLIT 源/目标重叠直接 `BAD_PARAM`,AXI 读/写错误映射 `BUS_ERROR(7)`。
 - 3D 引擎(模型):透视除法/视口/背面剔除/深度/透视校正;FP32 确定性插值,C++ 与 Python 两个模型逐像素、逐深度值对拍;`cube`/`pyramid`/`blocks`/`split` demo 全覆盖;RTL 未实现。
 
 **已知限制**(详细后果见 [ISA §10](docs/ISA.md#10-已知限制与扩展路线))

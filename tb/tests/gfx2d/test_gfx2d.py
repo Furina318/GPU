@@ -4,8 +4,13 @@ DUT 是 `tb/harness/rtl/gfx2d_wrap.sv`:gfx2d + axi_ram_model。用例只从
 CP 风格命令口发 SET_REG/FILL/FLUSH, 然后经 host 旁路检查帧缓冲内容。
 """
 
+from itertools import permutations
+import os
+from pathlib import Path
 import random
 import struct
+import subprocess
+from tempfile import TemporaryDirectory
 
 import cocotb
 from cocotb.clock import Clock
@@ -527,6 +532,9 @@ async def test_rop_b_response_overlap(dut):
         await FallingEdge(dut.clk)
     sb.check_int(int(dut.rop_outstanding.value), 2, "B 未回时应有 2 笔在飞")
     sb.check_int(int(dut.status.value) & 0x1, 1, "命令仍在 busy")
+    for _ in range(24):  # hold through both WLAST handshakes
+        await FallingEdge(dut.clk)
+    assert int(dut.rop_outstanding.value) == 2
     dut.hold_b.value = 0
     err = await wait_done(dut, cycles=20000)
     sb.check_int(err, ERR_NONE, "err")
@@ -762,7 +770,7 @@ async def test_blit_overlap_rejected(dut):
 
 @cocotb.test()
 async def test_draw_gradient_triangle(dut):
-    """2D_DRAW 顶点颜色插值: RGB 三顶点, 中心附近逐通道 ±3 对拍。"""
+    """2D_DRAW 顶点颜色插值: RGB 三顶点, 中心附近逐通道精确对拍。"""
     await fresh(dut)
     sb = Scoreboard("draw_gradient")
     await set_fb(dut, 16, 16, 0, base=FB8)
@@ -774,11 +782,7 @@ async def test_draw_gradient_triangle(dut):
     await write_vertices(dut, VTX_BASE, verts)
     sb.check_int(await draw(dut, VTX_BASE, 3), ERR_NONE, "draw error")
     got = await host_read(dut, FB8 + (1 * 16 + 1) * 4)
-    exp = 0xFF9F3030
-    for shift, name in ((16, "r"), (8, "g"), (0, "b")):
-        gv = (got >> shift) & 0xFF
-        ev = (exp >> shift) & 0xFF
-        sb.check(abs(gv - ev) <= 3, True, f"{name}: got {gv} expected {ev}±3")
+    sb.check_int(got, 0xFF9F3030, "gradient (1,1)")
     sb.report()
 
 
@@ -860,7 +864,7 @@ async def test_draw_shared_edge_top_left(dut):
     col = (1.0, 1.0, 1.0, 128.0 / 255.0)
     verts = [
         (0.0, 0.0, *col), (8.0, 0.0, *col), (0.0, 8.0, *col),
-        (8.0, 0.0, *col), (8.0, 8.0, *col), (0.0, 8.0, *col),
+        (0.0, 8.0, *col), (8.0, 8.0, *col), (8.0, 0.0, *col),
     ]
     await write_vertices(dut, VTX_BASE, verts)
     sb.check_int(await draw(dut, VTX_BASE, 6), ERR_NONE, "draw error")
@@ -869,6 +873,16 @@ async def test_draw_shared_edge_top_left(dut):
         for px in range(8):
             got = await host_read(dut, FB8 + (py * 8 + px) * 4)
             sb.check_int(got, 0xBF808080, f"pixel ({px},{py})")
+
+    # Two layers within one DRAW. The second layer must see the first
+    # through ROP forwarding or completed writes, even after eviction.
+    assert await set_reg(dut, REG_BLEND_MODE, 0) == 0
+    assert await fill(dut, FB8, 0xFF000000, 0, 0, 8, 8) == 0
+    assert await set_reg(dut, REG_BLEND_MODE, 1) == 0
+    await write_vertices(dut, VTX_BASE, verts * 2)
+    assert await draw(dut, VTX_BASE, 12) == 0
+    for i in range(64):
+        sb.check_int(await host_read(dut, FB8 + i * 4), 0x9FC0C0C0, f"second layer {i}")
     sb.report()
 
 
@@ -878,13 +892,22 @@ async def test_perf_2d(dut):
     await fresh(dut)
     sb = Scoreboard("perf_2d")
 
+    def measure(name, cycles, reads, writes, limit64):
+        r, w = int(dut.stat_read_bytes.value), int(dut.stat_write_bytes.value)
+        stalls = int(dut.stat_rop_stalls.value)
+        dut._log.info("PERF %s: %d cycles, R=%d B W=%d B, ROP stalled %d cycles, %.3f px/cycle",
+                      name, cycles, r, w, stalls, w / (4 * cycles))
+        assert (r, w) == (reads, writes), name
+        if int(dut.DATA_W.value) == 64:
+            assert cycles <= limit64, name
+
     await set_fb(dut, 32, 32, 0, base=FB8)
     t0 = get_sim_time("ns")
     sb.check_int(await fill(dut, FB8, 0x11223344, 0, 0, 32, 32), ERR_NONE,
                  "fill error")
     t1 = get_sim_time("ns")
     fill_cycles = (t1 - t0) // 10
-    dut._log.info("PERF fill 32x32: %d cycles", fill_cycles)
+    measure("fill 32x32", fill_cycles, 0, 32 * 32 * 4, 620)
     sb.check(fill_cycles <= 2000, True, f"fill cycles {fill_cycles} <= 2000")
 
     await set_fb(dut, 64, 48, 0, base=FB8)
@@ -893,7 +916,7 @@ async def test_perf_2d(dut):
                  ERR_NONE, "fill 64x36 error")
     t1 = get_sim_time("ns")
     fill64_cycles = (t1 - t0) // 10
-    dut._log.info("PERF fill 64x36: %d cycles", fill64_cycles)
+    measure("fill 64x36", fill64_cycles, 0, 64 * 36 * 4, 1350)
     sb.check(fill64_cycles <= 4000, True, f"fill64 cycles {fill64_cycles} <= 4000")
 
     for i in range(1024):
@@ -903,7 +926,7 @@ async def test_perf_2d(dut):
                  "blit error")
     t1 = get_sim_time("ns")
     blit_cycles = (t1 - t0) // 10
-    dut._log.info("PERF blit 32x32: %d cycles", blit_cycles)
+    measure("blit 32x32", blit_cycles, 4096, 4096, 860)
     sb.check(blit_cycles <= 2500, True, f"blit cycles {blit_cycles} <= 2500")
 
     verts = [(0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
@@ -914,7 +937,7 @@ async def test_perf_2d(dut):
     sb.check_int(await draw(dut, VTX_BASE, 3), ERR_NONE, "draw error")
     t1 = get_sim_time("ns")
     draw_cycles = (t1 - t0) // 10
-    dut._log.info("PERF draw 16x16: %d cycles", draw_cycles)
+    measure("draw 16x16", draw_cycles, 3 * 32, 136 * 4, 370)
     sb.check(draw_cycles <= 900, True, f"draw cycles {draw_cycles} <= 900")
     sb.report()
 
@@ -1114,3 +1137,215 @@ async def test_fill_single_pixel_unaligned(dut):
             want = color if (x == 5 and y == 3) else sentinel
             sb.check_int(got, want, f"({x},{y})")
     sb.report()
+
+
+def reference_argb(verts, x, y):
+    """GFX §5.2–5.4. Evaluate at the sample point without incremental steps."""
+    def edge(a, b, p):
+        return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+
+    # Coordinates and colors in these fixtures are exactly representable.
+    v = [(int(x * 65536), int(y * 65536), *rgba) for x, y, *rgba in verts]
+    area = edge(*v)
+    if area == 0:
+        return 0xFF000000
+    if area < 0:
+        v[1], v[2] = v[2], v[1]
+        area = -area
+    weights = []
+    for a, b in zip((v[1], v[2], v[0]), (v[2], v[0], v[1])):
+        e = edge(a, b, (x * 65536 + 32768, y * 65536 + 32768))
+        top_left = b[1] > a[1] or (b[1] == a[1] and b[0] < a[0])
+        if e < 0 or (e == 0 and not top_left):
+            return 0xFF000000
+        weights.append(e)
+    argb = 0
+    for k in (5, 2, 3, 4):
+        n = sum(w * int(vertex[k] * 65536) for w, vertex in zip(weights, v))
+        # As in the C++ model, round the normalized color to FP32 first.
+        value = struct.unpack("<f", struct.pack("<f", n / (area * 65536)))[0]
+        argb = (argb << 8) | int(255 * value + 0.5)
+    return argb
+
+
+def cpp_frame(verts, size):
+    """Replay the same commands in the C++ model for make diff-2d."""
+    sim = Path(os.environ["GFX2D_SIM"])
+    with TemporaryDirectory() as tmp:
+        script = Path(tmp) / "draw.txt"
+        dump = Path(tmp) / "frame.txt"
+        words = " ".join(f"0x{f32_bits(v):08x}" for vertex in verts for v in vertex)
+        script.write_text(
+            f"setreg 0x00 {size}\nsetreg 0x04 {size}\nsetreg 0x0c 0\n"
+            f"fill 0x{FB_BASE:x} 0xff000000 0 0 {size} {size}\n"
+            f"mem 0x80002000 {words}\ndraw 0x80002000 3 0\n"
+        )
+        result = subprocess.run(
+            [sim, sim.with_name("clear.bin"), "--cp-script", script, "--quiet",
+             "--no-check", "--dump", f"0x{FB_BASE:x},{size*size},{dump}"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        frame = [int(line.split()[1], 16) for line in dump.read_text().splitlines()]
+        assert len(frame) == size * size
+        return frame
+
+
+async def check_triangle(dut, verts, size=16):
+    cpp = cpp_frame(verts, size) if "GFX2D_SIM" in os.environ else None
+    assert await fill(dut, FB8, 0xFF000000, 0, 0, size, size) == 0
+    await write_vertices(dut, VTX_BASE, verts)
+    assert await draw(dut, VTX_BASE, 3) == 0
+    for y in range(size):
+        for x in range(size):
+            got = await host_read(dut, FB8 + (size * y + x) * 4)
+            want = reference_argb(verts, x, y)
+            assert got == want, f"{verts} ({x},{y}) got {got:08x}, want {want:08x}"
+            if cpp is not None:
+                ref = cpp[size * y + x]
+                assert got == ref, f"{verts} ({x},{y}) RTL {got:08x}, C++ {ref:08x}"
+
+
+@cocotb.test()
+async def test_draw_large_constant(dut):
+    await fresh(dut)
+    await set_fb(dut, 16, 16, 0, base=FB8)
+    for n in (8, 200, 256, 257, 512):
+        await check_triangle(dut, [(0, 0, 1, 1, 1, 1), (n, 0, 1, 1, 1, 1),
+                                   (0, n, 1, 1, 1, 1)])
+
+
+@cocotb.test()
+async def test_draw_permutations(dut):
+    await fresh(dut)
+    await set_fb(dut, 16, 16, 0, base=FB8)
+    for verts in permutations([(0, 0, 1, 0, 0, 1), (8, 0, 0, 1, 0, 1), (0, 8, 0, 0, 1, 1)]):
+        await check_triangle(dut, verts)
+
+
+@cocotb.test()
+async def test_draw_subpixel_gradient(dut):
+    await fresh(dut)
+    await set_fb(dut, 16, 16, 0, base=FB8)
+    colors = [(0.5, 1, 0.25, 1), (1, 0, 0, 0.5), (0, 0.25, 1, 0)]
+    for coords in [
+        [(0, 0), (4, 4), (8, 8)],
+        [(1.25, 1.25), (1.875, 1.5), (1.5, 1.875)],
+        [(-2.25, 1.5), (4.5, 15.25), (17, -1)],
+        [(-512, -256), (1024, 1), (-1, 768)],
+        [(-30000, -30000), (30000, -30000), (0, 30000)],
+    ]:
+        await check_triangle(dut, [(*p, *c) for p, c in zip(coords, colors)])
+
+
+@cocotb.test()
+async def test_draw_rgb565(dut):
+    await fresh(dut)
+    await set_fb(dut, 8, 8, 1, base=FB8)
+    assert await fill(dut, FB8, 0x1234, 0, 0, 8, 8) == 0
+    verts = [(0, 0, 1, 0, 0, 1), (8, 0, 1, 0, 0, 1), (0, 8, 1, 0, 0, 1)]
+    await write_vertices(dut, VTX_BASE, verts)
+    assert await draw(dut, VTX_BASE, 3) == 0
+    for y in range(8):
+        for x in range(8):
+            word = await host_read(dut, FB8 + 16 * y + 4 * (x // 2))
+            assert (word >> (16 * (x % 2))) & 0xFFFF == (0xF800 if x + y < 8 else 0x1234)
+
+
+@cocotb.test()
+async def test_address_wrap(dut):
+    """Reject wrapped byte ranges before issuing any AXI requests."""
+    await fresh(dut)
+    await set_fb(dut, 8, 8, 0, base=FB8)
+    assert await draw(dut, 0xFFFFFFC0, 3) == ERR_OUT_OF_RANGE
+    await clear_error(dut)
+    assert await draw(dut, VTX_BASE, 0xFFFFFFFF) == ERR_OUT_OF_RANGE
+    await clear_error(dut)
+    assert await blit(dut, 0xFFFFFFE0, FB8, 0, 0, 8, 2) == ERR_OUT_OF_RANGE
+    await clear_error(dut)
+    base = 0xFFFFFFE0
+    await set_fb(dut, 8, 2, 0, base=base)
+    assert await fill(dut, base, 0, 0, 0, 8, 2) == ERR_OUT_OF_RANGE
+    await clear_error(dut)
+    assert await blit(dut, SRC_BASE, base, 0, 0, 8, 2) == ERR_OUT_OF_RANGE
+    await clear_error(dut)
+    assert int(dut.stat_aw_cnt.value) == int(dut.stat_ar_cnt.value) == 0
+    assert await fill(dut, base, 0x12345678, 0, 0, 8, 1) == 0
+    assert await host_read(dut, 0xFFFFFFFC) == 0x12345678
+
+
+@cocotb.test()
+async def test_blit_stalled_prefetch(dut):
+    """Hold the converted chunk and next response through long AW stalls."""
+    await fresh(dut)
+    await set_fb(dut, 16, 8, 0, base=FB8)
+    for i in range(128):
+        await host_write(dut, SRC_BASE + 4 * i, 0xAB000000 + i)
+    dut.hold_aw.value = 1
+    await send_cmd(dut, OP_BLIT, [SRC_BASE, FB8, 64, 0, (8 << 16) | 16, 6, 0])
+    for _ in range(180):
+        await FallingEdge(dut.clk)
+    assert int(dut.stat_rop_stalls.value) > 0
+    assert int(dut.stat_aw_cnt.value) == 0
+    dut.hold_aw.value = 0
+    assert await wait_done(dut) == 0
+    assert int(dut.stat_ar_cnt.value) == 16
+    for i in range(128):
+        assert await host_read(dut, FB8 + 4 * i) == 0xAB000000 + 127 - i
+
+
+@cocotb.test()
+async def test_blit_blend_source_bypass(dut):
+    """Source cache hits must not be interpreted as target-read responses."""
+    await fresh(dut)
+    await set_fb(dut, 8, 1, 0, base=FB8, blend=2)
+    for i in range(8):
+        await host_write(dut, SRC_BASE + 4 * i, 0x00100000 + i)
+        await host_write(dut, FB8 + 4 * i, 0xFF000040 + i)
+    assert await blit(dut, SRC_BASE, FB8, 0, 0, 8, 1) == 0
+    for i in range(8):
+        assert await host_read(dut, FB8 + 4 * i) == 0xFF100040 + 2 * i
+
+
+@cocotb.test()
+async def test_draw_clip_stalled(dut):
+    """Stall the pipeline mid-gradient, with scissor and non-tight stride."""
+    await fresh(dut)
+    await set_fb(dut, 16, 16, 0, base=FB8, stride=80, sx=1, sy=1, sw=14, sh=12)
+    for i in range(320):
+        await host_write(dut, FB8 + 4 * i, 0xFF000000)
+    verts = [(0, 0, 1, 0, 0, 1), (0, 32, 0, 1, 0, 1), (32, 0, 0, 0, 1, 1)]
+    await write_vertices(dut, VTX_BASE, verts)
+    dut.hold_aw.value = 1
+    await send_cmd(dut, OP_DRAW, [VTX_BASE, 3, 0, 1, 0, 0])
+    for _ in range(200):
+        await FallingEdge(dut.clk)
+    assert int(dut.stat_rop_stalls.value) > 0
+    dut.hold_aw.value = 0
+    assert await wait_done(dut, 2000) == 0
+    for y in range(16):
+        for x in range(20):
+            want = reference_argb(verts, x, y) if 1 <= x < 15 and 1 <= y < 13 else 0xFF000000
+            assert await host_read(dut, FB8 + 80 * y + 4 * x) == want, (x, y)
+
+
+@cocotb.test()
+async def test_prefetch_error_recovery(dut):
+    """Fail the second read and drain the accepted first write before retry."""
+    await fresh(dut)
+    await set_fb(dut, 16, 2, 0, base=FB8)
+    await send_cmd(dut, OP_BLIT, [SRC_BASE, FB8, 64, 0, (2 << 16) | 16, 0, 0])
+    for _ in range(100):
+        await FallingEdge(dut.clk)
+        if int(dut.stat_ar_cnt.value) == 2:
+            break
+    else:
+        raise AssertionError("no prefetch issued")
+    dut.inject_r_err.value = 1
+    assert await wait_done(dut) == ERR_BUS_ERROR
+    assert int(dut.rop_outstanding.value) == 0
+    assert int(dut.stat_write_bytes.value) == 32
+    dut.inject_r_err.value = 0
+    await clear_error(dut)
+    assert await fill(dut, FB8, 0x11223344, 0, 0, 16, 2) == 0
+    assert await host_read(dut, FB8) == 0x11223344

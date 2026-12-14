@@ -87,6 +87,8 @@ module axi_arb #(
     logic [MW-1:0] r_sel;       // 在飞/将授予的主
     logic [MW-1:0] r_nxt;       // 组合选出的候选主
 
+    logic          r_locked, w_locked; // 地址首次展示后到握手前保留授予
+
     // CP 优先, 其余轮转(从上次被服务的 r_sel 之后开始)
     always_comb begin : r_pick
         integer k;
@@ -94,7 +96,10 @@ module axi_arb #(
         logic   found;
         r_nxt = '0;
         found = 1'b0;
-        if (s_arvalid[0]) begin
+        if (r_locked) begin
+            r_nxt = r_sel;
+            found = 1'b1;
+        end else if (s_arvalid[0]) begin
             r_nxt = '0;
             found = 1'b1;
         end
@@ -107,7 +112,7 @@ module axi_arb #(
         end
     end
 
-    assign m_arvalid = !r_busy && (|s_arvalid);
+    assign m_arvalid = !r_busy && s_arvalid[r_nxt];
     assign m_araddr  = s_araddr[r_nxt];
     assign m_arlen   = s_arlen[r_nxt];
     assign m_arsize  = s_arsize[r_nxt];
@@ -146,7 +151,10 @@ module axi_arb #(
         logic   found;
         w_nxt = '0;
         found = 1'b0;
-        if (s_awvalid[0]) begin
+        if (w_locked) begin
+            w_nxt = w_sel;
+            found = 1'b1;
+        end else if (s_awvalid[0]) begin
             w_nxt = '0;
             found = 1'b1;
         end
@@ -159,7 +167,7 @@ module axi_arb #(
         end
     end
 
-    assign m_awvalid = !w_busy && (|s_awvalid);
+    assign m_awvalid = !w_busy && s_awvalid[w_nxt];
     assign m_awaddr  = s_awaddr[w_nxt];
     assign m_awlen   = s_awlen[w_nxt];
     assign m_awsize  = s_awsize[w_nxt];
@@ -196,26 +204,30 @@ module axi_arb #(
         if (rst) begin
             r_busy    <= 1'b0;
             r_sel     <= '0;
+            r_locked  <= 1'b0;
             w_busy    <= 1'b0;
             w_aw_done <= 1'b0;
             w_b_pend  <= 1'b0;
             w_sel     <= '0;
+            w_locked  <= 1'b0;
         end else begin
             // ---- 读 ----
+            r_locked <= m_arvalid && !m_arready;
             if (!r_busy) begin
+                if (m_arvalid) r_sel <= r_nxt;
                 if (m_arvalid && m_arready) begin
                     r_busy <= 1'b1;
-                    r_sel  <= r_nxt;
                 end
             end else if (m_rvalid && m_rready && m_rlast) begin
                 r_busy <= 1'b0;
             end
 
             // ---- 写 ----
+            w_locked <= m_awvalid && !m_awready;
             if (!w_busy) begin
+                if (m_awvalid) w_sel <= w_nxt;
                 if (m_awvalid && m_awready) begin
                     w_busy    <= 1'b1;
-                    w_sel     <= w_nxt;
                     w_aw_done <= 1'b1;
                     w_b_pend  <= 1'b0;
                 end
@@ -233,4 +245,15 @@ module axi_arb #(
         end
     end
 
+    // 上游按 AXI 约定保持 VALID 和载荷, 锁定主设备即可保持整个地址通道。
+`ifndef SYNTHESIS
+`ifndef __ICARUS__
+    assert property (@(posedge clk) disable iff (rst)
+        m_arvalid && !m_arready |=> m_arvalid &&
+        $stable({m_araddr, m_arid, m_arlen, m_arsize, m_arburst}));
+    assert property (@(posedge clk) disable iff (rst)
+        m_awvalid && !m_awready |=> m_awvalid &&
+        $stable({m_awaddr, m_awid, m_awlen, m_awsize, m_awburst}));
+`endif
+`endif
 endmodule

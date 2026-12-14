@@ -21,6 +21,7 @@ make -C tb dut DUT=fpu
 | `make -C tb list` | show the registered DUTs |
 | `make -C tb test` | run the essential DUTs on Verilator (fast, default) |
 | `make -C tb test-all` | run every registered DUT on Verilator |
+| `make -C tb diff-2d` | build the C++ simulator and compare 16 triangle fixtures pixel by pixel on both RTL widths |
 | `make -C tb dut DUT=fpu` | run one DUT |
 | `make -C tb dut DUT=fpu TEST=fma_random` | run one test (regex filter) |
 | `make -C tb waves DUT=fpu` | same, with a VCD dump |
@@ -73,7 +74,7 @@ make: *** [verilated.mk:231: Vtop__ALL.cpp] Error 127
 
 `setup` creates `tb/.tools/shim/python -> python3` and prepends it to `PATH`.
 
-**3. `USE_CCACHE=1` is exported globally here.** Verilator then wraps the C++
+**3. Verilator can enable ccache even when `USE_CCACHE` is unset.** It wraps the C++
 compiler in ccache, which cannot create its temp directory under the read-only
 `/run/user/1000`:
 
@@ -225,11 +226,8 @@ model follows RISC-V (every NaN-producing arithmetic op returns the canonical
 
 ## 5. What is covered
 
-236 tests over 27 DUT configurations: 30 on the FPU (all green on **both**
-simulators, stable across `TB_SEED=0..11` -- a 12-seed sweep is a good regression
-to run after any RTL change) plus 198 on the shader core front end, the memory
-subsystem, the LSU, the SM top level, the command processor, its command
-cache, and the minimal 2D engine (Verilator only, see below):
+The full Verilator suite runs 262 tests across 30 DUT configurations.
+The default suite runs 169 tests across 14 configurations.
 
 | DUT | tests | coverage |
 |---|---|---|
@@ -267,11 +265,14 @@ because findings A and B were protocol bugs:
 | `global_mem` | 4 | whole-line read (8-beat burst) from a Verilog AXI RAM model, partial-lane store + flush + untouched lanes keep memory, WCB-all-hit read that must **not** issue an AXI read, and 12 lines (over the 8-entry WCB) under back-pressure |
 | `lsu` | 6 | shared load/store, cross-line global load (2 line requests in ascending line order), store word-index mapping, `BAD_ALIGN`, `MMIO_ACCESS` and `NO_MEM_REGION` |
 | `lsu_scheduler` | 4 | shared-port round-robin between two warps, store routed to the WCB (no read request), load response routed back to its owner, and the flush owner handshake |
-| `core` | 12 | end-to-end kernels on the SM top: 8-lane broadcast store, `ld.g`+add+`st.g` (line read + write merge), 4 warps using `tmov`/`wmov` to write `4*(tid+wid*8)`, 2 warps doing `st.s` → `bar.sync` → `ld.s` (shared memory + barrier flush), `divu`/`x/0`/`mul` through the MDU, `fmul`/`fadd`/`fma.f32` through the shared FPU, per-lane FP with lane-distinct inputs, an 8-lane **24B-stride** load spanning 6 lines, the **real** `sw/kernels/gouraud.S` (single warp, 8 vertices, affine result + colour pass-through checked bit-for-bit), a predicated write whose false lanes must not commit, and an 8-round `loop` guarded by `setp` on **p3** (regression for the one-hot `setp_pdst` truncation that turned p3 writes into p0), and **two launches of the same SM** (a second kernel must actually run — regression for warps that stayed stuck in `W_EXIT` after the first `exit`) |
+| `core` | 18 | end-to-end kernels on the SM top: 8-lane broadcast store, `ld.g`+add+`st.g` (line read + write merge), 4 warps using `tmov`/`wmov` to write `4*(tid+wid*8)`, 2 warps doing `st.s` → `bar.sync` → `ld.s` (shared memory + barrier flush), `divu`/`x/0`/`mul` through the MDU, `fmul`/`fadd`/`fma.f32` through the shared FPU, per-lane FP with lane-distinct inputs, an 8-lane **24B-stride** load spanning 6 lines, the **real** `sw/kernels/gouraud.S` (single warp, 8 vertices, affine result + colour pass-through checked bit-for-bit), a predicated write whose false lanes must not commit, and an 8-round `loop` guarded by `setp` on **p3** (regression for the one-hot `setp_pdst` truncation that turned p3 writes into p0), and **two launches of the same SM** (a second kernel must actually run — regression for warps that stayed stuck in `W_EXIT` after the first `exit`) |
 | `cp_adapter` | 3 | CP line/word read through `cp_mem_adapter` (16 beats of 32 bits for 64B, two 8-beat bursts on the AXI side, unaligned start still reads the whole line; a word read is exactly one beat) and a word read + write round trip |
 | `axi_arb` | 4 | two masters reading concurrently (one burst at a time), CP priority, a full AW/W/B write burst, and back-to-back reads from the same master |
-| `gfx2d64` | 43 | same 43 cases at `DATA_W=64`, `axi_ram_model` 64-bit |
-| `gfx2d` | 43 | `2D_FILL` into ARGB8888 (four 32B AW bursts) and RGB565 (two rows merged into one line), RGB565 partial-word byte strobes at `+0`/`+2`, scissor clipping, `OUT_OF_RANGE`, reserved `2D_SET_REG` offset/upper bits ⇒ `BAD_REG`, `BLEND_MODE` 1/2 with target read (ARGB and RGB565), an empty `2D_FLUSH`, `FB_BASE` window rejection, 8 ROP entries resident under AW back-pressure, and `2D_BLIT` (ARGB→ARGB, ARGB→RGB565, RGB565→ARGB, FLIP_X/Y, COLKEY, non-tight src stride, multi-line source/destination, source/destination row unaligned, scissor; COLKEY and HFlip/VFlip may use the 32B line path), plus unaligned/partial-line FILL, `2D_DRAW` (常量色/渐变/高光四边形几何、s32.16 边方程、top-left、bbox、目标读 + SRC_OVER、参数错误), and source/destination overlap rejection; multi-chunk/row unaligned HFlip and next-chunk prefetch; the wrapper is `gfx2d + axi_ram_model`, host byte bypass checks every pixel |
+| `axi_arb_stall` | 1 | independently stall AR and AW, inject CP requests after the grant, check every payload field and route R/W/B |
+| `gfx2d_rop64` | 3 | byte scoreboard with random AW/W/B stalls, single and paired lines, partial strobes, read forwarding, flush and B errors |
+| `gfx2d_interp` | 1 | FP32 rounding on both sides of all UNORM5/6/8 transitions, stalled data and address |
+| `gfx2d64` | 52 | same 52 cases at `DATA_W=64`, `axi_ram_model` 64-bit |
+| `gfx2d` | 52 | `2D_FILL` into ARGB8888 (four 32B AW bursts) and RGB565 (two rows merged into one line), RGB565 partial-word byte strobes at `+0`/`+2`, scissor clipping, `OUT_OF_RANGE`, reserved `2D_SET_REG` offset/upper bits ⇒ `BAD_REG`, `BLEND_MODE` 1/2 with target read (ARGB and RGB565), an empty `2D_FLUSH`, `FB_BASE` window rejection, 8 ROP entries resident under AW back-pressure, and `2D_BLIT` (ARGB→ARGB, ARGB→RGB565, RGB565→ARGB, FLIP_X/Y, COLKEY, non-tight src stride, multi-line source/destination, source/destination row unaligned, scissor; COLKEY and HFlip/VFlip may use the 32B line path), plus unaligned/partial-line FILL, `2D_DRAW` (常量色/渐变/高光四边形几何、s32.16 边方程、top-left、bbox、目标读 + SRC_OVER、参数错误), and source/destination overlap rejection; multi-chunk/row unaligned HFlip and next-chunk prefetch; the wrapper is `gfx2d + axi_ram_model`, host byte bypass checks every pixel |
 | `axi_width_up` | 3 | 32→64 adapter: single, unaligned, odd-tail; `axi_ram_dual` 64-bit B port |
 | `soc_2d` | 3 | real CP→2D path on `gpu_system`: host AXI-Lite writes the command ring, CP executes `SET_REG`+`FILL`/`BLIT`/`DRAW`+`FLUSH`, 2D uses its dedicated 64-bit port into the dual-port DDR; checks pixels, `CP_ERROR`, `2D_ERROR`, `2D_STATUS.DONE`, `IRQ_STATUS[3]`, `SEM[1/2/3]` and `CMD_TAIL` |
 
@@ -284,6 +285,26 @@ with a mini datapath) and, for `nested7.S`, additionally from
 `sim/simulator/tests/stack_model_check.py` -- the doc-derived model that already
 validates the C++ simulator.  So the RTL is pinned against two independent
 transcriptions of the same rules rather than against itself.
+
+### 2D timing regression
+
+Run `make -C tb dut DUT=gfx2d64 TEST=test_perf_2d` with the default AXI RAM.
+The baseline uses commit `0a870ab`. Both runs use Verilator 5.054 and
+cocotb 2.1.0. The measurement covers command submission through completion.
+The wrapper counts transferred read bytes, WSTRB-enabled write bytes and
+cycles with a blocked pixel or line write, starting at each command handshake.
+These counters are simulation probes, with no changes to CP MMIO.
+
+| ARGB8888 workload | Baseline cycles | Current cycles | Read B | Write B | ROP stall cycles | Pixels/cycle |
+|---|---:|---:|---:|---:|---:|---:|
+| FILL 32×32 | 657 | 594 | 0 | 4096 | 424 | 1.724 |
+| FILL 64×36 | 1457 | 1314 | 0 | 9216 | 984 | 1.753 |
+| BLIT 32×32 | 950 | 827 | 4096 | 4096 | 45 | 1.238 |
+| DRAW 16×16 | 494 | 345 | 96 | 544 | 12 | 0.394 |
+
+DRAW covers 136 pixels including the shared-edge rule. The RAM has a
+dedicated 64-bit port. These counts do not measure FPGA clock frequency,
+resource use or DDR contention.
 
 ### Command processor (`cp`)
 

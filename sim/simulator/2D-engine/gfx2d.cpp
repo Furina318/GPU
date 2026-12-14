@@ -235,6 +235,12 @@ bool Gfx2D::exec_set_reg(const uint32_t* w) {
 
 // ──────────────────────────── 2D_FILL(§4.1) ────────────────────────────
 
+// End-exclusive bounds, evaluated before narrowing to the AXI address.
+static constexpr uint64_t addr_end = uint64_t{1} << 32;
+static uint64_t rect_end(uint32_t start, uint32_t rows, uint32_t stride, uint32_t row_bytes) {
+    return uint64_t(start) + uint64_t(rows - 1) * stride + row_bytes;
+}
+
 bool Gfx2D::exec_fill(const uint32_t* w) {
     const uint32_t dst = w[0], color = w[1];
     const uint32_t x = w[2] & 0xFFFFu, y = w[2] >> 16;
@@ -243,6 +249,8 @@ bool Gfx2D::exec_fill(const uint32_t* w) {
     if (!tw || !th)     return fail(GfxErr::BAD_PARAM, "2D_FILL 的 w/h 必须 ≥ 1(§4.1)");
     if (dst & (bpp() - 1)) return fail(GfxErr::BAD_ALIGN, "dst_addr 未按目标格式的像素字节数对齐(§4.1)");
     if (!in_fb(dst, bpp())) return fail(GfxErr::OUT_OF_RANGE, "dst_addr 不在帧缓冲窗口内(§4.1)");
+    if (rect_end(dst, th, stride_of(fb_stride_), tw * bpp()) > addr_end)
+        return fail(GfxErr::OUT_OF_RANGE, "2D_FILL 地址回绕(§4.1)");
     const bool in_scissor = scissor_w_ && scissor_h_ && x >= scissor_x_ && y >= scissor_y_ &&
                             x + tw <= uint32_t(scissor_x_) + scissor_w_ &&
                             y + th <= uint32_t(scissor_y_) + scissor_h_;
@@ -293,6 +301,9 @@ bool Gfx2D::exec_blit(const uint32_t* w) {
     if (x + tw > fb_w_ || y + th > fb_h_)
         return fail(GfxErr::OUT_OF_RANGE, "2D_BLIT 目标矩形越出帧缓冲(§4.2)");
 
+    if (rect_end(src, th, sstride_eff, tw * sbpp) > addr_end ||
+        rect_end(dst, th, stride_of(fb_stride_), tw * dbpp) > addr_end)
+        return fail(GfxErr::OUT_OF_RANGE, "2D_BLIT 地址回绕(§4.2)");
     const bool ck = (flags & 1u) != 0, fx = (flags & 2u) != 0, fy = (flags & 4u) != 0;
     const uint32_t mask = (sbpp == 2) ? 0xFFFFu : 0xFFFFFFFFu;
     const uint32_t stride = stride_of(fb_stride_);
@@ -340,6 +351,9 @@ bool Gfx2D::exec_draw(const uint32_t* w) {
     if (vtx_addr & 3u)  return fail(GfxErr::BAD_ALIGN, "vtx_addr 必须 4B 对齐(§4.3)");
     if (vtx_addr < MMIO_END) return fail(GfxErr::OUT_OF_RANGE, "vtx_addr 落在 MMIO 窗口(§4.3)");
 
+    if (uint64_t(vtx_addr) + uint64_t(vtx_count) * 24 > addr_end ||
+        rect_end(*fb_base_, fb_h_, stride_of(fb_stride_), fb_w_ * bpp()) > addr_end)
+        return fail(GfxErr::OUT_OF_RANGE, "2D_DRAW 地址回绕(§4.3)");
     const bool clip_en = (flags & 1u) != 0;
     const uint32_t anchor = *fb_base_;
     for (uint32_t t = 0; t + 2 < vtx_count; t += 3) {
@@ -369,12 +383,13 @@ void Gfx2D::raster_triangle(const Vert& v0, const Vert& v1, const Vert& v2,
     const int64_t X1 = to_fx(v1.x), Y1 = to_fx(v1.y);
     const int64_t X2 = to_fx(v2.x), Y2 = to_fx(v2.y);
     auto edge = [](int64_t ax, int64_t ay, int64_t bx, int64_t by, int64_t px, int64_t py) {
-        return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+        // Full Q16 coordinate differences can span 33 signed bits.
+        return __int128(bx - ax) * (py - ay) - __int128(by - ay) * (px - ax);
     };
-    const int64_t area_raw = edge(X0, Y0, X1, Y1, X2, Y2);
+    const auto area_raw = edge(X0, Y0, X1, Y1, X2, Y2);
     if (area_raw == 0) { ++st_.px_clipped; return; }          // 退化三角形: 整块丢弃(§5.2)
     const int64_t sgn = area_raw < 0 ? -1 : 1;                // 统一成正向(§5.3)
-    const int64_t A = sgn * area_raw;
+    const auto A = sgn * area_raw;
 
     const int64_t ea[3][4] = {{X0, Y0, X1, Y1}, {X1, Y1, X2, Y2}, {X2, Y2, X0, Y0}};
     bool tl[3];
@@ -395,9 +410,9 @@ void Gfx2D::raster_triangle(const Vert& v0, const Vert& v1, const Vert& v2,
     for (int64_t py = by0; py <= by1; ++py)
         for (int64_t px = bx0; px <= bx1; ++px) {
             const int64_t CX = px * 65536 + 32768, CY = py * 65536 + 32768;    // 像素中心(§5.1)
-            const int64_t e0 = sgn * edge(X0, Y0, X1, Y1, CX, CY);
-            const int64_t e1 = sgn * edge(X1, Y1, X2, Y2, CX, CY);
-            const int64_t e2 = sgn * edge(X2, Y2, X0, Y0, CX, CY);
+            const auto e0 = sgn * edge(X0, Y0, X1, Y1, CX, CY);
+            const auto e1 = sgn * edge(X1, Y1, X2, Y2, CX, CY);
+            const auto e2 = sgn * edge(X2, Y2, X0, Y0, CX, CY);
             if (!(e0 > 0 || (e0 == 0 && tl[0]))) continue;
             if (!(e1 > 0 || (e1 == 0 && tl[1]))) continue;
             if (!(e2 > 0 || (e2 == 0 && tl[2]))) continue;

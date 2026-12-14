@@ -5,6 +5,7 @@
 #   make test       # run the essential DUTs on Verilator (fast, default)
 #   make test-all   # run every registered DUT (includes leaf/unit tests)
 #   make list       # show registered DUTs
+#   make diff-2d     # compare the RTL triangle fixtures with the C++ simulator
 #   make dut DUT=fpu
 #   make waves DUT=fpu
 #   make icarus     # run everything on Icarus Verilog instead
@@ -48,6 +49,12 @@ test:
 
 test-all:
 	$(RUN) --all $(RUNFLAGS)
+
+.PHONY: diff-2d
+diff-2d:
+	$(MAKE) -C $(REPO)/sim/simulator build/simulator build/clear.bin
+	GFX2D_SIM=$(REPO)/sim/simulator/build/simulator $(RUN) --dut gfx2d64 --dut gfx2d \
+	    --test 'test_draw_(large_constant|permutations|subpixel_gradient)'
 
 dut:
 	$(RUN) --dut $(DUT) $(RUNFLAGS)

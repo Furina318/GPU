@@ -58,6 +58,7 @@ SRCS := \
   $(ROOT)/hw/rtl/cp/cp_regs.sv $(ROOT)/hw/rtl/cp/cmd_decode.sv \
   $(ROOT)/hw/rtl/cp/crc32_word.sv $(ROOT)/hw/rtl/cp/cp.sv \
   $(ROOT)/hw/rtl/gfx2d/gfx2d_regs.sv $(ROOT)/hw/rtl/gfx2d/gfx2d_rop.sv \
+  $(ROOT)/hw/rtl/gfx2d/gfx2d_raster.sv $(ROOT)/hw/rtl/gfx2d/gfx2d_interp.sv \
   $(ROOT)/hw/rtl/gfx2d/gfx2d_cmd.sv $(ROOT)/hw/rtl/gfx2d/gfx2d_fetch.sv \
   $(ROOT)/hw/rtl/gfx2d/gfx2d_blend.sv $(ROOT)/hw/rtl/gfx2d/gfx2d.sv \
   $(ROOT)/tb/harness/rtl/axi_ram_model.sv \

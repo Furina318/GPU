@@ -2,7 +2,7 @@
 
 // ============================================================================
 //  gfx2d_wrap —— gfx2d + 仿真用 AXI RAM 的最小 DUT 顶层
-//  只暴露 2D 命令口和 host 旁路口; 读通道 tie 0(v0 不做目标读)。
+//  命令、host 旁路、AXI 反压/错误注入与每条命令的传输统计。
 // ============================================================================
 
 module gfx2d_wrap #(
@@ -31,6 +31,9 @@ module gfx2d_wrap #(
     input  wire        hold_b,         // 测试用: 压住 B 以观察 outstanding 写
     input  wire        inject_r_err,   // 测试用: 读响应错误
     input  wire        inject_b_err,   // 测试用: 写响应错误
+    output logic [31:0] stat_read_bytes,
+    output logic [31:0] stat_write_bytes,
+    output logic [31:0] stat_rop_stalls,
     output wire [31:0] stat_aw_cnt,
     output wire [31:0] stat_ar_cnt,
     input  wire        host_we,
@@ -137,7 +140,7 @@ module gfx2d_wrap #(
         .m_rresp    (ram_rresp  ),
         .m_rlast    (m_rlast    ),
         .m_rready   (m_rready   ),
-        .m_awvalid  (m_awvalid),
+        .m_awvalid  (m_awvalid && !hold_aw),
         .m_awready  (ram_awready),
         .m_awaddr   (m_awaddr),
         .m_awlen    (m_awlen),
@@ -156,6 +159,22 @@ module gfx2d_wrap #(
         .host_wdata (host_wdata),
         .host_rdata (host_rdata)
     );
+
+    // Per-command counters. Byte totals count only handshakes and enabled
+    // lanes. A full 32 B line with zero strobes contributes no write bytes.
+    always_ff @(posedge clk) begin
+        if (rst || (cmd_valid && cmd_ready)) begin
+            stat_read_bytes  <= 0;
+            stat_write_bytes <= 0;
+            stat_rop_stalls  <= 0;
+        end else begin
+            if (m_rvalid && m_rready) stat_read_bytes <= stat_read_bytes + DATA_W/8;
+            if (m_wvalid && m_wready) stat_write_bytes <= stat_write_bytes + $countones(m_wstrb);
+            if ((u_gfx2d.rop_wr_valid && !u_gfx2d.rop_wr_ready) ||
+                (u_gfx2d.rop_line_wr_valid && !u_gfx2d.rop_line_wr_ready))
+                stat_rop_stalls <= stat_rop_stalls + 1;
+        end
+    end
 
     logic unused_axi;
     assign unused_axi = &{1'b0, m_awsize, m_awburst, m_arsize, m_arburst, host_addr[1:0]};

@@ -118,9 +118,11 @@ module axi_ram_model #(
     logic [31:0] wr_addr;
     logic [7:0]  wr_len;
     logic [7:0]  wr_beat;
-    logic        b_pend;
+    // Several WLASTs can arrive while the testbench is holding BREADY low.
+    logic [31:0] b_pend;
+    wire write_done = wr_act && m_wvalid && (m_wlast || wr_beat == wr_len);
 
-    assign m_bvalid = b_pend;
+    assign m_bvalid = (b_pend != 0);
     assign m_bresp  = 2'b00;
 
     integer bi;
@@ -131,7 +133,7 @@ module axi_ram_model #(
             wr_addr <= '0;
             wr_len  <= '0;
             wr_beat <= '0;
-            b_pend  <= 1'b0;
+            b_pend  <= '0;
             stat_aw_cnt <= '0;
         end else begin
             if (!wr_act) begin
@@ -150,13 +152,16 @@ module axi_ram_model #(
                 end
                 if (m_wlast || (wr_beat == wr_len)) begin
                     wr_act <= 1'b0;
-                    b_pend <= 1'b1;
                 end else begin
                     wr_beat <= wr_beat + 8'd1;
                 end
             end
             // B 响应:拉高后一直保持到 bready
-            if (b_pend && m_bready) b_pend <= 1'b0;
+            case ({write_done, m_bvalid && m_bready})
+                2'b10: b_pend <= b_pend + 1;
+                2'b01: b_pend <= b_pend - 1;
+                default: ;
+            endcase
         end
     end
 

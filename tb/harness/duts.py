@@ -58,6 +58,13 @@ FPU_ALL_SOURCES = (
     FPU_DIR / "frm.v",
 )
 
+GFX2D_SOURCES = (
+    GFX2D_DIR / "gfx2d_regs.sv", GFX2D_DIR / "gfx2d_rop.sv",
+    GFX2D_DIR / "gfx2d_raster.sv", GFX2D_DIR / "gfx2d_interp.sv",
+    GFX2D_DIR / "gfx2d_cmd.sv", GFX2D_DIR / "gfx2d_fetch.sv",
+    GFX2D_DIR / "gfx2d_blend.sv", GFX2D_DIR / "gfx2d.sv",
+)
+
 #: Full SoC source list (same order as sim/run-sim/Makefile) for the CP→2D smoke test.
 SOC_SOURCES = (
     CORE_DIR / "core_pkg.sv",
@@ -79,9 +86,7 @@ SOC_SOURCES = (
     CP_DIR / "cp_pkg.sv", CP_DIR / "axil_slave.sv",
     CP_DIR / "cp_regs.sv", CP_DIR / "cmd_decode.sv",
     CP_DIR / "crc32_word.sv", CP_DIR / "cp.sv",
-    GFX2D_DIR / "gfx2d_regs.sv", GFX2D_DIR / "gfx2d_rop.sv",
-    GFX2D_DIR / "gfx2d_cmd.sv", GFX2D_DIR / "gfx2d_fetch.sv",
-    GFX2D_DIR / "gfx2d_blend.sv", GFX2D_DIR / "gfx2d.sv",
+    *GFX2D_SOURCES,
     TB_RTL_DIR / "axi_ram_model.sv",
     SIM_RTL_DIR / "gpu_system.sv",
 )
@@ -215,16 +220,7 @@ DUTS: dict[str, Dut] = {
     "gfx2d64": Dut(
         name="gfx2d64",
         toplevel="gfx2d_wrap",
-        sources=(
-            GFX2D_DIR / "gfx2d_regs.sv",
-            GFX2D_DIR / "gfx2d_rop.sv",
-            GFX2D_DIR / "gfx2d_cmd.sv",
-            GFX2D_DIR / "gfx2d_fetch.sv",
-            GFX2D_DIR / "gfx2d_blend.sv",
-            GFX2D_DIR / "gfx2d.sv",
-            TB_RTL_DIR / "axi_ram_model.sv",
-            TB_RTL_DIR / "gfx2d_wrap.sv",
-        ),
+        sources=(*GFX2D_SOURCES, TB_RTL_DIR / "axi_ram_model.sv", TB_RTL_DIR / "gfx2d_wrap.sv"),
         test_module="tests.gfx2d.test_gfx2d",
         essential=False,
         include_dirs=RTL_INCLUDES,
@@ -234,10 +230,7 @@ DUTS: dict[str, Dut] = {
     "gfx2d": Dut(
         name="gfx2d",
         toplevel="gfx2d_wrap",
-        sources=(GFX2D_DIR / "gfx2d_regs.sv", GFX2D_DIR / "gfx2d_rop.sv",
-                 GFX2D_DIR / "gfx2d_cmd.sv", GFX2D_DIR / "gfx2d_fetch.sv",
-    GFX2D_DIR / "gfx2d_blend.sv", GFX2D_DIR / "gfx2d.sv",
-                 TB_RTL_DIR / "axi_ram_model.sv", TB_RTL_DIR / "gfx2d_wrap.sv"),
+        sources=(*GFX2D_SOURCES, TB_RTL_DIR / "axi_ram_model.sv", TB_RTL_DIR / "gfx2d_wrap.sv"),
         include_dirs=RTL_INCLUDES + (GFX2D_DIR,),
         test_module="tests.gfx2d.test_gfx2d",
     ),
@@ -313,6 +306,29 @@ DUTS: dict[str, Dut] = {
         ),
         include_dirs=RTL_INCLUDES,
         test_module="tests.core.test_core",
+    ),
+    # Direct ports let the testbench independently stall each AXI channel.
+    "axi_arb_stall": Dut(
+        name="axi_arb_stall",
+        toplevel="axi_arb",
+        sources=(MEM_DIR / "axi_arb.sv",),
+        include_dirs=RTL_INCLUDES,
+        build_args={"verilator": ["--assert"]},
+        test_module="tests.mem.test_axi_arb_stall",
+    ),
+    "gfx2d_interp": Dut(
+        name="gfx2d_interp",
+        toplevel="gfx2d_interp",
+        sources=(GFX2D_DIR / "gfx2d_interp.sv",),
+        essential=False,
+        test_module="tests.gfx2d.test_interp",
+    ),
+    "gfx2d_rop64": Dut(
+        name="gfx2d_rop64",
+        toplevel="gfx2d_rop",
+        sources=(GFX2D_DIR / "gfx2d_rop.sv",),
+        parameters={"DATA_W": 64},
+        test_module="tests.gfx2d.test_rop",
     ),
     "axi_arb": Dut(
         name="axi_arb",

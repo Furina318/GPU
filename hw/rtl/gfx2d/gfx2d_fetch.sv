@@ -21,6 +21,7 @@ module gfx2d_fetch #(
     output logic       req_ready,
     input  wire [31:2]  req_addr,
     output logic       rsp_valid,
+    input  wire        rsp_ready,
     output logic [31:0] rsp_data,
     output logic       rsp_hit,
     output logic [31:0] rsp_hit_data,
@@ -48,10 +49,8 @@ module gfx2d_fetch #(
 
     typedef enum logic [2:0] {
         S_IDLE,
-        S_HIT,
         S_AR,
-        S_READ,
-        S_RSP
+        S_READ
     } state_e;
 
     state_e state;
@@ -90,12 +89,14 @@ module gfx2d_fetch #(
         end
     end
 
-    assign req_ready = (state == S_IDLE) && !rsp_valid;
+    // A consumed response frees the slot for the next request on this edge.
+    assign req_ready = (state == S_IDLE) && (!rsp_valid || rsp_ready);
     assign busy      = (state != S_IDLE) || rsp_valid;
-    assign rsp_hit   = (state == S_IDLE) && req_valid && hit;
+    // Word bypass is a lookup only. The command issues no request on a
+    // bypass hit, so no extra source response can leak into a target read.
+    assign rsp_hit   = req_ready && hit;
     assign rsp_hit_data = data_mem[hit_idx][req_addr[4:2]];
-    // 行快路径用: 命中取命中行, miss 时取刚填好的 victim 行.
-    assign rsp_line_data = (state == S_IDLE) ? data_mem[hit_idx] : data_mem[victim];
+    assign rsp_line_data = data_mem[victim];
 
     assign m_arvalid = (state == S_AR);
     assign m_araddr  = {req_line_q, 5'b0};
@@ -125,18 +126,22 @@ module gfx2d_fetch #(
             if (invalidate) begin
                 for (int i = 0; i < LINES; i++) vld[i] <= 1'b0;
             end
-            rsp_valid <= 1'b0;
-            rsp_err   <= 1'b0;
+            if (rsp_ready) begin
+                rsp_valid <= 1'b0;
+                rsp_err   <= 1'b0;
+            end
 
             unique case (state)
                 S_IDLE: begin
-                    if (req_valid) begin
+                    if (req_valid && req_ready) begin
                         req_line_q <= req_addr[31:5];
                         req_word_q <= req_addr[4:2];
                         if (hit) begin
+                            // Return the entire requested line, including
+                            // when the last miss filled a different cache slot.
+                            victim <= hit_idx;
                             rsp_data <= data_mem[hit_idx][req_addr[4:2]];
                             rsp_valid <= 1'b1;
-                            state <= S_HIT;
                         end else begin
                             if (free_found) victim <= free_idx;
                             else            victim <= rr;
@@ -145,9 +150,6 @@ module gfx2d_fetch #(
                             state <= S_AR;
                         end
                     end
-                end
-                S_HIT: begin
-                    state <= S_IDLE;
                 end
                 S_AR: begin
                     if (m_arready) state <= S_READ;
@@ -170,14 +172,11 @@ module gfx2d_fetch #(
                             rr              <= victim + 1'b1;
                             rsp_valid       <= 1'b1;
                             rsp_err         <= err_q || (m_rresp != 2'b00);
-                            state           <= S_RSP;
+                            state           <= S_IDLE;
                         end else begin
                             beat <= beat + 3'd1;
                         end
                     end
-                end
-                S_RSP: begin
-                    state <= S_IDLE;
                 end
                 default: state <= S_IDLE;
             endcase

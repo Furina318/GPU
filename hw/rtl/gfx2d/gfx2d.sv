@@ -3,7 +3,7 @@
 //
 //  CP 命令流 -> gfx2d_cmd -> FILL/BLIT/DRAW 像素流 -> gfx2d_rop
 //  -> AXI4 写；BLIT 源、DRAW 顶点与混合目标读经 gfx2d_fetch 走 AXI4 读。
-//  8 项 x 32B 写合并，最终接 axi_arb 第 4 个 master。
+//  8 项 x 32B 写合并，SoC 中接独立 64-bit AXI 端口。
 // ============================================================================
 
 module gfx2d #(
@@ -102,7 +102,7 @@ module gfx2d #(
     logic        fetch_invalidate;
     logic [31:0] fetch_addr;
     logic        fetch_ready;
-    logic        fetch_rsp_valid;
+    logic        fetch_rsp_valid, fetch_rsp_ready;
     logic [31:0] fetch_rsp_data;
     logic        fetch_hit;
     logic [31:0] fetch_hit_data;
@@ -175,6 +175,7 @@ module gfx2d #(
         .rop_flush    (rop_flush),
         .rop_flush_done (rop_flush_done),
         .rop_err      (rop_err),
+        .mem_busy     (rop_busy || fetch_busy),
         .rop_rd_addr  (rop_rd_addr),
         .rop_rd_hit   (rop_rd_hit),
         .rop_rd_data  (rop_rd_data),
@@ -184,6 +185,7 @@ module gfx2d #(
         .fetch_addr   (fetch_addr),
         .fetch_ready  (fetch_ready),
         .fetch_rsp_valid (fetch_rsp_valid),
+        .fetch_rsp_ready (fetch_rsp_ready),
         .fetch_rsp_data  (fetch_rsp_data),
         .fetch_hit    (fetch_hit),
         .fetch_hit_data (fetch_hit_data),
@@ -202,6 +204,7 @@ module gfx2d #(
         .req_ready   (fetch_ready),
         .req_addr    (fetch_addr[31:2]),
         .rsp_valid   (fetch_rsp_valid),
+        .rsp_ready   (fetch_rsp_ready),
         .rsp_data    (fetch_rsp_data),
         .rsp_hit     (fetch_hit),
         .rsp_hit_data (fetch_hit_data),
@@ -266,7 +269,6 @@ module gfx2d #(
     logic unused_rop_addr;
     assign unused_rop_addr = ^rop_wr_addr[1:0] ^ ^fetch_addr[1:0];
     assign unused_regs = (^colkey) ^ colkey_en ^ (^tex_base) ^
-                         (^tex_format) ^ tex_filter ^ rop_busy ^
-                         fetch_busy ^ unused_rop_addr;
+                         (^tex_format) ^ tex_filter ^ unused_rop_addr;
 
 endmodule

@@ -1,6 +1,6 @@
 # SPEC.md —— SimpleGPU 系统规格与模块接口
 
-版本 0.25 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
+版本 0.26 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
 
 > **读者指引**
 >
@@ -177,6 +177,11 @@
 3. 区域解码(MMIO 窗口 / 常量区 / 镜像区 / 信号量区 / 帧缓冲 / DDR)与"内核访问 MMIO = `MMIO_ACCESS` 错误"
    的判定口径见 `CMDS.md` §7.2/§8.2。
 
+4. 仿真系统的 32 位 AXI 仲裁器连接 CP、SM0、SM1，2D 独占另一条 64 位端口。
+   读写各允许一笔事务。AR、AW 首次展示 VALID 后分别锁定主设备，直至各自握手。
+   反压期间上游保持请求，仲裁器保持地址、ID、LEN、SIZE 和 BURST，READY 只转给对应主设备。
+   新到达的 CP 请求在下一次仲裁时优先。读归属保持到 RLAST 握手，写归属保持到 B 握手。
+
 ### 3.5 2D 引擎与 host 接口
 
 2D 引擎的**参数、寄存器映射、顶点与帧缓冲格式全部由 `GFX.md` 定义**。
@@ -189,7 +194,7 @@
 - **完成/错误**:完成且无错 ⇒ `SEM[id] += 1` + `IRQ_2D_DONE`;引擎错误 ⇒ `2D_ERROR`(权威)+ `CP_ERROR = ENGINE_FAULT`;
 - **成熟度**: **C++ 参考模型已实现**(`2D-engine/gfx2d.cpp`),并有独立 Python 参考模型逐像素对拍
   (`tests/gfx2d_ref.py`,`make test` 第 ⑪ 节);**RTL 最小版已实现** `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`
-  (`hw/rtl/gfx2d/`，43 个 cocotb 用例 + 43 个 `gfx2d64` + 3 个 `soc_2d` CP→2D smoke)，FILL/BLIT/DRAW 支持目标读 + `BLEND_MODE` 0/1/2，DRAW 使用 s32.16 边方程/top-left/bbox；v1 不含纹理与 `0x15–0x17`
+  (`hw/rtl/gfx2d/`，52 个 cocotb 用例 + 52 个 `gfx2d64` + 3 个 `soc_2d` CP→2D smoke)，FILL/BLIT/DRAW 支持目标读 + `BLEND_MODE` 0/1/2，DRAW 使用 s32.16 边方程/top-left/bbox；v1 不含纹理与 `0x15–0x17`
   三条保留命令（§7-1）。
 
 host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CMDS.md` §10),三条路径的编码互不重叠。
@@ -314,5 +319,6 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 22 | v0.23 | BLIT RGB565→ARGB 行快路径:16B 源 chunk(8 px)→32B 目标行,按源 32B 行内偏移选低/高半,565→888 用 `(v*255+15)/31` / `(v*255+31)/63` 精确扩展;`gfx2d` 40/40、`gfx2d64` 40/40、`soc_2d` 3/3;全量 27 DUT/232、essential 152 |
 | 23 | v0.24 | ROP 响应计数/在飞写:删除等待 B 的 `S_RESP`,`outstanding[1:0]` 允许 2 笔 B 在飞;全零 strobe 丢弃不分配 entry;64B pair 不跨 4KB;`gfx2d` 43/43、`gfx2d64` 43/43、`soc_2d` 3/3;FILL 1424→1297、FILL 64×36 3184→2897、BLIT 1507→1500、DRAW 579→555;hybrid 9422→9100、gfx2d_ops 7616→7168;全量 27 DUT/235、essential 155 |
 | 24 | v0.25 | RV32F `fdiv`/`fsqrt` 进入 ISA 与工具链:核心 `fpu_op_t`/`decode` 增加两个操作,汇编器/反汇编、simulator `fp_r`、ISA/FPU 文档同步;新增 core `test_fdiv_fsqrt`;`fpu` 18/18、`core` 18/18、全量 27 DUT/236 |
+| 25 | v0.26 | §3.4 明确 AXI 地址保持、响应归属及双端口拓扑。§3.5 更新 2D 回归范围。 |
 
 > 每条改动的理由与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

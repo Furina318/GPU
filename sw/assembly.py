@@ -16,6 +16,11 @@ import zlib
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+if __package__:
+    from .gpu_config import read_config
+else:
+    from gpu_config import read_config
+
 OP_LD, OP_ST = 0b0000011, 0b0100011
 OP_IMM, OP_LUI, OP_R = 0b0010011, 0b0110111, 0b0110011
 OP_R4, OP_SETP, OP_CTRL, OP_IPDOM, OP_BR = 0b1010011, 0b0001011, 0b0101011, 0b1010111, 0b1100011
@@ -47,10 +52,15 @@ NO_PRED = frozenset(FMA) | {'imad', 'lui', 'ipdom'}   # 无谓词字段 (ISA §4
 MUST_P0 = frozenset({'exit', 'bar.sync'})             # 必须均匀 (ISA §2.4/§2.5)
 UNIFORM = frozenset({'@p0', '@!p0'})                  # 可证明不发散
 
-FLAG_BARRIER, FLAG_SHARED, FLAG_GLOBAL_WRITE, FLAG_SINGLE_SM = 1, 2, 4, 8
+HW, _, _ = read_config()
+LUI_BASES = {name + '_HI': HW[name] >> 12 for name in ('CONST_BASE', 'FB_BASE')}
+FLAG_BARRIER = 1 << HW['FLAG_USES_BARRIER']
+FLAG_SHARED = 1 << HW['FLAG_USES_SHARED']
+FLAG_GLOBAL_WRITE = 1 << HW['FLAG_USES_GLOBAL_WRITE']
+FLAG_SINGLE_SM = 1 << HW['FLAG_REQUIRES_SINGLE_SM']
 FLAG_NAMES = {FLAG_BARRIER: 'USES_BARRIER', FLAG_SHARED: 'USES_SHARED',
               FLAG_GLOBAL_WRITE: 'USES_GLOBAL_WRITE', FLAG_SINGLE_SM: 'REQUIRES_SINGLE_SM'}
-IMG_MAGIC, IMG_HDR_BYTES = 0x53474B31, 32
+IMG_MAGIC, IMG_HDR_BYTES = HW['IMG_MAGIC'], HW['IMG_HDR_BYTES']
 
 INT_REV = {v: k for k, v in INT_ALU.items()}
 FP_REV = {v: k for k, v in FP_ALU.items()}
@@ -311,7 +321,7 @@ class Assembler:
 
         if mn == 'lui':
             self.check_arity(ops, 2, mn)
-            imm = parse_imm(ops[1])
+            imm = sext(LUI_BASES[ops[1]], 20) if ops[1] in LUI_BASES else parse_imm(ops[1])
             if not -0x80000 <= imm <= 0x7FFFF:
                 raise AsmError(f"lui 立即数是 imm20 字段(地址>>12),应在 -0x80000..0x7FFFF;"
                                f"要装地址 0x0200_0000 请写 lui rd, 0x2000")

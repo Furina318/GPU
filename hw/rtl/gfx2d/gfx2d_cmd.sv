@@ -1,3 +1,5 @@
+`include "defines.vh"
+
 // ============================================================================
 //  gfx2d_cmd —— 2D 命令 FSM + 固定功能像素生成/光栅化
 //
@@ -83,21 +85,21 @@ module gfx2d_cmd (
     input  wire         fetch_err
 );
 
-    localparam logic [7:0] OP_FILL    = 8'h10;
-    localparam logic [7:0] OP_BLIT    = 8'h11;
-    localparam logic [7:0] OP_DRAW    = 8'h12;
-    localparam logic [7:0] OP_SET_REG = 8'h13;
-    localparam logic [7:0] OP_FLUSH   = 8'h14;
+    localparam logic [7:0] OP_FILL    = `CMD_2D_FILL;
+    localparam logic [7:0] OP_BLIT    = `CMD_2D_BLIT;
+    localparam logic [7:0] OP_DRAW    = `CMD_2D_DRAW;
+    localparam logic [7:0] OP_SET_REG = `CMD_2D_SET_REG;
+    localparam logic [7:0] OP_FLUSH   = `CMD_2D_FLUSH;
 
-    localparam logic [3:0] ERR_NONE          = 4'd0;
-    localparam logic [3:0] ERR_BAD_FORMAT    = 4'd1;
-    localparam logic [3:0] ERR_BAD_REG       = 4'd2;
-    localparam logic [3:0] ERR_BAD_ALIGN     = 4'd3;
-    localparam logic [3:0] ERR_OUT_OF_RANGE  = 4'd4;
-    localparam logic [3:0] ERR_BAD_PRIM      = 4'd5;
-    localparam logic [3:0] ERR_BAD_PARAM     = 4'd6;
-    localparam logic [3:0] ERR_BUS_ERROR     = 4'd7;
-    localparam logic [31:0] MMIO_END         = 32'h0000_1000;
+    localparam logic [3:0] ERR_NONE          = `GFXERR_NONE;
+    localparam logic [3:0] ERR_BAD_FORMAT    = `GFXERR_BAD_FORMAT;
+    localparam logic [3:0] ERR_BAD_REG       = `GFXERR_BAD_REG;
+    localparam logic [3:0] ERR_BAD_ALIGN     = `GFXERR_BAD_ALIGN;
+    localparam logic [3:0] ERR_OUT_OF_RANGE  = `GFXERR_OUT_OF_RANGE;
+    localparam logic [3:0] ERR_BAD_PRIM      = `GFXERR_BAD_PRIM;
+    localparam logic [3:0] ERR_BAD_PARAM     = `GFXERR_BAD_PARAM;
+    localparam logic [3:0] ERR_BUS_ERROR     = `GFXERR_BUS_ERROR;
+    localparam logic [31:0] MMIO_END         = `MMIO_END;
 
     typedef enum logic [5:0] {
         S_IDLE,
@@ -912,7 +914,7 @@ module gfx2d_cmd (
                                 state   <= S_ERROR;
                             end
                         end
-                        8'h15, 8'h16, 8'h17: begin
+                        `CMD_2D_DRAW_INDEXED, `CMD_2D_BLIT_STRETCH, `CMD_2D_SET_PALETTE: begin
                             if (cmd_len == 16'd2 || cmd_len > 16'd18) begin
                                 error_q <= {28'h0, ERR_BAD_PARAM};
                                 state   <= S_ERROR;

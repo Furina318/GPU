@@ -1,7 +1,7 @@
 ; abs.s — y[i] = |x[i]|, 用 if/else 逼出真实发散(relu 是同形写法: 把 neg 块换成 `mov r14, r0`)
 ; 这是 ISA.md §7.4 的验收内核: §7.1-§7.3 的分支全部均匀, 一个都不碰 SIMT 栈, 而栈是最容易错的部件。
 ; 常量: [0]=base [4]=N(元素为 FP32);驱动契约: N ≤ num_warps*8
-        lui   r9, 0x2000
+        lui   r9, CONST_BASE_HI
         ld.g  r10, 0(r9)          ; base
         ld.g  r11, 4(r9)          ; N
         tmov  r12, tid

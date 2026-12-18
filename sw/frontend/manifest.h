@@ -1,6 +1,8 @@
 // sw/frontend/manifest.h —— .kmeta 测试清单的解析(两个前端共用)
 #pragma once
 
+#include "generated/gpu_config.h"
+
 #include "image_path.h"
 
 #include <cstdint>
@@ -47,7 +49,7 @@ struct Action {
 
 struct View {
     bool     has = false;
-    uint32_t fb_base = 0x10000000u;
+    uint32_t fb_base = gpu::cfg::FB_BASE;
     uint32_t w = 0, h = 0;
 };
 
@@ -198,6 +200,8 @@ inline bool parse_manifest(const std::string& path, Manifest* m, std::string* er
             const uint32_t off = uint32_t(std::strtoul(tok[1].c_str(), nullptr, 0));
             const uint32_t val = uint32_t(std::strtoul(tok[2].c_str(), nullptr, 0));
             if (off % 4) return fail("param 偏移必须 4 字节对齐");
+            // 两个后端都从偏移 0 开始下发单条 PARAMS，最多 256 个数据字。
+            if (off >= gpu::cfg::PARAMS_MAX_WORDS * 4) return fail("param 超出单条 PARAMS 的 256 字范围");
             pending.params.emplace_back(off, val);
         } else if (key == "launch") {
             if (m->schema < 2) return fail("launch 行需要 schema 2");
@@ -211,7 +215,7 @@ inline bool parse_manifest(const std::string& path, Manifest* m, std::string* er
                 else if (k == "flags") { pending.has_flags = true; pending.flags = v; }
                 else return fail("未知的 launch 字段 " + k);
             }
-            if (pending.warps < 1 || pending.warps > 8) return fail("launch warps 必须在 1..8");
+            if (pending.warps < 1 || pending.warps > gpu::cfg::MAX_WARPS) return fail("launch warps 必须在 1..8");
             Action a; a.kind = Action::kKernel; a.kern = pending;
             m->actions.push_back(a);
             pending = KernelCall{};
@@ -243,15 +247,15 @@ inline bool parse_manifest(const std::string& path, Manifest* m, std::string* er
             if (tok.size() < 2) return fail("cmd 缺少操作码");
             Cmd2D c;
             const std::string& op = tok[1];
-            if      (op == "fill")   c.op = 0x10;
-            else if (op == "blit")   c.op = 0x11;
-            else if (op == "draw")   c.op = 0x12;
-            else if (op == "setreg") c.op = 0x13;
-            else if (op == "flush")  c.op = 0x14;
+            if      (op == "fill")   c.op = gpu::cfg::CMD_2D_FILL;
+            else if (op == "blit")   c.op = gpu::cfg::CMD_2D_BLIT;
+            else if (op == "draw")   c.op = gpu::cfg::CMD_2D_DRAW;
+            else if (op == "setreg") c.op = gpu::cfg::CMD_2D_SET_REG;
+            else if (op == "flush")  c.op = gpu::cfg::CMD_2D_FLUSH;
             else if (op.rfind("0x", 0) == 0) c.op = uint8_t(std::strtoul(op.c_str(), nullptr, 0));
             else return fail("未知的 2D 操作码 " + op + "(fill|blit|draw|setreg|flush)");
             for (size_t i = 2; i < tok.size(); ++i) {
-                if (tok[i] == "async") { c.flags |= 1u << 3; continue; }
+                if (tok[i] == "async") { c.flags |= 1u << gpu::cfg::CFLAG_ASYNC_2D; continue; }
                 if (tok[i].rfind("flags=", 0) == 0) {
                     c.flags = uint8_t(std::strtoul(tok[i].c_str() + 6, nullptr, 0));
                     continue;
@@ -259,8 +263,14 @@ inline bool parse_manifest(const std::string& path, Manifest* m, std::string* er
                 const uint32_t v = uint32_t(std::strtoul(tok[i].c_str(), nullptr, 0));
                 c.args.push_back(v);
             }
-            const size_t want = (c.op == 0x10) ? 4 : (c.op == 0x11) ? 7 : (c.op == 0x13) ? 2
-                              : (c.op == 0x14) ? 0 : (c.op == 0x12) ? 4 : c.args.size();
+            size_t want = c.args.size();
+            switch (c.op) {
+            case gpu::cfg::CMD_2D_FILL:
+            case gpu::cfg::CMD_2D_DRAW:    want = 4; break;
+            case gpu::cfg::CMD_2D_BLIT:    want = 7; break;
+            case gpu::cfg::CMD_2D_SET_REG: want = 2; break;
+            case gpu::cfg::CMD_2D_FLUSH:   want = 0; break;
+            }
             if (c.args.size() != want)
                 return fail("2D 操作码 0x" + std::to_string(c.op) + " 需要 " + std::to_string(want) +
                             " 个参数, 实际 " + std::to_string(c.args.size()));

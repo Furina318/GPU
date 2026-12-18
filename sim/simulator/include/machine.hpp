@@ -20,31 +20,50 @@ class CommandProcessor;
 // CMDS.md §8.2 的 SM 错误码(0..15 为文档取值;>=16 是模拟器补充, 不占文档的保留值)
 enum class SmErr : uint32_t {
     // 与 CMDS §8.2、RTL defines.vh 的 SMERR_* 保持一致。
-    NONE = 0, ILLEGAL_INSTR = 1, SIMT_OVF = 2, BAD_ALIGN = 3,
-    BAR_DIVERGENT = 4, ERR_NO_RECOV = 5,
-    MMIO_ACCESS = 6,        // 内核访问 MMIO 窗口: MMIO 属于 CP/host(CMDS §7), 内核碰它必是算错的地址
-    NO_MEM_REGION = 7,      // 访问了任何已知内存区之外的地址(CMDS §7.2 的映射总表)
-    BUS_ERROR = 9,          // RTL 的全局访存 AXI 读写响应错误
-    INTERNAL = 8,           // 模拟器自身的一致性检查失败(出现即为模拟器 bug)
+    NONE = gpu::cfg::SMERR_NONE,
+    ILLEGAL_INSTR = gpu::cfg::SMERR_ILLEGAL_INSTR,
+    SIMT_OVF = gpu::cfg::SMERR_SIMT_OVF,
+    BAD_ALIGN = gpu::cfg::SMERR_BAD_ALIGN,
+    BAR_DIVERGENT = gpu::cfg::SMERR_BAR_DIVERGENT,
+    ERR_NO_RECOV = gpu::cfg::SMERR_NO_RECOV,
+    MMIO_ACCESS = gpu::cfg::SMERR_MMIO_ACCESS,        // 内核访问 MMIO 窗口: MMIO 属于 CP/host(CMDS §7), 内核碰它必是算错的地址
+    NO_MEM_REGION = gpu::cfg::SMERR_NO_MEM_REGION,      // 访问了任何已知内存区之外的地址(CMDS §7.2 的映射总表)
+    BUS_ERROR = gpu::cfg::SMERR_BUS,          // RTL 的全局访存 AXI 读写响应错误
+    INTERNAL = gpu::cfg::SMERR_INTERNAL,           // 模拟器自身的一致性检查失败(出现即为模拟器 bug)
 };
 const char* sm_err_name(SmErr e);
 
 // MMIO 偏移(CMDS.md §7)
-enum : uint32_t {
-    MMIO_CP_STATUS = 0x00, MMIO_CP_ERROR = 0x04, MMIO_CMD_HEAD = 0x08, MMIO_CMD_TAIL = 0x0C,
-    MMIO_DOORBELL = 0x10,  MMIO_IRQ_STATUS = 0x14, MMIO_IRQ_ENABLE = 0x18,
-    MMIO_SM_DONE = 0x1C,   MMIO_SM0_ERROR = 0x20, MMIO_SM1_ERROR = 0x24,
-    MMIO_SEM_BASE = 0x28,  MMIO_CMD_QUEUE_BASE = 0x2C, MMIO_CMD_QUEUE_SIZE = 0x30,
-    MMIO_CONST_BASE = 0x34, MMIO_FB_BASE = 0x38, MMIO_DDR_BASE = 0x3C,
-    MMIO_CP_RESET = 0x40,  MMIO_TIMEOUT_CYCLES = 0x44, MMIO_SM_KERNEL_MASK = 0x48,
-    MMIO_SM0_FAULT_PC = 0x4C, MMIO_SM1_FAULT_PC = 0x50,
-    MMIO_GEMM_STATUS = 0x60,  MMIO_GEMM_ERROR = 0x64, 
-    MMIO_2D_STATUS = 0x68, MMIO_2D_ERROR = 0x6c,
-    MMIO_3D_STATUS = 0x70, MMIO_3D_ERROR = 0x74,   // 3D 引擎(GFX.md §10.7)
-};
+using gpu::cfg::MMIO_CP_STATUS;
+using gpu::cfg::MMIO_CP_ERROR;
+using gpu::cfg::MMIO_CMD_HEAD;
+using gpu::cfg::MMIO_CMD_TAIL;
+using gpu::cfg::MMIO_DOORBELL;
+using gpu::cfg::MMIO_IRQ_STATUS;
+using gpu::cfg::MMIO_IRQ_ENABLE;
+using gpu::cfg::MMIO_SM_DONE;
+using gpu::cfg::MMIO_SM0_ERROR;
+using gpu::cfg::MMIO_SM1_ERROR;
+using gpu::cfg::MMIO_SEM_BASE;
+using gpu::cfg::MMIO_CMD_QUEUE_BASE;
+using gpu::cfg::MMIO_CMD_QUEUE_SIZE;
+using gpu::cfg::MMIO_CONST_BASE;
+using gpu::cfg::MMIO_FB_BASE;
+using gpu::cfg::MMIO_DDR_BASE;
+using gpu::cfg::MMIO_CP_RESET;
+using gpu::cfg::MMIO_TIMEOUT_CYCLES;
+using gpu::cfg::MMIO_SM_KERNEL_MASK;
+using gpu::cfg::MMIO_SM0_FAULT_PC;
+using gpu::cfg::MMIO_SM1_FAULT_PC;
+using gpu::cfg::MMIO_GEMM_STATUS;
+using gpu::cfg::MMIO_GEMM_ERROR;
+using gpu::cfg::MMIO_2D_STATUS;
+using gpu::cfg::MMIO_2D_ERROR;
+using gpu::cfg::MMIO_3D_STATUS;
+using gpu::cfg::MMIO_3D_ERROR;
 
 struct SmState {
-    bool     alive[WARPS_PER_SM] = {false, false, false, false};
+    bool     alive[WARPS_PER_SM] = {};
     int      resident   = 0;        // 本 kernel 在该 SM 常驻的 warp 数(barrier 判据)
     int      arrived    = 0;        // barrier 已到达计数
     uint32_t generation = 0;
@@ -89,8 +108,8 @@ struct RunStats {
 // 在这里假设并在启动时打印 —— 这样"实测周期数"的前提是显式的, 不会变成没人信的文档。
 struct CycleModel {
     uint32_t issue_per_sm     = 1;    // 每 SM 每周期发射的指令数(§8.1)
-    uint32_t div_cost         = 8;    // div/divu/rem/remu 占用周期(文档只说"多周期")
-    bool     shared_conflicts = true; // ld.s/st.s 同 bank 异地址按 +1 拍/额外地址串行化
+    uint32_t div_cost         = CONFIG_SIM_DIV_COST;    // div/divu/rem/remu 占用周期(文档只说"多周期")
+    bool     shared_conflicts = DEFAULT_SHARED_CONFLICTS; // ld.s/st.s 同 bank 异地址按 +1 拍/额外地址串行化
 };
 
 struct StopReason {
@@ -168,10 +187,11 @@ public:
     void     mmio_write(uint32_t off, uint32_t v, bool from_cmd = false);
 
     // ── 访存(exec.cpp 用): 处理 MMIO 路由 + 已知内存区检查 ──
+    const char* region_name(uint32_t addr) const; // nullptr = 不在任何已知区
     bool load_word(int smid, uint32_t addr, uint32_t& out, SmErr* e);
     bool store_word(int smid, uint32_t addr, uint32_t v, SmErr* e);
 
-    bool     strict_mem = false;    // true: 越出已知内存区即报错; false: 只警告一次(驱动可分配缓冲)
+    bool     strict_mem = DEFAULT_STRICT_MEM;    // true: 越出已知内存区即报错; false: 只警告一次(驱动可分配缓冲)
     uint32_t fb_base = FB_BASE;
     uint32_t fb_size = 8u * 1024 * 1024;
 
@@ -184,10 +204,9 @@ private:
     bool execute_one(Warp& w, const DecodedInst& d, uint32_t& next_pc, uint32_t& extra);
     uint32_t advance_pc(Warp& w, uint32_t next_pc);
     void     count_inst(const DecodedInst& d);
-    const char* region_name(uint32_t addr) const; // nullptr = 不在任何已知区
 
     CommandProcessor* cp_ = nullptr;
-    int      next_slot_[NUM_SM] = {0, 0};
+    int      next_slot_[NUM_SM] = {};
     uint32_t busy_[MAX_WARPS] = {};               // 多周期指令剩余占用拍数
     bool     launched_ = false;
     uint32_t num_warps_ = 0, kernel_pc_ = 0, launch_flags_ = 0;

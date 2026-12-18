@@ -19,7 +19,7 @@
 module shared_mem #(
     parameter int SIZE_BYTES = `SHARED_MEM_SIZE,
     parameter int LANES      = `WARP_SIZE,
-    parameter int BANKS      = 8
+    parameter int BANKS      = `SHARED_BANKS
 ) (
     input  wire                    clk            ,
     input  wire                    rst            ,

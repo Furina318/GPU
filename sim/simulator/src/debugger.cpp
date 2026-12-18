@@ -286,20 +286,9 @@ void Debugger::cmd_mem(const std::string& line, bool shared) {
     for (int i = 0; i < n; ++i) {
         const uint32_t a = addr + uint32_t(i) * 4;
         uint32_t v = shared ? m_.mem.ld_shared(0, a) : m_.mem.ld_global(a);
-        const char* region = nullptr;
-        if (!shared) {
-            if (a < MMIO_END) region = "MMIO";
-            else {
-                uint32_t qb = cp_.queue_base(), qs = cp_.queue_size();
-                if (a >= qb && a - qb < qs) region = "命令队列";
-                else if (a >= CONST_BASE && a - CONST_BASE < CONST_SIZE) region = "常量区";
-                else if (a >= KERNEL_IMG_BASE && a - KERNEL_IMG_BASE < 0x7000) region = "内核镜像区";
-                else if (a >= m_.fb_base && a - m_.fb_base < m_.fb_size) region = "帧缓冲";
-                else if (a >= DDR_BASE) region = "DDR";
-            }
-        }
+        const char* region = shared ? nullptr : m_.region_name(a);
         std::printf("  %s0x%08x = 0x%08x  %11u  %s%s\n", shared ? "shared:" : "", a, v, v,
-                    region ? region : "", shared && a >= uint32_t(SHARED_SIZE) ? "  ← 超出 16KB!" : "");
+                    region ? region : "", shared && a >= uint32_t(SHARED_SIZE) ? "  ← 超出共享存储范围" : "");
     }
     if (shared) std::printf("  (仅显示 SM0 的共享内存; 每个 SM 的共享内存是私有的, ISA §3.2)\n");
 }
@@ -385,18 +374,8 @@ void Debugger::cmd_stat() {
 }
 
 void Debugger::cmd_mmio() {
-    static const struct { uint32_t off; const char* name; const char* attr; } tab[] = {
-        {0x00, "CP_STATUS", "R"},        {0x04, "CP_ERROR", "R/W"},      {0x08, "CMD_HEAD", "R"},
-        {0x0C, "CMD_TAIL", "R/W"},       {0x10, "DOORBELL", "W"},        {0x14, "IRQ_STATUS", "R/W"},
-        {0x18, "IRQ_ENABLE", "R/W"},     {0x1C, "SM_DONE", "R"},         {0x20, "SM0_ERROR", "R/W"},
-        {0x24, "SM1_ERROR", "R/W"},      {0x28, "SEM_BASE", "R/W"},      {0x2C, "CMD_QUEUE_BASE", "R/W"},
-        {0x30, "CMD_QUEUE_SIZE", "R/W"}, {0x34, "CONST_BASE", "R"},      {0x38, "FB_BASE", "R/W"},
-        {0x3C, "DDR_BASE", "R"},         {0x40, "CP_RESET", "W"},        {0x44, "TIMEOUT_CYCLES", "R/W"},
-        {0x48, "SM_KERNEL_MASK", "R"},   {0x4C, "SM0_FAULT_PC", "R"},    {0x50, "SM1_FAULT_PC", "R"},
-        {0x60, "GEMM_STATUS", "R"},      {0x64, "GEMM_ERROR", "R/W"},
-    };
-    std::printf("MMIO(CMDS §7, 基址 0x0000_0000):\n");
-    for (const auto& e : tab)
+    std::printf("MMIO(CMDS §7, 基址 0x%08x)\n", MMIO_BASE);
+    for (const auto& e : gpu::cfg::registers)
         std::printf("  0x%02x  %-16s %-4s = 0x%08x\n", e.off, e.name, e.attr, m_.mmio_read(e.off));
 }
 

@@ -40,7 +40,12 @@ DEMO_BINS := $(addprefix $(BUILD)/,$(DEMOS))
 
 all: $(BUILD)/simulator $(DEMO_BINS)
 
+ROOT := $(abspath ../..)
+include $(ROOT)/sw/gpu_config.mk
+include config.mk
+
 help:
+	@echo "make config / defconfig / olddefconfig / check-config     模拟器选项 / 默认值 / 补齐新选项 / 接口检查"
 	@echo "make run [KERNEL=clear|gouraud|abs|anim|matmul] [ARGS=...]  汇编并运行内核"
 	@echo "make run ARGS=\"--image clear --warps 8\"                     同一套命令行(与 sim/run-sim 一致)"
 	@echo "make run ARGS=\"--manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta\" 跑 2D 引擎清单用例"
@@ -115,6 +120,7 @@ check-cli: $(BUILD)/simulator $(IMAGES)
 
 ## make test → 回归测试: 文档一致性 + ISA 表三方对照 + ISA §2.6 错误路径 + 运行模式 + 动画 demo
 test: $(BUILD)/simulator $(BUILD)/anim $(IMAGES)
+	$(MAKE) check-config
 	python3 tests/doc_consistency_check.py
 	python3 tests/isa_ref_check.py
 	python3 tests/stack_model_check.py
@@ -128,11 +134,11 @@ SG_BINS := $(patsubst ../../sw/sg/%.sg,$(BUILD)/sg/%.bin,$(SG_SRCS))
 
 sg: $(SG_BINS)
 
-$(BUILD)/sg/%.bin: ../../sw/sg/%.sg ../../sw/compiler.py | $(BUILD)
+$(BUILD)/sg/%.bin: ../../sw/sg/%.sg ../../sw/compiler.py $(ASM) $(GPU_DEFINES) $(GPU_GENERATOR) | $(BUILD)
 	@mkdir -p $(BUILD)/sg
 	python3 ../../sw/compiler.py $< --image $@
 
-$(BUILD)/%.bin: ../../sw/kernels/%.S $(ASM) | $(BUILD)
+$(BUILD)/%.bin: ../../sw/kernels/%.S $(ASM) $(GPU_DEFINES) $(GPU_GENERATOR) | $(BUILD)
 	python3 $(ASM) $< --format image -o $@
 
 $(BUILD)/libsimu.a: $(LIB_OBJS)
@@ -143,13 +149,13 @@ $(BUILD)/simulator: $(OBJDIR)/src/main.o $(BUILD)/libsimu.a
 
 # 通用 demo 规则: sw/demo/<name>.cpp → build/<name>(链接 libsimu.a)。
 # 目标文件单独成规则, 这样 demo.hpp / 驱动头文件改动也会触发重编(.d 依赖才生效)。
-$(OBJDIR)/demo_%.o: ../../sw/demo/%.cpp | $(OBJDIR)
+$(OBJDIR)/demo_%.o: ../../sw/demo/%.cpp $(GPU_HEADER) $(CONFIG_HEADER) | $(OBJDIR)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(BUILD)/%: $(OBJDIR)/demo_%.o $(BUILD)/libsimu.a
 	$(CXX) $^ -o $@ $(LDLIBS)
 
-$(OBJDIR)/%.o: %.cpp
+$(OBJDIR)/%.o: %.cpp $(GPU_HEADER) $(CONFIG_HEADER)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 

@@ -7,7 +7,10 @@ MMIO、信号量)真正**跑起来**的 C++17 程序。它有两个用途:
 2. **RTL 的对照物**: 分层回归金字塔里的"模块级 golden model" —— 同一份内核镜像,
    RTL 与这里的**逐元素**(而不是只看第 0 行)结果必须一致。
 
+硬件参数与 MMIO 由 `hw/rtl/defines.vh` 导出。软件选项使用 Linux Kconfig 的 `conf`，首次构建自动采用默认值。详见[配置指南](../../docs/CONFIG.md)。
+
 ```
+make config               # 可选，设置除法延迟、共享存储冲突计时、严格访存检查
 make            # 编译 build/simulator(命令行前端) + demo
 make run ARGS="--image clear"                # 汇编 clear.S 并运行(与 run-sim 同一套命令行)
 make run ARGS="--image matmul --log m.log"

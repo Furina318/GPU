@@ -1,0 +1,16 @@
+`verilator_config
+// Read-only probes for the software monitor. Keep them even with TRACE=off.
+public_flat_rd -module "gpu_system" -var "fabric_rst"
+public_flat_rd -module "gpu_system" -var "cp_twod_status"
+public_flat_rd -module "gpu_system" -var "sm_core_busy"
+public_flat_rd -module "gpu_system" -var "a_*valid"
+public_flat_rd -module "gpu_system" -var "a_*ready"
+public_flat_rd -module "gpu_system" -var "a_wstrb"
+public_flat_rd -module "gpu_system" -var "d_*valid"
+public_flat_rd -module "gpu_system" -var "d_*ready"
+public_flat_rd -module "gpu_system" -var "d_wstrb"
+public_flat_rd -module "core" -var "warp_run"
+public_flat_rd -module "core" -var "warp_bar"
+public_flat_rd -module "core" -var "imem_share"
+public_flat_rd -module "core" -var "f_req"
+public_flat_rd -module "core" -var "f_ready"

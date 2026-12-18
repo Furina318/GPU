@@ -95,7 +95,7 @@ public:
     {
         if (nop_words < 2) return;
         poke(at, (nop_words << 16) | uint32_t(cmd::kOpNop));
-        poke(at + 4, 0xFFFF'FFFFu);                     // signal_id / wait_id = 无
+        poke(at + 4, (uint32_t(cmd::SEM_NONE) << 16) | cmd::SEM_NONE);  // signal_id / wait_id = 无
         for (uint32_t i = 2; i < nop_words; ++i) poke(at + i * 4u, 0u);
     }
 

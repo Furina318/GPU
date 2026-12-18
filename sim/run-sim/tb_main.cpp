@@ -9,6 +9,7 @@
 
 #include "Vgpu_system.h"
 #include "verilated.h"
+#include "perf_monitor.h"
 
 #include "driver/cmd_builder.h"   
 #include "driver/cp_port.h"        
@@ -33,6 +34,7 @@
 #include <sys/stat.h>
 #include <string>
 #include <map>
+#include <memory>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -48,10 +50,13 @@
 #include <verilated_vcd_c.h>
 #endif
 
+#include "generated/gpu_config.h"
+
 namespace kernels = gpu::kernels;
 namespace verify  = gpu::verify;
 
 static Vgpu_system* top;
+static std::unique_ptr<perf::Monitor> monitor;
 static uint64_t cyc = 0;
 static bool trace_on = false;          // --trace: 打印 CP 状态变化
 // 波形: --fst/--vcd 打开后在 tick() 里逐拍 dump(需要建模型时带 --trace-fst/--trace)
@@ -64,10 +69,7 @@ static VerilatedVcdC* tfp_vcd = nullptr;
 static uint64_t sim_ps = 0;            // 波形时间轴, 单位 ps(模型 timescale 是 1ps; 半周期 5ns = 5000ps)
 
 static unsigned last_busy = 0;   // trace 用:上一次打印时的总线计数
-static constexpr uint32_t LANES_PER_WARP = 8;     
-static constexpr uint32_t IMG_BASE = 0x0200'1000;
-static constexpr uint32_t CONST_BASE = 0x0200'0000;
-static constexpr uint32_t SEM_BASE = 0x0300'0000;
+static constexpr uint32_t LANES_PER_WARP = gpu::cfg::WARP_SIZE;
 
 // ---------------------------------------------------------------------------
 //  时钟 / 复位
@@ -77,6 +79,7 @@ static void tick(int n = 1)
     for (int i = 0; i < n; i++) {
         top->clk = 0;
         top->eval();
+        if (monitor) monitor->sample(*top);
         sim_ps += 5000;
 #if defined(RUNSIM_FST)
         if (tfp_fst) tfp_fst->dump(sim_ps);
@@ -133,8 +136,7 @@ static void ram_write(uint32_t addr, uint32_t data)
     top->ram_addr = addr;
     top->ram_wdata = data;
     tick(1);
-    top->ram_we = 0;
-    tick(1);
+    top->ram_we = 0;  // 旁路端口每个上升沿可写一个字，连续写无需插入空拍。
 }
 
 static uint32_t ram_read(uint32_t addr)
@@ -209,9 +211,9 @@ static int wait_idle(uint64_t max_cycles)
     uint64_t t0 = cyc;
     while (cyc - t0 < max_cycles) {
         uint32_t st = 0;
-        if (!axil_read(0x00, &st)) return -1;
-        if (st & 4) return 1;                        // ERROR
-        if (st & 1) return 0;                        // IDLE
+        if (!axil_read(gpu::cfg::MMIO_CP_STATUS, &st)) return -1;
+        if (st & gpu::driver::kStatusError) return 1;                        // ERROR
+        if (st & gpu::driver::kStatusIdle) return 0;                        // IDLE
         tick(4);
     }
     return -2;
@@ -225,26 +227,26 @@ static int flush_and_wait(gpu::api::Gpu& gpu, uint64_t max_cycles, const char* w
     if (r == 0) return 0;
 
     uint32_t e = 0, sm0 = 0, sm1 = 0, fpc = 0, hd = 0, tl = 0, st = 0;
-    axil_read(0x04, &e);
-    axil_read(0x20, &sm0);
-    axil_read(0x24, &sm1);
+    axil_read(gpu::cfg::MMIO_CP_ERROR, &e);
+    axil_read(gpu::cfg::MMIO_SM0_ERROR, &sm0);
+    axil_read(gpu::cfg::MMIO_SM1_ERROR, &sm1);
     // Select the faulting SM. If both stopped, report both PCs.
-    axil_read(sm1 && !sm0 ? 0x50 : 0x4C, &fpc);
-    axil_read(0x08, &hd);
-    axil_read(0x0C, &tl);
-    axil_read(0x00, &st);
+    axil_read(sm1 && !sm0 ? gpu::cfg::MMIO_SM1_FAULT_PC : gpu::cfg::MMIO_SM0_FAULT_PC, &fpc);
+    axil_read(gpu::cfg::MMIO_CMD_HEAD, &hd);
+    axil_read(gpu::cfg::MMIO_CMD_TAIL, &tl);
+    axil_read(gpu::cfg::MMIO_CP_STATUS, &st);
     std::fprintf(stderr, "%s 失败: r=%d CP_ERROR=%u SM0=%u SM1=%u FAULT_PC=0x%x\n",
                  what, r, e, sm0, sm1, fpc);
     if (sm0 && sm1) {
         uint32_t pc1 = 0;
-        axil_read(0x50, &pc1);
+        axil_read(gpu::cfg::MMIO_SM1_FAULT_PC, &pc1);
         std::fprintf(stderr, "  SM0_FAULT_PC=0x%x SM1_FAULT_PC=0x%x\n", fpc, pc1);
     }
-    if (e == 2)
+    if (e == gpu::cfg::CPERR_LAUNCH_REJECT)
         std::fprintf(stderr,
-            "  CP_ERROR=2 = LAUNCH_REJECT。带屏障、跨 warp 共享数据或要求单 SM 的内核最多启动 4 个 warp。\n");
-    else if (e == 4)
-        std::fprintf(stderr, "  CP_ERROR=4 = TIMEOUT。请检查依赖、屏障和超时设置。\n");
+            "  LAUNCH_REJECT。带屏障、跨 warp 共享数据或要求单 SM 的内核最多启动 %d 个 warp。\n", gpu::cfg::WARPS_PER_SM);
+    else if (e == gpu::cfg::CPERR_TIMEOUT)
+        std::fprintf(stderr, "  TIMEOUT。请检查依赖、屏障和超时设置。\n");
     std::fprintf(stderr, "  CP_STATUS=0x%x CMD_HEAD=0x%x CMD_TAIL=0x%x\n", st, hd, tl);
     std::fprintf(stderr, "  done 信号: sm0_done=%u sm1_done=%u  mem_ctl=%04x\n",
                  unsigned(top->sm0_done), unsigned(top->sm1_done),
@@ -253,20 +255,20 @@ static int flush_and_wait(gpu::api::Gpu& gpu, uint64_t max_cycles, const char* w
                  unsigned(top->sm0_error), unsigned(top->sm1_error),
                  unsigned(top->ctr_lines), unsigned(top->ctr_ar), unsigned(top->ctr_aw));
     std::fprintf(stderr, "  FB: %08x %08x %08x %08x / RAM0: %08x %08x\n",
-                 ram_read(0x1000'0000), ram_read(0x1000'0004),
-                 ram_read(0x1000'0008), ram_read(0x1000'000c),
+                 ram_read(gpu::cfg::FB_BASE), ram_read(gpu::cfg::FB_BASE + 0x4u),
+                 ram_read(gpu::cfg::FB_BASE + 0x8u), ram_read(gpu::cfg::FB_BASE + 0xcu),
                  ram_read(0x0000'0000), ram_read(0x0000'0004));
     if (e == 0 && r != 0)
         std::fprintf(stderr, "  (等待预算耗尽, 等效 CP TIMEOUT: 内核没在 --max-cycles 内跑完)\n");
     std::fprintf(stderr, "  CONST: %08x %08x %08x %08x\n",
-                 ram_read(0x0200'0000), ram_read(0x0200'0004),
-                 ram_read(0x0200'0008), ram_read(0x0200'000c));
+                 ram_read(gpu::cfg::CONST_BASE), ram_read(gpu::cfg::CONST_BASE + 0x4u),
+                 ram_read(gpu::cfg::CONST_BASE + 0x8u), ram_read(gpu::cfg::CONST_BASE + 0xcu));
     for (uint32_t o = 0; o < 0x100; o += 16) {
         std::fprintf(stderr, "  Q[0x%03x] %08x %08x %08x %08x\n", o,
-                     ram_read(0x0100'0000 + o + 0), ram_read(0x0100'0000 + o + 4),
-                     ram_read(0x0100'0000 + o + 8), ram_read(0x0100'0000 + o + 12));
+                     ram_read(gpu::cfg::CMD_QUEUE_BASE + o + 0), ram_read(gpu::cfg::CMD_QUEUE_BASE + o + 4),
+                     ram_read(gpu::cfg::CMD_QUEUE_BASE + o + 8), ram_read(gpu::cfg::CMD_QUEUE_BASE + o + 12));
     }
-    return (e == 7 || e == 8) ? 2 : 1;  // SM_FAULT / ENGINE_FAULT
+    return (e == gpu::cfg::CPERR_SM_FAULT || e == gpu::cfg::CPERR_ENGINE_FAULT) ? 2 : 1;  // SM_FAULT / ENGINE_FAULT
 }
 
 static std::vector<uint32_t> parse_list(const char* s)
@@ -507,7 +509,19 @@ static void usage(const char* prog)
 struct RtlManifestBackend final : fe::Backend {
     RtlPort&        port;
     gpu::api::Gpu&  gpu;
-    RtlManifestBackend(RtlPort& p, gpu::api::Gpu& g) : port(p), gpu(g) {}
+    uint64_t budget;
+    RtlManifestBackend(RtlPort& p, gpu::api::Gpu& g, uint64_t max_cycles)
+        : port(p), gpu(g), budget(max_cycles) {}
+
+    // 环里至少要留一行，避免 tail 绕回 head 时把满环当作空环。
+    bool reserve_lines(size_t lines, std::string* err)
+    {
+        if (gpu.tail() - gpu.base() + lines * gpu::cmd::QUEUE_PAD < gpu::cmd::QUEUE_SIZE)
+            return true;
+        if (!run(budget, err)) return false;
+        gpu.rewind();
+        return true;
+    }
     const char* name() const override { return "rtl"; }
     void begin() override { gpu.rewind(); }
     void poke(uint32_t a, uint32_t w) override { port.poke(a, w); }
@@ -516,12 +530,16 @@ struct RtlManifestBackend final : fe::Backend {
         if (v.has) port.mmio_write(gpu::driver::kRegFbBase, v.fb_base);
     }
     bool submit_2d(uint8_t op, const std::vector<uint32_t>& args, uint8_t flags, std::string* err) override {
+        if (!reserve_lines(1, err)) return false;
         if (!gpu.push(gpu::cmd::two_d(op, args, gpu::cmd::SEM_NONE, gpu::cmd::SEM_NONE, flags))) { *err = gpu.error(); return false; }
         return true;
     }
     bool kernel_image(const fe::KernelCall& k, const std::string& path, std::string* err) override
     {
-        if (!gpu.load_kernel(path, gpu::cmd::IMG_BASE, 0x3, 20'000'000)) {
+        // LOAD_KERNEL 和 LAUNCH 各一行。PARAMS 最长 4 字头 + 256 字数据。
+        constexpr size_t params_lines = ((4 + gpu::cfg::PARAMS_MAX_WORDS) * 4 + gpu::cmd::QUEUE_PAD - 1) / gpu::cmd::QUEUE_PAD;
+        if (!reserve_lines(2 + params_lines, err)) return false;
+        if (!gpu.enqueue_kernel(path)) {
             *err = gpu.error().empty() ? std::string("LOAD_KERNEL 失败") : gpu.error();
             return false;
         }
@@ -537,7 +555,7 @@ struct RtlManifestBackend final : fe::Backend {
         return true;
     }
     bool run(uint64_t max_cycles, std::string* err) override {
-        const int rc = gpu.flush_and_wait(max_cycles);
+        const int rc = ::flush_and_wait(gpu, max_cycles, "清单");
         if (rc) {
             *err = "flush_and_wait rc=" + std::to_string(rc);
             if (!gpu.error().empty()) *err += ": " + gpu.error();
@@ -548,7 +566,7 @@ struct RtlManifestBackend final : fe::Backend {
     uint64_t cycles() const override { return cyc; }
 };
 
-int main(int argc, char** argv)
+static int simulate(int argc, char** argv)
 {
     // 行缓冲: 万一仿真崩了, 已经打印的进度不会丢(输出到管道时默认是全缓冲)
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -569,7 +587,7 @@ int main(int argc, char** argv)
     std::vector<std::string> dump_specs;
     bool image_given = false, kernel_given = false;
     bool quiet = false, update_golden = false;
-    uint32_t warps = 4, disp_w = 0, disp_h = 0, box = 6, fb_base = 0x1000'0000;
+    uint32_t warps = 4, disp_w = 0, disp_h = 0, box = 6, fb_base = gpu::cfg::FB_BASE;
     uint32_t ascii_cols = 0, ascii_rows = 0;
     bool fb_base_given = false, w_given = false, h_given = false;
     int frames = -1, fps = 30, scale = 6;
@@ -578,6 +596,9 @@ int main(int argc, char** argv)
     std::map<uint32_t, uint32_t> params;   // 字节偏移 -> 值
 
     auto bad = [](const std::string& s) { std::fprintf(stderr, "%s\n", s.c_str()); return 1; };
+    if (p.has("no-perf") && (p.has("perf") || p.has("perf-log")))
+        return bad("--no-perf 不能和 --perf 或 --perf-log 同时用");
+    if (p.has("perf-log") && p.get("perf-log").empty()) return bad("--perf-log 需要非空路径");
     auto num = [](const std::string& s, uint64_t* v) { bool ok = false; *v = fe::parse_u64(s, &ok); return ok; };
     uint64_t v = 0;
 
@@ -600,7 +621,7 @@ int main(int argc, char** argv)
     update_golden = p.has("update-golden");
     quiet         = p.has("quiet");
     if (p.has("warps")) {
-        if (!num(p.get("warps"), &v) || v < 1 || v > 8) return bad("--warps 需要 1..8");
+        if (!num(p.get("warps"), &v) || v < 1 || v > gpu::cfg::MAX_WARPS) return bad("--warps 需要 1..8");
         warps = uint32_t(v);
     }
     if (p.has("w")) { if (!num(p.get("w"), &v) || !v) return bad("--w 需要正数"); disp_w = uint32_t(v); w_given = true; }
@@ -690,6 +711,10 @@ int main(int argc, char** argv)
 #endif
 
     reset();
+    const auto start_perf = [&](const char* kind, const std::string& name) {
+        if (!p.has("no-perf"))
+            monitor = std::make_unique<perf::Monitor>(*top, p.get("perf-log"), kind, name, quiet);
+    };
 
     // ---- 清单模式: 与 sim/simulator 跑同一份 .kmeta ----
     if (!manifest.empty()) {
@@ -701,11 +726,12 @@ int main(int argc, char** argv)
         }
         gpu::api::Gpu gpu(g_port);
         gpu.set_warps(warps);
-        RtlManifestBackend be(g_port, gpu);
+        RtlManifestBackend be(g_port, gpu, max_cycles);
         fe::RunOptions ro;
         ro.update_golden = update_golden;
         ro.quiet         = quiet;
         fe::RunResult res;
+        start_perf("manifest", mf.name);
         const int rc = fe::run_manifest(mf, be, ro, max_cycles, &res);
         if (!res.error.empty()) std::fprintf(stderr, "%s\n", res.error.c_str());
         if (!json_out.empty() && !fe::write_json(json_out, mf, "rtl", res))
@@ -726,9 +752,9 @@ int main(int argc, char** argv)
                 ok = b1 && b2;
                 if (p2 != std::string::npos) file = spec.substr(p2 + 1);
             }
-            if (!ok) { std::fprintf(stderr, "--dump 需要 A,L[,FILE]: %s\n", spec.c_str()); delete top; return 1; }
+            if (!ok) { std::fprintf(stderr, "--dump 需要 A,L[,FILE]: %s\n", spec.c_str()); return 1; }
             FILE* g = file.empty() ? stdout : std::fopen(file.c_str(), "wb");
-            if (!g) { std::fprintf(stderr, "写不了 %s\n", file.c_str()); delete top; return 1; }
+            if (!g) { std::fprintf(stderr, "写不了 %s\n", file.c_str()); return 1; }
             for (uint64_t i = 0; i < len; ++i) {
                 const uint32_t w = g_port.peek(uint32_t(addr + 4 * i));
                 if (file.empty()) std::printf("%08llx: %08x\n", (unsigned long long)(addr + 4 * i), w);
@@ -736,44 +762,22 @@ int main(int argc, char** argv)
             }
             if (!file.empty()) std::fclose(g);
         }
-        delete top;
         return rc;
     }
 
 
-    // ---- 1. 镜像进 DDR(场景模式没有镜像) ----
-    uint32_t entry = 0, img_flags = 0, img_bytes = 0;
-    std::vector<std::string> tried;
+    // ---- 1. 定位镜像，等输入准备好后只上传一次 ----
     if (scene.empty()) {
-        {
-            const std::string resolved = resolve_image(image, &tried);
-            if (resolved.empty()) {
-                std::fprintf(stderr, "找不到镜像 %s。试过:\n", image.c_str());
-                for (const std::string& t : tried) std::fprintf(stderr, "  %s\n", t.c_str());
-                std::fprintf(stderr, "先编内核镜像: cd sim/simulator && make images\n");
-                std::fprintf(stderr, "想在 RTL 上跑 2D 应用场景(gfx2d), 用: --scene gfx2d\n");
-                return 1;
-            }
-            image = resolved;
-        }
-        // 镜像落地 + 本地校验(魔数/entry/size/payload/CRC)交给 sw/driver/mem_loader.h;
-        // CP 的 LOAD_KERNEL 之后还会自己再校验一遍(CMDS §8)。
-        gpu::driver::ImageHeader img;
-        const gpu::driver::ImageError ie = gpu::driver::load_image(g_port, IMG_BASE, image, &img);
-        if (ie != gpu::driver::ImageError::kOk) {
-            std::fprintf(stderr, "镜像 %s 不合法: %s\n", image.c_str(), gpu::driver::image_error_name(ie));
-            if (image.size() < 5 || image.compare(image.size() - 4, 4, ".bin") != 0)
-                std::fprintf(stderr, "提示: %s 像是 demo 可执行文件而不是内核镜像;"
-                                     " 在 RTL 上跑 2D 场景请用 --scene gfx2d\n", image.c_str());
+        std::vector<std::string> tried;
+        const std::string resolved = resolve_image(image, &tried);
+        if (resolved.empty()) {
+            std::fprintf(stderr, "找不到镜像 %s。试过:\n", image.c_str());
+            for (const std::string& t : tried) std::fprintf(stderr, "  %s\n", t.c_str());
+            std::fprintf(stderr, "先编内核镜像: cd sim/simulator && make images\n");
+            std::fprintf(stderr, "想在 RTL 上跑 2D 应用场景(gfx2d), 用: --scene gfx2d\n");
             return 1;
         }
-        entry     = img.entry_off;
-    // 镜像头 word3 = 标志位(uses_barrier / uses_shared / global_write)。LAUNCH 的 flags 必须
-    // 与之一致(CMDS §5 交叉核对, 不匹配 CP 就报 CMD_ERROR), 所以驱动要把镜像的标志传下去。
-        img_flags = img.flags;
-        img_bytes = img.size_bytes;
-        std::printf("镜像 %s: %u 字节, entry=0x%x, flags=0x%x, warp=%u\n",
-                    image.c_str(), img.size_bytes, entry, img_flags, warps);
+        image = resolved;
     }
 
     // ---- 2. 画面尺寸与默认视口 ----
@@ -824,20 +828,29 @@ int main(int argc, char** argv)
     }
     // 显式覆盖: --param 按字节偏移, --params 的旧写法按字下标依次给值(解析时已折算成偏移)
     for (const auto& kv : params) vctx.params[kv.first] = kv.second;
-    // ---- 4. 命令环: LOAD_KERNEL 先跑完, 之后的每一帧再追加 PARAMS/LAUNCH/WAIT ----
+    // ---- 4. 命令环: LOAD_KERNEL 先跑完, 之后的每一帧再追加 PARAMS/LAUNCH ----
     gpu::api::Gpu gpu(g_port);
     const std::vector<uint32_t> sprite = scene.empty() ? std::vector<uint32_t>{}
                                                        : gfx2d_scene::make_sprite();
     if (scene.empty()) {
+        // If loading times out, retain the partial load instead of losing the report.
+        start_perf("load", fe::base_name(image));
         const uint64_t cyc_load0 = cyc;
-        if (!gpu.load_kernel(image, IMG_BASE, 0x3, max_cycles)) {
-            std::fprintf(stderr, "LOAD_KERNEL 失败: %s\n", gpu.error().c_str());
+        if (!gpu.enqueue_kernel(image)) {
+            std::fprintf(stderr, "镜像 %s 不合法: %s\n", image.c_str(), gpu.error().c_str());
+            return 1;
+        }
+        const auto& img = gpu.image();
+        std::printf("镜像 %s: %u 字节, entry=0x%x, flags=0x%x, warp=%u\n",
+                    image.c_str(), img.size_bytes, img.entry_off, img.flags, warps);
+        if (gpu.flush_and_wait(max_cycles)) {
+            std::fprintf(stderr, "LOAD_KERNEL 失败: rc=%d\n", gpu.last_rc());
             gpu.dump(stderr);
             return 1;
         }
         std::printf("LOAD_KERNEL 完成: %llu 周期(%u 字, %.2f 拍/字)\n",
-                    (unsigned long long)(cyc - cyc_load0), img_bytes / 4,
-                    double(cyc - cyc_load0) / double(img_bytes / 4));
+                    (unsigned long long)(cyc - cyc_load0), img.size_bytes / 4,
+                    double(cyc - cyc_load0) / double(img.size_bytes / 4));
     } else {
         // 场景模式: 精灵位图进全局内存, 设帧缓冲基址, 之后每帧只提交 2D 命令
         g_port.mmio_write(gpu::driver::kRegFbBase, fb_base);
@@ -866,8 +879,10 @@ int main(int argc, char** argv)
                     frames == 0 ? "0 = 一直跑" : std::to_string(frames).c_str(),
                     verify ? "开" : "关");
 
-    // ---- 5. 逐帧: PARAMS(可选) → LAUNCH → WAIT → 读回 → 校验 → 显示 ----
+    // ---- 5. 逐帧: PARAMS(可选) → LAUNCH → 等 CP IDLE → 读回 → 校验 → 显示 ----
     // Snapshot after LOAD_KERNEL to keep setup out of the frame window.
+    if (scene.empty()) start_perf("kernel", fe::base_name(image));
+    else start_perf("scene", scene);
     const uint64_t c0 = cyc;
     const uint32_t a_rd0 = top->ctr_a_rd_bytes, a_wr0 = top->ctr_a_wr_bytes;
     const uint32_t b_rd0 = top->ctr_b_rd_bytes, b_wr0 = top->ctr_b_wr_bytes;
@@ -893,8 +908,11 @@ int main(int argc, char** argv)
         // 每帧都把环回卷到基址再写: 否则环绕满后 CP 会重放上一轮的旧命令
         gpu.rewind();
         if (scene.empty()) {
-            gpu.launch(P, /*signal_id=*/0, /*wait_id=*/gpu::cmd::SEM_NONE, warps, img_flags);
-            gpu.wait_sem(SEM_BASE, frame + 1);
+            // 同步 LAUNCH 在更新 SEM[0] 后才完成。下面的 CP IDLE 已覆盖队尾 WAIT。
+            if (!gpu.launch(P, /*signal_id=*/0, gpu::cmd::SEM_NONE, warps)) {
+                std::fprintf(stderr, "提交内核失败: %s\n", gpu.error().c_str());
+                return 1;
+            }
         } else {
             const gfx2d_scene::Scene sc = gfx2d_scene::Scene::for_size(int(disp_w), int(disp_h));
             for (const gfx2d_scene::Cmd& c : gfx2d_scene::frame_cmds(sc, frame, fb_base))
@@ -908,7 +926,7 @@ int main(int argc, char** argv)
             return rc;
         {
             uint32_t cp_err = 0;
-            axil_read(0x04, &cp_err);
+            axil_read(gpu::cfg::MMIO_CP_ERROR, &cp_err);
             if (cp_err) {
                 std::fprintf(stderr, "CP 错误: CP_ERROR=%u(帧 %u), 见上面的周期/寄存器诊断\n", cp_err, frame);
                 return (cp_err == 7 || cp_err == 8) ? 2 : 1;  // SM_FAULT / ENGINE_FAULT
@@ -917,6 +935,7 @@ int main(int argc, char** argv)
 
         for (uint32_t i = 0; i < disp_w * disp_h; ++i) fb[i] = ram_read(fb_base + 4 * i);
         ++n_frames;
+        if (monitor) monitor->frames = n_frames;
 
         // 校验: 参考模型同样来自 sw/verify 的用例表(没有用例的内核只跑不校验)
         if (!scene.empty()) {
@@ -1052,7 +1071,6 @@ int main(int argc, char** argv)
     if (tfp_vcd) { tfp_vcd->close(); std::printf("波形已写入 %s\n", vcd_path.c_str()); }
 #endif
 
-    delete top;
     if (bad_frames) {
         std::fprintf(stderr, "校验失败: %u/%u 帧与参考模型不符(首个坏像素 %u)\n",
                      bad_frames, n_frames, bad_first);
@@ -1060,4 +1078,12 @@ int main(int argc, char** argv)
     }
     if (verify) std::printf("校验通过\n");
     return 0;
+}
+
+int main(int argc, char** argv)
+{
+    const int rc = simulate(argc, argv);
+    if (monitor) monitor->finish(*top, cyc, rc, argc, argv);
+    delete top;
+    return rc;
 }

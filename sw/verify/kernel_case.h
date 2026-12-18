@@ -19,6 +19,8 @@
 // 约定: header-only, C++17, 只依赖 <cstdint>/<cstring>/<cstdarg>/<string>/<map>/<cmath>。
 #pragma once
 
+#include "generated/gpu_config.h"
+
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -65,7 +67,7 @@ struct Ctx {
     Mem& mem;
     LogSink& log;
 
-    uint32_t fb_base = 0x1000'0000u;   // 帧缓冲基址(前端按 --fb-base / 内核预设填)
+    uint32_t fb_base = gpu::cfg::FB_BASE;   // 帧缓冲基址(前端按 --fb-base / 内核预设填)
     uint32_t fb_w = 0, fb_h = 0;       // 画面尺寸; 0 = 还没定, 由 Case::view 补
     uint32_t lanes = 0;                // 本配置的总 lane 数 = warps * 8
     uint32_t frame = 0;                // 第几帧(逐帧内核用)

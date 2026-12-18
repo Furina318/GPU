@@ -8,12 +8,14 @@
 // 前 warps*8 个元素会被写)。改公式前先看对应 .S 的指令序列, 否则尾位/边界会对不上。
 #pragma once
 
+#include "generated/gpu_config.h"
+
 #include "verify/kernel_case.h"
 
 namespace gpu::verify::builtin {
 
 constexpr uint32_t kMmN = 32;          // matmul 要求的方阵边长(与 matmul.S 一致)
-constexpr uint32_t kLanesPerWarp = 8;  // 驱动契约: 每 warp 8 lane(defines.vh: WARP_SIZE)
+constexpr uint32_t kLanesPerWarp = gpu::cfg::WARP_SIZE;  // 驱动契约: 每 warp 8 lane(defines.vh: WARP_SIZE)
 
 // 内核按下标 i 并行: 只有前 warps*8 个元素有人写, 所以校验也只该查这么多
 inline uint32_t active_count(uint32_t want, const Ctx& c) {
@@ -73,13 +75,13 @@ inline int verify_clear(Ctx& c) {
 //    输入顶点 {x=0.5i, y=0.25i, r=i, g=255-i, b=2i, a=255}, 每顶点 24 字节
 // ---------------------------------------------------------------------------
 inline void view_gouraud(Ctx& c) {
-    if (!c.fb_base_given) c.fb_base = c.p(4, 0x1000'1000u);   // 输出顶点数组当画面看
+    if (!c.fb_base_given) c.fb_base = c.p(4, gpu::cfg::FB_BASE + 0x1000u);   // 输出顶点数组当画面看
     if (c.fb_w == 0) c.fb_w = 6;                              // 6 个字 = 一个顶点
     if (c.fb_h == 0) c.fb_h = active_count(kMmN, c);
 }
 
 inline void init_gouraud(Ctx& c) {
-    const uint32_t in = c.p(0, 0x1000'0000u);
+    const uint32_t in = c.p(0, gpu::cfg::FB_BASE);
     for (uint32_t i = 0; i < kMmN; ++i) {
         const uint32_t v[6] = {fbits(float(i) * 0.5f), fbits(float(i) * 0.25f), fbits(float(i)),
                                fbits(float(255 - i)), fbits(float(i * 2)), fbits(255.0f)};
@@ -89,7 +91,7 @@ inline void init_gouraud(Ctx& c) {
 }
 
 inline int verify_gouraud(Ctx& c) {
-    const uint32_t in = c.p(0, 0x1000'0000u), out = c.p(4, 0x1000'1000u);
+    const uint32_t in = c.p(0, gpu::cfg::FB_BASE), out = c.p(4, gpu::cfg::FB_BASE + 0x1000u);
     const uint32_t N = active_count(c.p(8, kMmN), c);
     const float m00 = c.pf(12), m01 = c.pf(16), m10 = c.pf(20);
     const float m11 = c.pf(24), tx = c.pf(28), ty = c.pf(32);
@@ -125,7 +127,7 @@ inline int verify_gouraud(Ctx& c) {
 //  abs: 逐 lane 取绝对值。输入特意含 -0.0/+0.0/NaN 与正负交替 ⇒ 必然发散
 // ---------------------------------------------------------------------------
 inline void init_abs(Ctx& c) {
-    const uint32_t base = c.p(0, 0x1000'0000u);
+    const uint32_t base = c.p(0, gpu::cfg::FB_BASE);
     for (uint32_t i = 0; i < kMmN; ++i) {
         float x;
         if (i == 0)      x = -0.0f;
@@ -138,7 +140,7 @@ inline void init_abs(Ctx& c) {
 }
 
 inline int verify_abs(Ctx& c) {
-    const uint32_t base = c.p(0, 0x1000'0000u), N = active_count(c.p(4, kMmN), c);
+    const uint32_t base = c.p(0, gpu::cfg::FB_BASE), N = active_count(c.p(4, kMmN), c);
     uint32_t bad = 0, first = 0;
     for (uint32_t i = 0; i < N; ++i) {
         const float x = as_fp(c.r(base + i * 4));
@@ -235,13 +237,13 @@ inline int verify_anim(Ctx& c) {
 //  matmul: A(列主序) × B(行主序) ⇒ C(行主序), 输入是小整数 ⇒ 结果可按位比较
 // ---------------------------------------------------------------------------
 inline void view_matmul(Ctx& c) {
-    if (!c.fb_base_given) c.fb_base = c.p(8, 0x1000'2000u);   // C 当画面看
+    if (!c.fb_base_given) c.fb_base = c.p(8, gpu::cfg::FB_BASE + 0x2000u);   // C 当画面看
     if (c.fb_w == 0) c.fb_w = kMmN;
     if (c.fb_h == 0) c.fb_h = kMmN;
 }
 
 inline void init_matmul(Ctx& c) {
-    const uint32_t A = c.p(0, 0x1000'0000u), B = c.p(4, 0x1000'1000u);
+    const uint32_t A = c.p(0, gpu::cfg::FB_BASE), B = c.p(4, gpu::cfg::FB_BASE + 0x1000u);
     for (uint32_t kk = 0; kk < kMmN; ++kk) {
         for (uint32_t i = 0; i < kMmN; ++i) {      // A[k][i], 列主序 ⇒ 偏移 (k*M + i)
             const float a = float((i * 7 + kk * 3) % 5) - 2.0f;
@@ -257,7 +259,7 @@ inline void init_matmul(Ctx& c) {
 }
 
 inline int verify_matmul(Ctx& c) {
-    const uint32_t A = c.p(0, 0x1000'0000u), B = c.p(4, 0x1000'1000u), C = c.p(8, 0x1000'2000u);
+    const uint32_t A = c.p(0, gpu::cfg::FB_BASE), B = c.p(4, gpu::cfg::FB_BASE + 0x1000u), C = c.p(8, gpu::cfg::FB_BASE + 0x2000u);
     const uint32_t rows = active_count(kMmN, c);
     uint32_t bad = 0, first = 0;
     for (uint32_t i = 0; i < rows; ++i) {

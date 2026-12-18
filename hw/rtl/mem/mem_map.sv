@@ -33,10 +33,10 @@ module mem_map #(
         err_mmio      = 1'b0;
         err_no_region = 1'b0;
 
-        if (addr < 32'h0000_1000) begin                    // MMIO: 4KB 窗口
+        if (addr < `MMIO_END) begin                    // MMIO: 4KB 窗口
             region   = REG_MMIO;
             err_mmio = 1'b1;                               // 内核访问一律报错(ISA D14)
-        end else if ((addr >= 32'h0100_0000) && (addr < 32'h0100_1000)) begin
+        end else if ((addr >= `CMD_QUEUE_BASE) && (addr < `CMD_QUEUE_BASE + `CMD_QUEUE_SIZE)) begin
             region   = REG_QUEUE;                          // 命令环
             writable = 1'b1;
         end else if ((addr >= `CONST_BASE) && (addr <= CONST_END_ADDR)) begin
@@ -45,10 +45,10 @@ module mem_map #(
         end else if ((addr >= `KERNEL_IMG_BASE) && (addr <= IMG_END_ADDR)) begin
             region   = REG_IMAGE;
             writable = 1'b1;
-        end else if ((addr >= 32'h0300_0000) && (addr < 32'h0400_0000)) begin
+        end else if ((addr >= `SEM_BASE) && (addr < `SEM_BASE + `SEM_SIZE)) begin
             region   = REG_SEM;                            // 信号量区
             writable = 1'b1;
-        end else if ((addr >= `FB_BASE) && (addr < 32'h8000_0000)) begin
+        end else if ((addr >= `FB_BASE) && (addr < `DDR_BASE)) begin
             region   = REG_FB;                             // 帧缓冲 + 驱动自分配缓冲
             writable = 1'b1;
         end else if (addr >= `DDR_BASE) begin

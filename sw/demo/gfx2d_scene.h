@@ -6,8 +6,10 @@
 //   * 参考模型                     —— 本文件里的 Ref, 逐像素算出期望画面
 // 所以几何、命令序列、参考模型必须只有一份实现: 改这里三个使用方同时生效。
 //
-// 只依赖 <cstdint>/<vector>, 不 include 模拟器或驱动头文件 —— RTL 测试台也能直接用。
+// 只依赖标准库和共享配置, 不 include 模拟器或驱动头文件 —— RTL 测试台也能直接用。
 #pragma once
+
+#include "generated/gpu_config.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -17,10 +19,10 @@
 namespace gfx2d_scene {
 
 // 2D 引擎命令码(与 sw/driver/cmd_builder.h 的 kOp2d* / RTL 一致)
-inline constexpr uint8_t kOpFill   = 0x10;
-inline constexpr uint8_t kOpBlit   = 0x11;
-inline constexpr uint8_t kOpSetReg = 0x13;
-inline constexpr uint8_t kOpFlush  = 0x14;
+inline constexpr uint8_t kOpFill   = gpu::cfg::CMD_2D_FILL;
+inline constexpr uint8_t kOpBlit   = gpu::cfg::CMD_2D_BLIT;
+inline constexpr uint8_t kOpSetReg = gpu::cfg::CMD_2D_SET_REG;
+inline constexpr uint8_t kOpFlush  = gpu::cfg::CMD_2D_FLUSH;
 
 inline constexpr uint32_t kSpriteW = 16;
 inline constexpr uint32_t kSpriteH = 16;
@@ -33,7 +35,7 @@ inline uint32_t spr_addr(uint32_t fb_base) { return fb_base + 0x0001'0000u; }
 struct Cmd {
     uint8_t               op;
     std::vector<uint32_t> args;
-    uint16_t              sig = 0xFFFF;   // SEM_NONE
+    uint16_t              sig = gpu::cfg::SEM_NONE;   // SEM_NONE
 };
 
 inline uint32_t pack(uint32_t lo, uint32_t hi) { return (hi << 16) | (lo & 0xFFFFu); }
@@ -71,41 +73,41 @@ struct Scene {
 inline std::vector<Cmd> frame_cmds(const Scene& sc, uint32_t frame, uint32_t fb_base)
 {
     std::vector<Cmd> out;
-    auto reg = [&](uint32_t off, uint32_t val) { out.push_back(Cmd{kOpSetReg, {off, val}, 0xFFFF}); };
+    auto reg = [&](uint32_t off, uint32_t val) { out.push_back(Cmd{kOpSetReg, {off, val}, gpu::cfg::SEM_NONE}); };
     auto fill = [&](int x, int y, int rw, int rh, uint32_t c) {
         out.push_back(Cmd{kOpFill,
                           {fb_base + uint32_t(y) * sc.stride + uint32_t(x) * 4u, c,
                            pack(uint32_t(x), uint32_t(y)), pack(uint32_t(rw), uint32_t(rh))},
-                          0xFFFF});
+                          gpu::cfg::SEM_NONE});
     };
     auto blit = [&](int x, int y, uint32_t flags) {
         out.push_back(Cmd{kOpBlit,
                           {spr_addr(fb_base), fb_base + uint32_t(y) * sc.stride + uint32_t(x) * 4u,
                            kSpriteW * 4u, pack(uint32_t(x), uint32_t(y)),
                            pack(kSpriteW, kSpriteH), flags, kColKey},
-                          0xFFFF});
+                          gpu::cfg::SEM_NONE});
     };
 
     if (frame == 0) {
-        reg(0x00, uint32_t(sc.w));
-        reg(0x04, uint32_t(sc.h));
-        reg(0x08, sc.stride);
-        reg(0x0C, 0 /* ARGB8888 */);
+        reg(gpu::cfg::GFX_REG_FB_WIDTH, uint32_t(sc.w));
+        reg(gpu::cfg::GFX_REG_FB_HEIGHT, uint32_t(sc.h));
+        reg(gpu::cfg::GFX_REG_FB_STRIDE, sc.stride);
+        reg(gpu::cfg::GFX_REG_FB_FORMAT, 0 /* ARGB8888 */);
     }
-    reg(0x10, 0);   // 关 scissor: 接下来整屏底 + 横幅不受裁剪
-    reg(0x14, 0);
-    reg(0x18, 0);
-    reg(0x1C, 0);
+    reg(gpu::cfg::GFX_REG_SCISSOR_X, 0);   // 关 scissor: 接下来整屏底 + 横幅不受裁剪
+    reg(gpu::cfg::GFX_REG_SCISSOR_Y, 0);
+    reg(gpu::cfg::GFX_REG_SCISSOR_W, 0);
+    reg(gpu::cfg::GFX_REG_SCISSOR_H, 0);
     fill(0, 0, sc.w, sc.h, sc.bg(frame));
     fill(0, 0, sc.w, 6, sc.band(frame));
-    reg(0x10, sc.clip_x());
-    reg(0x14, sc.clip_y());
-    reg(0x18, sc.clip_w());
-    reg(0x1C, sc.clip_h());
+    reg(gpu::cfg::GFX_REG_SCISSOR_X, sc.clip_x());
+    reg(gpu::cfg::GFX_REG_SCISSOR_Y, sc.clip_y());
+    reg(gpu::cfg::GFX_REG_SCISSOR_W, sc.clip_w());
+    reg(gpu::cfg::GFX_REG_SCISSOR_H, sc.clip_h());
     blit(sc.spr_a_x(frame), sc.spr_a_y(), 1u);                            // COLKEY
     blit(sc.spr_b_x(frame), sc.spr_b_y(), 1u | 2u | 4u);                  // COLKEY|FLIP_X|FLIP_Y
-    reg(0x18, 0);
-    reg(0x1C, 0);
+    reg(gpu::cfg::GFX_REG_SCISSOR_W, 0);
+    reg(gpu::cfg::GFX_REG_SCISSOR_H, 0);
     out.push_back(Cmd{kOpFlush, {}, 0 /* sig: SEM[0] */});
     return out;
 }

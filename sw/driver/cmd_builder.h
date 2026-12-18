@@ -1,12 +1,12 @@
 // sw/driver/cmd_builder.h —— CP 命令的**唯一编码点**(host 侧)
 //
 // 只做一件事: 把"想做什么"打包成命令环里的一串 32bit 字。
-// 纯函数、零依赖(只要 <cstdint>/<vector>), 因此可以被三个前端共用:
+// 纯函数，只依赖标准库和共享配置, 因此可以被三个前端共用:
 //   · sim/simulator/src/cp.cpp     ISA 模拟器的 CP 参考模型(经 CommandProcessor::submit 写进命令环)
 //   · sim/run-sim/tb_main.cpp      RTL 协同仿真(Verilator)的命令装载器(经 Queue::push 写进 DDR 模型)
 //   · sw/demo/*.cpp、sw/api/*      上层驱动
 // 第四个消费者是 RTL 自己(hw/rtl/cp/cmd_decode.sv)与 cocotb(tb/tests/cp/cp_env.py 的 make_cmd)——
-// 那两边是别的语言, 靠 tb/tests 里的一致性测试对齐, 不靠共享头文件。
+// RTL 和这里共享 defines.vh 的编码，cocotb 独立校验。
 //
 // 格式(CMDS §2.2 / cp.md §2):
 //   word0 = {length_words[31:16], cmd_flags[15:8], opcode[7:0]}
@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include "generated/gpu_config.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -26,44 +28,45 @@ namespace gpu {
 namespace cmd {
 
 // CP 语义常量(与 hw/rtl/cp/cp_pkg.sv、sim/simulator/include/cp.hpp 的取值一致)
-inline constexpr uint16_t SEM_NONE      = 0xFFFF;   // signal_id / wait_id 的"无"
-inline constexpr uint32_t QUEUE_BASE    = 0x0100'0000u;
-inline constexpr uint32_t QUEUE_SIZE    = 4096u;
-inline constexpr uint32_t SEM_BASE      = 0x0300'0000u;
-inline constexpr uint32_t CONST_BASE    = 0x0200'0000u;   // 常量区(参数)基址
-inline constexpr uint32_t IMG_BASE      = 0x0200'1000u;   // 内核镜像落地地址(LOAD_KERNEL 的 src)
-inline constexpr uint32_t IMG_HDR_BYTES = 32u;
+inline constexpr uint16_t SEM_NONE      = gpu::cfg::SEM_NONE;   // signal_id / wait_id 的"无"
+inline constexpr uint32_t QUEUE_BASE    = gpu::cfg::CMD_QUEUE_BASE;
+inline constexpr uint32_t QUEUE_SIZE    = gpu::cfg::CMD_QUEUE_SIZE;
+inline constexpr uint32_t SEM_BASE      = gpu::cfg::SEM_BASE;
+inline constexpr uint32_t CONST_BASE    = gpu::cfg::CONST_BASE;   // 常量区(参数)基址
+inline constexpr uint32_t IMG_BASE      = gpu::cfg::KERNEL_IMG_BASE;   // 内核镜像落地地址(LOAD_KERNEL 的 src)
+inline constexpr uint32_t IMG_HDR_BYTES = gpu::cfg::IMG_HDR_BYTES;
 inline constexpr uint32_t QUEUE_PAD     = 64u;            // 驱动契约: 每条命令补到 64B 边界
-inline constexpr uint32_t IMG_MAGIC     = 0x5347'4B31u;    // 镜像头 w0 = "SGK1"
+inline constexpr uint32_t IMG_MAGIC     = gpu::cfg::IMG_MAGIC;    // 镜像头 w0 = "SGK1"
 
 // opcode(CMDS §3)
 enum Op : uint8_t {
-    kOpNop        = 0x00,
-    kOpWriteReg   = 0x01,
-    kOpReadReg    = 0x02,
-    kOpLoadKernel = 0x03,
-    kOpLaunch     = 0x04,
-    kOpFence      = 0x05,
-    kOpSignal     = 0x06,
-    kOpWait       = 0x07,
-    kOpIrq        = 0x08,
-    kOpParams     = 0x09,
-    kOp2dFill     = 0x10,
-    kOp2dBlit     = 0x11,
-    kOp2dDraw     = 0x12,
-    kOp2dSetReg   = 0x13,
-    kOp2dFlush    = 0x14,
-    kOpGemm       = 0x18,
-    kOp3dSetReg   = 0x1A,   // GFX.md §10.4.1
-    kOp3dClear    = 0x1B,   // GFX.md §10.4.2
-    kOp3dDraw     = 0x1C,   // GFX.md §10.4.3
+    kOpNop        = gpu::cfg::CMD_NOP,
+    kOpWriteReg   = gpu::cfg::CMD_WRITE_REG,
+    kOpReadReg    = gpu::cfg::CMD_READ_REG,
+    kOpLoadKernel = gpu::cfg::CMD_LOAD_KERNEL,
+    kOpLaunch     = gpu::cfg::CMD_LAUNCH,
+    kOpFence      = gpu::cfg::CMD_FENCE,
+    kOpSignal     = gpu::cfg::CMD_SIGNAL,
+    kOpWait       = gpu::cfg::CMD_WAIT,
+    kOpIrq        = gpu::cfg::CMD_IRQ,
+    kOpParams     = gpu::cfg::CMD_PARAMS,
+    kOp2dFill     = gpu::cfg::CMD_2D_FILL,
+    kOp2dBlit     = gpu::cfg::CMD_2D_BLIT,
+    kOp2dDraw     = gpu::cfg::CMD_2D_DRAW,
+    kOp2dSetReg   = gpu::cfg::CMD_2D_SET_REG,
+    kOp2dFlush    = gpu::cfg::CMD_2D_FLUSH,
+    kOpGemm       = gpu::cfg::CMD_GEMM,
+    kOp3dSetReg   = gpu::cfg::CMD_3D_SET_REG,   // GFX.md §10.4.1
+    kOp3dClear    = gpu::cfg::CMD_3D_CLEAR,   // GFX.md §10.4.2
+    kOp3dDraw     = gpu::cfg::CMD_3D_DRAW,   // GFX.md §10.4.3
 };
 
 // cmd_flags 位(cp_pkg.sv / CMDS §2.3)
 enum Flags : uint8_t {
-    kFlagSync       = 1u << 0,   // CFLAG_SYNC
-    kFlagIrqOnDone  = 1u << 1,   // CFLAG_IRQ_ON_DONE: 完成时自动置 IRQ_STATUS[CMD_DONE]
-    kFlagAsync2d    = 1u << 3,   // CFLAG_ASYNC_2D: 2D 命令异步提交; FLUSH 不可用
+    kFlagSync       = 1u << gpu::cfg::CFLAG_SYNC,   // CFLAG_SYNC
+    kFlagIrqOnDone  = 1u << gpu::cfg::CFLAG_IRQ_ON_DONE,   // CFLAG_IRQ_ON_DONE: 完成时自动置 IRQ_STATUS[CMD_DONE]
+    kFlagAsyncLaunch = 1u << gpu::cfg::CFLAG_ASYNC_LAUNCH,
+    kFlagAsync2d    = 1u << gpu::cfg::CFLAG_ASYNC_2D,   // CFLAG_ASYNC_2D: 2D 命令异步提交; FLUSH 不可用
 };
 
 // 一条命令 = 它的字。构造后即可直接交给环序列化器。

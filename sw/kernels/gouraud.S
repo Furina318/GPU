@@ -3,34 +3,38 @@
 ;       [20]=m10 [24]=m11 [28]=tx [32]=ty [36]=stride_bytes(=24)
 ; 顶点: {x,y,r,g,b,a} 6×f32 = 24B;输出同布局,写入顶点输出缓冲
 ; 驱动契约: N ≤ num_warps*8(本内核不做 grid-stride 循环)
-        lui   r9, 0x2000
-        ld.g  r10, 0(r9)          ; in_base
-        ld.g  r11, 4(r9)          ; out_base
-        ld.g  r12, 8(r9)          ; N
-        ld.g  r20, 12(r9)         ; m00
-        ld.g  r21, 16(r9)         ; m01
-        ld.g  r22, 20(r9)         ; m10
-        ld.g  r23, 24(r9)         ; m11
-        ld.g  r24, 28(r9)         ; tx
-        ld.g  r25, 32(r9)         ; ty
-        ld.g  r13, 36(r9)         ; stride_bytes
+        lui   r9, CONST_BASE_HI
+        ; 用 warp 私有的前 32B 暂存首行常量，读完再复用为顶点区。
         tmov  r1, tid
         wmov  r2, wid
+        slli  r5, r1, 2
+        slli  r6, r2, 8
+        add   r7, r6, r5
+        add   r8, r9, r5
+        ld.g  r19, 0(r8)
+        st.s  0(r7), r19
+        ld.s  r10, 0(r6)          ; in_base
+        ld.s  r11, 4(r6)          ; out_base
+        ld.s  r12, 8(r6)          ; N
+        ld.s  r20, 12(r6)         ; m00
+        ld.s  r21, 16(r6)         ; m01
+        ld.s  r22, 20(r6)         ; m10
+        ld.s  r23, 24(r6)         ; m11
+        ld.s  r24, 28(r6)         ; tx
+        ld.g  r25, 32(r9)         ; ty
+        ld.g  r13, 36(r9)         ; stride_bytes
         slli  r3, r2, 3           ; warp 的首顶点 = wid*8
         addi  r4, r3, 7
         setp.ltu p2, r4, r12      ; 最后一个顶点也有效
         mov   r4, r0
         @p2   mov r4, r13
-        addi  r5, r0, 24
-        setp.eq p2, r4, r5        ; 仅完整、紧密排列的 8 个顶点走整行路径
+        addi  r15, r0, 24
+        setp.eq p2, r4, r15        ; 仅完整、紧密排列的 8 个顶点走整行路径
         ipdom transform
         @!p2  br.simt field_load, transform
 
         ; 8 个顶点共 192B。每个 warp 独占 [wid*256, wid*256+192)，
         ; 按整行搬入，按顶点读取 x/y。warp 按序执行，无跨 warp 依赖。
-        slli  r5, r1, 2           ; tid*4
-        slli  r6, r2, 8           ; wid*256
-        add   r7, r6, r5          ; 共享区行内偏移
         imad  r8, r3, r13, r5     ; wid*192 + tid*4
         add   r16, r8, r10
         add   r17, r8, r11

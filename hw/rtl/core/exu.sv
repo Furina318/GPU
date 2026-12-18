@@ -307,7 +307,7 @@ module exu import core_pkg::*; #(
             wb_pred_data_q <= '0;
             br_valid     <= 1'b0;
             exu_err      <= 1'b0;
-            exu_err_code <= 4'd0;
+            exu_err_code <= `SMERR_NONE;
             lsu_started  <= 1'b0;
             rs3_q        <= '0;
         end else begin
@@ -331,7 +331,7 @@ module exu import core_pkg::*; #(
 
                         if (dec.ill_code != ILL_NONE) begin
                             exu_err      <= 1'b1;
-                            exu_err_code <= 4'd1;       // ILLEGAL_INSTR
+                            exu_err_code <= `SMERR_ILLEGAL_INSTR;       // ILLEGAL_INSTR
                             state           <= E_ILL;
                         end else if (dec.is_load || dec.is_store) begin
                             mem_we          <= dec.is_store;

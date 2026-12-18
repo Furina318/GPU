@@ -17,26 +17,31 @@
 namespace simu {
 
 // ── GFX.md §3: 引擎寄存器(只能经 2D_SET_REG 写) ──
-enum : uint16_t {
-    GFX_REG_FB_WIDTH   = 0x00,  GFX_REG_FB_HEIGHT  = 0x04,
-    GFX_REG_FB_STRIDE  = 0x08,  GFX_REG_FB_FORMAT  = 0x0C,
-    GFX_REG_SCISSOR_X  = 0x10,  GFX_REG_SCISSOR_Y  = 0x14,
-    GFX_REG_SCISSOR_W  = 0x18,  GFX_REG_SCISSOR_H  = 0x1C,
-    GFX_REG_BLEND_MODE = 0x20,  GFX_REG_COLKEY     = 0x24,
-    GFX_REG_COLKEY_EN  = 0x28,
-    GFX_REG_TEX_BASE   = 0x2C,  GFX_REG_TEX_FORMAT = 0x30,  GFX_REG_TEX_FILTER = 0x34,
-};
+using gpu::cfg::GFX_REG_FB_WIDTH;
+using gpu::cfg::GFX_REG_FB_HEIGHT;
+using gpu::cfg::GFX_REG_FB_STRIDE;
+using gpu::cfg::GFX_REG_FB_FORMAT;
+using gpu::cfg::GFX_REG_SCISSOR_X;
+using gpu::cfg::GFX_REG_SCISSOR_Y;
+using gpu::cfg::GFX_REG_SCISSOR_W;
+using gpu::cfg::GFX_REG_SCISSOR_H;
+using gpu::cfg::GFX_REG_BLEND_MODE;
+using gpu::cfg::GFX_REG_COLKEY;
+using gpu::cfg::GFX_REG_COLKEY_EN;
+using gpu::cfg::GFX_REG_TEX_BASE;
+using gpu::cfg::GFX_REG_TEX_FORMAT;
+using gpu::cfg::GFX_REG_TEX_FILTER;
 
 // ── GFX.md §4: 命令 opcode(长度=字, 参数从 word2 起) ──
 enum : uint8_t {
-    GFX_CMD_FILL    = 0x10,  // 6 字
-    GFX_CMD_BLIT    = 0x11,  // 9 字
-    GFX_CMD_DRAW    = 0x12,  // 8 字
-    GFX_CMD_SET_REG = 0x13,  // 4 字
-    GFX_CMD_FLUSH   = 0x14,  // 2 字
-    GFX_CMD_DRAW_INDEXED  = 0x15,   // 保留(GFX.md §4.6)
-    GFX_CMD_BLIT_STRETCH  = 0x16,   // 保留
-    GFX_CMD_SET_PALETTE   = 0x17,   // 保留
+    GFX_CMD_FILL    = gpu::cfg::CMD_2D_FILL,  // 6 字
+    GFX_CMD_BLIT    = gpu::cfg::CMD_2D_BLIT,  // 9 字
+    GFX_CMD_DRAW    = gpu::cfg::CMD_2D_DRAW,  // 8 字
+    GFX_CMD_SET_REG = gpu::cfg::CMD_2D_SET_REG,  // 4 字
+    GFX_CMD_FLUSH   = gpu::cfg::CMD_2D_FLUSH,  // 2 字
+    GFX_CMD_DRAW_INDEXED  = gpu::cfg::CMD_2D_DRAW_INDEXED,   // 保留(GFX.md §4.6)
+    GFX_CMD_BLIT_STRETCH  = gpu::cfg::CMD_2D_BLIT_STRETCH,   // 保留
+    GFX_CMD_SET_PALETTE   = gpu::cfg::CMD_2D_SET_PALETTE,   // 保留
 };
 
 // GFX.md §2.2 的帧缓冲格式
@@ -45,13 +50,13 @@ enum : uint8_t { GFX_FMT_ARGB8888 = 0, GFX_FMT_RGB565 = 1 };
 
 // GFX.md §7.3: 引擎错误码(2D_ERROR 的取值)
 enum class GfxErr : uint32_t {
-    NONE          = 0,
-    BAD_FORMAT    = 1,   // FB_FORMAT/SRC_FMT/vtx_format 非法; FB_WIDTH/HEIGHT 为 0
-    BAD_REG       = 2,   // SET_REG 的偏移非法或保留位非 0
-    BAD_ALIGN     = 3,   // 地址未按像素/顶点字节数对齐
-    OUT_OF_RANGE  = 4,   // 矩形或几何越出帧缓冲
-    BAD_PRIM      = 5,   // vtx_count 非 3 的倍数, 或 prim 未实现
-    BAD_PARAM     = 6,   // 尺寸为 0、length_words 不符、保留字段非 0
+    NONE          = gpu::cfg::GFXERR_NONE,
+    BAD_FORMAT    = gpu::cfg::GFXERR_BAD_FORMAT,   // FB_FORMAT/SRC_FMT/vtx_format 非法; FB_WIDTH/HEIGHT 为 0
+    BAD_REG       = gpu::cfg::GFXERR_BAD_REG,   // SET_REG 的偏移非法或保留位非 0
+    BAD_ALIGN     = gpu::cfg::GFXERR_BAD_ALIGN,   // 地址未按像素/顶点字节数对齐
+    OUT_OF_RANGE  = gpu::cfg::GFXERR_OUT_OF_RANGE,   // 矩形或几何越出帧缓冲
+    BAD_PRIM      = gpu::cfg::GFXERR_BAD_PRIM,   // vtx_count 非 3 的倍数, 或 prim 未实现
+    BAD_PARAM     = gpu::cfg::GFXERR_BAD_PARAM,   // 尺寸为 0、length_words 不符、保留字段非 0
 };
 const char* gfx_err_name(GfxErr e);
 

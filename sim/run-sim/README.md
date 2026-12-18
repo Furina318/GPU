@@ -50,6 +50,8 @@ CP 从命令队列取命令、把内核镜像搬进指令 SRAM、启动 SM;两�
 
 ## 快速开始
 
+硬件参数和 MMIO 偏移统一维护在 [defines.vh](../../hw/rtl/defines.vh)。构建时自动同步驱动头文件，接口检查可运行 `make check-config`。详见[配置指南](../../docs/CONFIG.md)。
+
 ```bash
 # 1) 编译测试台(Verilator 全量 C++ 编译;只有 RTL 变了才需要重来)
 make -C sim/run-sim
@@ -185,7 +187,7 @@ FST 需要 lz4 的开发包(`liblz4-dev`,提供 `<lz4.h>` 与 `liblz4.so`)。没
 - 带 `bar.sync` / 跨 warp 共享内存的内核只能单 SM 跑(`num_warps ≤ 4`,CMDS §4.1
   第 7 条)—— 两个 SM 之间没有屏障设施。
 
-`gouraud` 和 `matmul` 用 `idx = tid + wid*8` 分工。启动 1 个 warp 只处理前 8 个顶点或前 8 行，测试台按实际启动量校验。完整的 32×32 矩阵需要 4 个 warp。两个后端的内置驱动都在常量区偏移 24 写入 `warps*8`，用于协作读取 B 块。自定义参数块也应写入该值。填零时，warp 0 负责读取整个 B 块。
+`gouraud` 由每个 lane 处理一个顶点。`matmul` 由每个 warp 处理 8 行，每个 lane 负责 `tid+8*j` 四列。测试台按实际启动量校验，完整的 32×32 矩阵需要 4 个 warp。两个后端都在常量区偏移 24 写入 `warps*8`，用于协作读取 B。自定义参数块也应写入该值。填零时，warp 0 独自搬完 B。
 
 镜像(`sim/simulator/build/*.bin`)由 `sw/` 的汇编器生成:
 
@@ -222,15 +224,37 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 | `--quiet` | 只留错误输出(脚本/回归用) |
 | `--param OFF=VAL` | 按字节偏移覆盖常量区(可重复);`--params a,b,c,...` 是旧的字下标写法,会自动换算并提示。浮点参数必须给**位模式十六进制**(`strtoul(...,0)` 会把 `1.5` 读成 1) |
 | `--trace-rtl` | 逐拍打印 CP 状态迁移与 SM 内部状态(旧名 `--trace`;波形请看 `--fst`) |
+| `--perf` / `--no-perf` | 开启或关闭软件性能计数和日志，默认开启。关闭后保留原有终端摘要 |
+| `--perf-log FILE` | 追加到指定日志，自动创建父目录。相对路径从运行目录起算 |
+
+## 软件性能日志
+
+每次仿真结束时，[C++ 测试台](perf_monitor.h) 将一次运行的统计表追加到可执行文件旁的 `perf/` 目录。按内核、场景或清单名称分文件。默认路径如 `sim/run-sim/build/perf/kernel-matmul.log`。使用 `--quiet` 仍写表，省略路径提示。写入失败会给出警告，保留仿真退出码。已有日志会在 `make clean` 时随 `build/` 清理，长期对照请指定目录外的文件。
+
+```bash
+# 在仓库根目录运行
+make -C sim/run-sim check
+tail -n 16 sim/run-sim/build/perf/kernel-matmul.log
+sim/run-sim/build/run_sim --scene gfx2d --frames 3 --perf-log /tmp/scene.log
+sim/run-sim/build/run_sim --image clear --warps 8 --no-perf
+```
+
+监视器通过 [Verilator 配置](perf.vlt) 保留少量只读信号。在低电平求值稳定后、上升沿之前采样一次。采样不访问 MMIO，不额外推进时钟，无需导出波形。修改 RTL 层级、信号名或总线宽度时，同步检查 `perf.vlt` 和 `perf_monitor.h`。
+
+- **计时窗口**　`total` 包含复位和准备阶段。内核和场景的 `work` 与终端帧区间一致，含命令提交和轮询，跨多帧累计。清单从执行第一项准备工作开始，包含输入、镜像和命令，JSON 中的周期对应 `total`。看 `exit` 区分成功和部分执行。加载失败时单独记录 `load`，校验失败也会保留表格。
+- **引擎**　`sm_any` 是至少一个 SM 存在未退休 warp 的拍数，`gfx2d` 取 2D 状态的 BUSY 位。两者同时活动记入 `overlap`，均未活动记入 `neither`。后者可能包含 CP、驱动和写回工作。
+- **SM**　`active%` 分母为 `work`。`warp_cy`、`bar_cy`、`fp_wait` 分别累计未退休、处于屏障、请求 FPU 未获准的 warp 拍数，可超过墙钟拍数。`fp_issue` 统计 FPU 接受的标量请求，`fp%` 分母是本 SM 的活动拍数。`lsu_cy` 是共享、全局或冲刷调度器忙的拍数，可能与计算重叠。`fetch_gr` 统计获得取指授权的 warp 数。`shared_extra` 和命令缓存命中、缺失取自顶层计数器的窗口差值。
+- **AXI**　A 口按 CP、SM0、SM1 分列，B 口为 2D。`AR/AW` 计地址握手，`AR_wait/AW_wait` 计上游 valid 为高而 ready 为低的拍数。`R%/W%` 是读、写数据握手拍数各占 `work` 的比例。读字节按拍宽计算，写字节按有效字节选通统计，`strobe%` 表示写数据拍的字节利用率。无分母时显示 0。软件合计与 RTL 两口的事务数和字节数按低 32 位核对，结果见 `AXI vs RTL`。
+
+运行 `make -C sim/run-sim bench` 可复测 15 组负载，明细日志和汇总 CSV 会保存在新的 `build/perf/bench-*/` 目录。用 `BASELINE=/path/to/summary.csv` 可与上次的 work 周期比较。实测对照和瓶颈分析见[性能分析](PERF.md)。
 
 ## 跑一个内核时到底发生了什么
 
-1. 测试台把镜像逐字写进 DDR 的 `0x0200_1000`(`KERNEL_IMG_BASE`),并从镜像头
-   取 `entry` 与 `flags`。
-2. 先提交 `LOAD_KERNEL`。CP 将镜像装入指令 SRAM 并校验头部和 CRC。测试台单独报告这一阶段的周期。
-3. 每帧提交 `PARAMS → LAUNCH → WAIT`，通过 `CMD_TAIL` 和 `DOORBELL` 发布到命令环。CP 写入常量区，按实际 warp 数启动 SM。
-4. SM 到达 `bar.sync` 或 `exit` 后等待写缓冲排空。所有参与的 SM 成功完成后，CP 发出完成事件并更新信号量。
-5. 测试台等 `WAIT` 满足、CP 回到 IDLE 后读回结果并校验。
+1. 测试台校验镜像头和 CRC，取出 `entry` 和 `flags`。通过仿真 RAM 的主机旁路每拍写入一个字，镜像只上传一次，起始地址为 `0x0200_1000`。
+2. 提交 `LOAD_KERNEL`。CP 将镜像装入指令 SRAM 并再次校验。终端单列的加载周期包括主机上传与等待 CP 完成的时间。
+3. 每帧将 `PARAMS → LAUNCH` 写入命令环，通过 `CMD_TAIL` 和 `DOORBELL` 发布。CP 写入常量区，按指定 warp 数启动 SM。
+4. SM 到达 `bar.sync` 或 `exit` 后等待写缓冲排空。所有参与的 SM 成功完成后，CP 发出完成事件并递增 `SEM[0]`。
+5. 同步启动时，测试台等 CP 回到 IDLE，检查 `CP_ERROR` 并读回结果。无需再提交队尾 `WAIT`。
 
 **命令流约定**见 [CMDS](../../docs/CMDS.md)。
 
@@ -239,7 +263,7 @@ make -C sim/run-sim images     # = make -C sim/simulator images
   `CMD_ERROR`。
 
 **逐帧 demo 的环管理**:每帧开始前测试台把 `CMD_HEAD`/`CMD_TAIL` 都写回队列基址
-(`CMDS.md` §7 允许 host 直写 `CMD_HEAD`),再写这一帧的三条命令。不这么做的话,
+(`CMDS.md` §7 允许 host 直写 `CMD_HEAD`),再写这一帧的命令。不这么做的话,
 环绕满一圈后 CP 会先把基址残留的旧命令再读一遍(相当于重放整段历史),而测试台
 同时在同一个位置写新帧 —— 命令与参数就错配了,表现为内核跑到一半卡死。
 
@@ -249,24 +273,21 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 
 | 内核 | 逐位校验范围 | 帧周期 | 帧内 A 口 AR / AW |
 |---|---|---:|---:|
-| `clear.S` | 32 个像素 | 812 | 28 / 10 |
-| `abs.S` | 32 个 FP32 元素 | 490 | 20 / 7 |
-| `gouraud.S` | 32 个顶点，坐标与颜色 | 1,631 | 72 / 35 |
-| `anim.S` | 64×64 像素 | 16,870 | 48 / 523 |
-| `matmul.S` | 32×32 矩阵的 1,024 个元素 | 44,653 | 668 / 136 |
+| `clear.S` | 32 个像素 | 545 | 9 / 10 |
+| `abs.S` | 32 个 FP32 元素 | 370 | 17 / 7 |
+| `gouraud.S` | 32 个顶点，坐标与颜色 | 1,224 | 41 / 35 |
+| `anim.S` | 64×64 像素 | 6,327 | 13 / 523 |
+| `matmul.S` | 32×32 矩阵的 1,024 个元素 | 39,465 | 265 / 136 |
 
 A 口统计 CP 与两个 SM 的所有事务，包含单字读写。B 口统计 2D 事务。读字节按成功握手的数据拍宽度累计，写字节按 WSTRB 中的有效位数累计。日志中的“帧区间”覆盖所有被测帧，“总计”还包含装载阶段。复位会清零计数器。
 
-`gouraud`、`matmul` 的计算结果与 `std::fma` 单次舍入结果按位比较。`make check` 还会运行两份清单和 3 帧 2D 场景。两份清单各校验 3,072 个帧缓冲字。详细数据和优化前对照见[架构评审](../../hw/rtl/SimpleGPU_Architecture_RTL_Review.md)。
+`gouraud`、`matmul` 的计算结果与 `std::fma` 单次舍入结果按位比较。`make check` 还会运行两份清单和 3 帧 2D 场景。两份清单各校验 3,072 个帧缓冲字。详细数据及主机、内核分项对照见[性能分析](PERF.md)。
 
 ### 混合帧清单(`sw/tests/hybrid_frame/`)
 
-`schema 2` 的清单除了 2D 命令,还能写 `image`/`param`/`launch` 来描述内核调用,并**按文件
-顺序**执行:`sw/tests/hybrid_frame/hybrid_frame.kmeta` 先用 `FILL` 铺底、再加载 `clear.bin`
-把顶部 12 行染成随时间变化的颜色、最后用 `BLIT` 把精灵盖上去,一次 `check` 校验整帧。
-它同时验证三件事:①清单 v2 的 `image/param/launch` 语义;②2D 命令与内核命令在**同一条
-CP 命令流**里提交；2D 可异步执行，与后续内核命令重叠，下一条 2D/WAIT/FENCE 等完成;③同一份清单在 simu 与 RTL 上产出
-同一张黄金图。底部 36 行 2D `FILL` 与 `LOAD_KERNEL` 及顶部 12 行 shader 重叠，最后执行 `BLIT` 和 `FLUSH`。
+`schema 2` 支持 `image`、`param` 和 `launch`。`hybrid_frame.kmeta` 用异步 `FILL` 填底部 36 行，`clear.bin` 负责顶部 12 行，最后用 `BLIT` 叠加精灵。两条路径写入互不相交的区域，可以并行。后续 2D 命令等待前一次异步操作完成。两个后端使用同一张黄金图。
+
+RTL 后端把 `FILL → LOAD_KERNEL → PARAMS → LAUNCH → BLIT → FLUSH` 放在同一批。实测 2D BUSY 与 shader 重叠 1,084 拍，见[同步与异步对照](PERF.md#混合帧的异步收益)。清单复用镜像地址或在命令后追加主机写入时，两个后端都先执行完前一批。RTL 命令环空间不足时也会先提交再回卷。
 
 ### 2D 引擎清单用例(`sw/tests/gfx2d_ops/`)
 
@@ -321,6 +342,9 @@ python3 sw/frontend/tests/cli_matrix.py --bin ... --backend rtl --only dump   # 
 sim/run-sim/
 ├── Makefile            # Verilator 编译 + make run 入口(其余目标都是它的别名)
 ├── tb_main.cpp         # C++ 测试台: host 侧 MMIO 驱动、命令编码、显示、校验、波形
+├── perf.vlt            # Verilator 只读探针
+├── perf_monitor.h      # 软件计数和日志
+├── PERF.md             # 实测数据与分析
 └── rtl/gpu_system.sv   # 系统顶层: CP + 2×core + gfx2d + 2×global_mem + axi_arb + DDR 模型
 ```
 

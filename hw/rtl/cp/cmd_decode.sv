@@ -47,10 +47,10 @@ module cmd_decode import cp_pkg::*; (
         // 通用头检查
         if (len < 16'd2)                                  bad = 1'b1;   // 命令至少 2 字
         else if ((flags[7:4] != 4'h0) ||
-                 (flags[2] && (opcode != `CMD_LAUNCH)) ||
-                 (flags[3] && !((opcode >= 8'h10) && (opcode <= 8'h17)))) bad = 1'b1;
-        else if (signal_id != SEM_NONE && signal_id >= 16'h0100) bad = 1'b1;  // 保留区
-        else if (wait_id   != SEM_NONE && wait_id   >= 16'h0100) bad = 1'b1;
+                 (flags[CFLAG_ASYNC_LAUNCH] && (opcode != `CMD_LAUNCH)) ||
+                 (flags[CFLAG_ASYNC_2D] && !((opcode >= `CMD_2D_FILL) && (opcode <= `CMD_2D_SET_PALETTE)))) bad = 1'b1;
+        else if (signal_id != SEM_NONE && signal_id >= `SEM_COUNT) bad = 1'b1;  // 保留区
+        else if (wait_id   != SEM_NONE && wait_id   >= `SEM_COUNT) bad = 1'b1;
         else                                              bad = 1'b0;
         if (bad) begin ok = 1'b0; err = CPERR_CMD; end
 
@@ -93,7 +93,7 @@ module cmd_decode import cp_pkg::*; (
                 `CMD_LAUNCH: begin
                     if (len != LEN_LAUNCH)      begin ok = 1'b0; err = CPERR_CMD; end
                     else if (w3[31:8] != 24'h0) begin ok = 1'b0; err = CPERR_CMD; end
-                    else if (w3[7:0] == 8'h0 || w3[7:0] > 8'h8) begin
+                    else if (w3[7:0] == 8'h0 || w3[7:0] > `MAX_WARPS) begin
                         ok = 1'b0; err = CPERR_CMD;                                  // 1 ≤ num_warps ≤ 8
                     end
                 end
@@ -128,7 +128,7 @@ module cmd_decode import cp_pkg::*; (
                     else if (w2[1:0] != 2'b00 || w2[15:0] >= CONST_SIZE[15:0]) begin
                         ok = 1'b0; err = CPERR_CMD;
                     end
-                    else if (w3[15:0] < 16'd1 || w3[15:0] > 16'd256) begin ok = 1'b0; err = CPERR_CMD; end
+                    else if (w3[15:0] < 16'd1 || w3[15:0] > `PARAMS_MAX_WORDS) begin ok = 1'b0; err = CPERR_CMD; end
                     else if (len != (16'd4 + w3[15:0])) begin ok = 1'b0; err = CPERR_CMD; end
                     else if ({16'h0, w2[15:0]} + {16'h0, w3[15:0]} * 32'd4 > CONST_SIZE) begin
                         ok = 1'b0; err = CPERR_CMD;                                   // 越出 4KB 常量区
@@ -157,7 +157,7 @@ module cmd_decode import cp_pkg::*; (
                 `CMD_2D_FILL, `CMD_2D_BLIT, `CMD_2D_DRAW,
                 `CMD_2D_SET_REG, `CMD_2D_FLUSH: begin
                     is_engine = 1'b1; engine = ENG_2D;
-                    if (flags[3] && (opcode == `CMD_2D_FLUSH)) begin ok = 1'b0; err = CPERR_CMD; end
+                    if (flags[CFLAG_ASYNC_2D] && (opcode == `CMD_2D_FLUSH)) begin ok = 1'b0; err = CPERR_CMD; end
                     case (opcode)
                         `CMD_2D_FILL:    if (len != 16'd6) begin ok = 1'b0; err = CPERR_CMD; end
                         `CMD_2D_BLIT:    if (len != 16'd9) begin ok = 1'b0; err = CPERR_CMD; end
@@ -169,7 +169,7 @@ module cmd_decode import cp_pkg::*; (
                 end
 
                 // ── 0x15..0x17 保留给 2D:长度 ≥ 2 即转交, 由引擎报 BAD_PARAM ──
-                8'h15, 8'h16, 8'h17: begin
+                `CMD_2D_DRAW_INDEXED, `CMD_2D_BLIT_STRETCH, `CMD_2D_SET_PALETTE: begin
                     is_engine = 1'b1; engine = ENG_2D;
                 end
 

@@ -52,7 +52,7 @@ public:
     void set_warps(uint32_t w) { warps_ = w; }
     uint32_t warps() const { return warps_; }
     uint32_t base() const { return ring_.base(); }
-    const std::string& error() const { return ring_.error(); }
+    const std::string& error() const { return err_; }
 
     //数据上传
 
@@ -70,7 +70,25 @@ public:
     // 命令
 
     // 只排队, 不敲门(调用方自己决定什么时候 flush)
-    bool push(const cmd::Cmd& c) { return ring_.push(c, [this](uint32_t a, uint32_t v) { port_.poke(a, v); }); }
+    bool push(const cmd::Cmd& c)
+    {
+        err_.clear();
+        if (ring_.push(c, [this](uint32_t a, uint32_t v) { port_.poke(a, v); })) return true;
+        err_ = ring_.error();
+        return false;
+    }
+
+    // 只上传、校验并排队。可紧跟 launch，完成前不得复用 src_addr 的镜像区。
+    bool enqueue_kernel(const std::string& path, uint32_t src_addr = cmd::IMG_BASE,
+                        uint8_t sm_mask = 0x3)
+    {
+        driver::ImageHeader img;
+        const auto ie = driver::load_image(port_, src_addr, path, &img);
+        if (ie != driver::ImageError::kOk) { err_ = driver::image_error_name(ie); return false; }
+        if (!push(cmd::load_kernel(src_addr, img.size_bytes, sm_mask))) return false;
+        image_ = img;
+        return true;
+    }
 
     // 装镜像: 铺到 IMG_BASE(可改), 再发一条 LOAD_KERNEL 并等它完成。
     // 成功后镜像头的 entry/flags/size 记在 image() 里, 供 launch() 使用。
@@ -79,9 +97,7 @@ public:
                      uint8_t  sm_mask  = 0x3,
                      uint64_t max_cycles = 20'000'000)
     {
-        const driver::ImageError ie = driver::load_image(port_, src_addr, path, &image_);
-        if (ie != driver::ImageError::kOk) { err_ = driver::image_error_name(ie); return false; }
-        if (!push(cmd::load_kernel(src_addr, image_.size_bytes, sm_mask))) { err_ = error(); return false; }
+        if (!enqueue_kernel(path, src_addr, sm_mask)) return false;
         last_rc_ = flush_and_wait(max_cycles);
         if (last_rc_) { err_ = "LOAD_KERNEL 失败(rc=" + std::to_string(last_rc_) + ")"; return false; }
         return true;
@@ -93,18 +109,16 @@ public:
                 int num_warps = 0, uint32_t launch_flags = 0xFFFF'FFFFu,
                 uint32_t const_off = 0)
     {
-        if (!params.empty() && !push(cmd::params(const_off, params))) { err_ = error(); return false; }
+        if (!params.empty() && !push(cmd::params(const_off, params))) return false;
         const uint32_t warps  = num_warps > 0 ? uint32_t(num_warps) : warps_;
         const uint32_t flags  = (launch_flags == 0xFFFF'FFFFu) ? image_.flags : launch_flags;
-        if (!push(cmd::launch(image_.entry_off, warps, flags, signal_id, wait_id))) { err_ = error(); return false; }
-        return true;
+        return push(cmd::launch(image_.entry_off, warps, flags, signal_id, wait_id));
     }
 
     // 追加一条 WAIT: 等 SEM[sem_addr] >= value(内核完成信号量的规范用法)
     bool wait_sem(uint32_t sem_addr, uint32_t value)
     {
-        if (!push(cmd::wait_mem(sem_addr, value))) { err_ = error(); return false; }
-        return true;
+        return push(cmd::wait_mem(sem_addr, value));
     }
 
     // 同步

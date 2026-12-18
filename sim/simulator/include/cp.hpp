@@ -15,35 +15,46 @@
 
 namespace simu {
 
-constexpr uint32_t CMD_QUEUE_BASE_DEFAULT = 0x0100'0000;   
-constexpr uint32_t CMD_QUEUE_SIZE_DEFAULT = 4096;
-constexpr uint32_t SEM_BASE_DEFAULT       = 0x0300'0000;   // 信号量区(驱动可写 SEM_BASE)
-constexpr uint16_t SEM_NONE               = 0xFFFF;
+constexpr uint32_t CMD_QUEUE_BASE_DEFAULT = gpu::cfg::CMD_QUEUE_BASE;
+constexpr uint32_t CMD_QUEUE_SIZE_DEFAULT = gpu::cfg::CMD_QUEUE_SIZE;
+constexpr uint32_t SEM_BASE_DEFAULT = gpu::cfg::SEM_BASE;
+constexpr uint16_t SEM_NONE = gpu::cfg::SEM_NONE;
 
 // CMDS §8.1
 enum class CpErr : uint32_t {
-    NO_ERROR = 0, CMD_ERROR = 1, LAUNCH_REJECT = 2, BUS_ERROR = 3,
-    TIMEOUT = 4, ILLEGAL_STATE = 5, STALE_SM_ERROR = 6,
+    NO_ERROR = gpu::cfg::CPERR_NONE,
+    CMD_ERROR = gpu::cfg::CPERR_CMD,
+    LAUNCH_REJECT = gpu::cfg::CPERR_LAUNCH_REJECT,
+    BUS_ERROR = gpu::cfg::CPERR_BUS,
+    TIMEOUT = gpu::cfg::CPERR_TIMEOUT,
+    ILLEGAL_STATE = gpu::cfg::CPERR_ILLEGAL_STATE,
+    STALE_SM_ERROR = gpu::cfg::CPERR_STALE_SM_ERROR,
     // 7..15 是文档保留区, 这里占 7 与 8 并在 CMDS §8.1 表里登记:
     // SM 架构错误本身没有 CP 错误码(权威信息在 SM*_ERROR/FAULT_PC, §8.3), 但 §4.3 要求
     // "任一 SM 出错 ⇒ 置 CP_ERROR", 所以需要一个取值把 CP 标成错误态。
-    SM_FAULT = 7,
+    SM_FAULT = gpu::cfg::CPERR_SM_FAULT,
     // 引擎(2D)命令失败: 细节在引擎自己的错误寄存器(2D_ERROR), CP 只标记"有引擎失败过"
     // —— 与 SM_FAULT 对称, 见 GFX.md §7.3。
-    ENGINE_FAULT = 8,
+    ENGINE_FAULT = gpu::cfg::CPERR_ENGINE_FAULT,
 };
 const char* cp_err_name(CpErr e);
 const char* cmd_opcode_name(uint8_t opcode);
 
 // 命令 opcode(CMDS §3)
-enum : uint8_t {
-    CMD_NOP = 0x00, CMD_WRITE_REG = 0x01, CMD_READ_REG = 0x02, CMD_LOAD_KERNEL = 0x03,
-    CMD_LAUNCH = 0x04, CMD_FENCE = 0x05, CMD_SIGNAL = 0x06, CMD_WAIT = 0x07,
-    CMD_IRQ = 0x08, CMD_PARAMS = 0x09, CMD_GEMM = 0x18,
-    // 3D 引擎(GFX.md §10): 0x1A..0x1C 在 CMDS §3 里原为"矩阵引擎未来扩展"保留,
-    // 本版把它们划给 3D 引擎(文档同步改), 0x19/0x1D..0x1F 仍保留。
-    CMD_3D_SET_REG = 0x1A, CMD_3D_CLEAR = 0x1B, CMD_3D_DRAW = 0x1C,
-};
+using gpu::cfg::CMD_NOP;
+using gpu::cfg::CMD_WRITE_REG;
+using gpu::cfg::CMD_READ_REG;
+using gpu::cfg::CMD_LOAD_KERNEL;
+using gpu::cfg::CMD_LAUNCH;
+using gpu::cfg::CMD_FENCE;
+using gpu::cfg::CMD_SIGNAL;
+using gpu::cfg::CMD_WAIT;
+using gpu::cfg::CMD_IRQ;
+using gpu::cfg::CMD_PARAMS;
+using gpu::cfg::CMD_GEMM;
+using gpu::cfg::CMD_3D_SET_REG;
+using gpu::cfg::CMD_3D_CLEAR;
+using gpu::cfg::CMD_3D_DRAW;
 
 // 一条命令的摘要(启动时打印 / 日志)
 struct CmdInfo {
@@ -108,7 +119,7 @@ public:
     void     write_reg(uint32_t off, uint32_t v, bool from_cmd = false);
     void     reset();                          // CP_RESET(§7.3)
     void     on_sm_error(int smid);
-    void     set_timeout_cycles(uint32_t c) { timeout_cycles_ = c ? c : 0x100000; }
+    void     set_timeout_cycles(uint32_t c) { timeout_cycles_ = c ? c : gpu::cfg::CP_TIMEOUT_CYCLES; }
 
     uint32_t status() const;                   // CP_STATUS: bit0 IDLE, bit1 BUSY, bit2 ERROR
     bool     in_error() const { return err_ != CpErr::NO_ERROR || sm_fault_; }
@@ -173,7 +184,7 @@ private:
     uint32_t   queue_base_ = CMD_QUEUE_BASE_DEFAULT;
     uint32_t   queue_size_ = CMD_QUEUE_SIZE_DEFAULT;
     uint32_t   sem_base_   = SEM_BASE_DEFAULT;
-    uint32_t   timeout_cycles_ = 0x100000;      // ≈5ms @200MHz
+    uint32_t   timeout_cycles_ = gpu::cfg::CP_TIMEOUT_CYCLES;      // ≈5ms @200MHz
     uint32_t   head_ = queue_base_, tail_ = CMD_QUEUE_BASE_DEFAULT;
     uint32_t   irq_status_ = 0, irq_enable_ = 0;
     CpErr      err_ = CpErr::NO_ERROR;

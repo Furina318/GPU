@@ -82,7 +82,7 @@ module lsu #(
         for (gi = 0; gi < LANES; gi = gi + 1) begin : g_chk
             assign bad_align[gi]  = cur_mask[gi] && (cur_addr[gi][1:0] != 2'b00);
             // 共享地址空间是独立的 16KB: bit[31:14] 必须为 0
-            assign bad_shared[gi] = cur_mask[gi] && (|cur_addr[gi][31:14]);
+            assign bad_shared[gi] = cur_mask[gi] && (cur_addr[gi] >= `SHARED_MEM_SIZE);
 
             mem_map u_map (
                 .addr         (cur_addr[gi]      ),
@@ -149,20 +149,20 @@ module lsu #(
 
     always_comb begin : err_pick
         err_now      = 1'b0;
-        err_code_now = 4'd0;
-        if (|bad_align)          begin err_now = 1'b1; err_code_now = 4'd3; end // BAD_ALIGN
+        err_code_now = `SMERR_NONE;
+        if (|bad_align)          begin err_now = 1'b1; err_code_now = `SMERR_BAD_ALIGN; end // BAD_ALIGN
         else if (cur_shared && (|bad_shared))
-                                 begin err_now = 1'b1; err_code_now = 4'd7; end // NO_MEM_REGION
+                                 begin err_now = 1'b1; err_code_now = `SMERR_NO_MEM_REGION; end // NO_MEM_REGION
         else if (!cur_shared && (|(cur_mask & m_region_mmio)))
-                                 begin err_now = 1'b1; err_code_now = 4'd6; end // MMIO_ACCESS
+                                 begin err_now = 1'b1; err_code_now = `SMERR_MMIO_ACCESS; end // MMIO_ACCESS
         else if (!cur_shared && (|(cur_mask & m_region_none)))
-                                 begin err_now = 1'b1; err_code_now = 4'd7; end // NO_MEM_REGION
+                                 begin err_now = 1'b1; err_code_now = `SMERR_NO_MEM_REGION; end // NO_MEM_REGION
         else if (!cur_shared && cur_we && (|(cur_mask & ~m_region_wr)))
-                                 begin err_now = 1'b1; err_code_now = 4'd7; end // 只读区域写
+                                 begin err_now = 1'b1; err_code_now = `SMERR_NO_MEM_REGION; end // 只读区域写
         else if (cur_shared && smem_err_align)
-                                 begin err_now = 1'b1; err_code_now = 4'd3; end
+                                 begin err_now = 1'b1; err_code_now = `SMERR_BAD_ALIGN; end
         else if (cur_shared && smem_err_oob)
-                                 begin err_now = 1'b1; err_code_now = 4'd7; end
+                                 begin err_now = 1'b1; err_code_now = `SMERR_NO_MEM_REGION; end
     end
 
     assign mem_ready = (st == L_IDLE);
@@ -209,7 +209,7 @@ module lsu #(
             rdata_acc  <= '0;
             rdata_vld  <= '0;
             mem_err    <= 1'b0;
-            mem_err_code <= 4'd0;
+            mem_err_code <= `SMERR_NONE;
         end else begin
             mem_err <= 1'b0;
 

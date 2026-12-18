@@ -1,0 +1,21 @@
+mainmenu "SimpleGPU software simulator"
+
+config SIM_DIV_COST
+	int "Integer division/remainder latency in cycles"
+	range 1 1024
+	default 8
+	help
+	  Sets the default cost of DIV, DIVU, REM and REMU. Override with --div-cost.
+
+config SIM_SHARED_CONFLICTS
+	bool "Charge cycles for shared memory bank conflicts"
+	default y
+	help
+	  Serialize accesses to distinct addresses in the same bank in the cycle model.
+
+config SIM_STRICT_MEM
+	bool "Reject accesses outside known memory regions by default"
+	default n
+	help
+	  With this disabled the simulator warns on unknown regions. --strict-mem
+	  enables checking for an individual run.

@@ -4,67 +4,205 @@
 ; 常量区参数:
 ;   [0]=N(像素数 = W*H)  [4]=stride_elems(= num_warps*8)  [8]=fb_base
 ;   [12]=frame(帧号)     [16]=W_mask(= W-1)               [20]=H_shift(= log2 W)
-;   [24]=box_size(菱形半径, |dx|+|dy| < box_size 为块内)
+;   [24]=box_size(菱形半径, 环绕后的 dx+dy < box_size 为块内)
 ;   [28]=bg0  [32]=bg1(条纹两色)  [36]=box_color
 ; 画布要求: 方形、边长 W 是 2 的幂 ⇒ 用 and/srl 从像素号取出 x/y(非 2 的幂要 divu, 每像素多好几拍)。
 ; 驱动契约: stride_elems 必须严格等于 num_warps*8(理由同 clear.s); 同一份镜像可反复 LAUNCH。
-        lui   r9,  0x2000
-        ld.g  r10, 0(r9)          ; N
-        ld.g  r11, 4(r9)          ; stride_elems
-        ld.g  r12, 8(r9)          ; fb_base
-        ld.g  r13, 12(r9)         ; frame
-        ld.g  r22, 16(r9)         ; W_mask
-        ld.g  r25, 20(r9)         ; H_shift
-        ld.g  r31, 24(r9)         ; box_size
-        ld.g  r4,  36(r9)         ; box color(块颜色)
-        ld.g  r5, 28(r9)          ; bg0、bg1 在一次 LAUNCH 内不变，每个 warp 只读一次
-        ld.g  r6, 32(r9)          ; 两个颜色分属不同的 32B 行
+        lui   r9,  CONST_BASE_HI
+        ; warp 私有的 32B 常量暂存。8 个 lane 合并读取一行，再在片上广播。
         tmov  r16, tid
         wmov  r17, wid
+        slli  r2, r17, 5
+        slli  r1, r16, 2
+        add   r3, r9, r1
+        add   r1, r2, r1
+        ld.g  r4, 0(r3)
+        st.s  0(r1), r4
+        ld.s  r10, 0(r2)          ; N
+        ld.s  r11, 4(r2)          ; stride_elems
+        ld.s  r12, 8(r2)          ; fb_base
+        ld.s  r13, 12(r2)         ; frame
+        ld.s  r22, 16(r2)         ; W_mask
+        ld.s  r25, 20(r2)         ; H_shift
+        ld.s  r31, 24(r2)         ; box_size
+        ld.s  r5, 28(r2)          ; bg0
+        ld.g  r4, 32(r3)          ; 复用同一暂存区读取下一行常量
+        st.s  0(r1), r4
+        ld.s  r6, 0(r2)           ; bg1
+        ld.s  r4, 4(r2)           ; box_color
         slli  r17, r17, 3
         add   r16, r16, r17       ; idx = tid + wid*8
         slli  r18, r16, 2
         add   r18, r18, r12       ; 每 lane 地址 = fb + idx*4
         slli  r19, r11, 2         ; 字节步长 = stride_elems*4
-        addi  r20, r10, -1
-        add   r20, r20, r11
-        divu  r20, r20, r11       ; T = ceil(N/stride) —— 标量循环次数
-        setp.eq p3, r20, r0       ; N = 0 必须显式挡住(否则 do-while 死循环)
+        ; r17 是当前 warp 第一个像素的编号。用它统一判断是否还需下一轮。
+        slli  r7, r13, 2          ; 条纹相位 frame*4
+        slli  r8, r13, 1          ; by = frame*2
+        add   r9, r8, r13         ; bx = frame*3，减法后再对坐标取模
+        ; S = max(W,stride)。当 S 为 2 的幂且分组完整时，按列着色，
+        ; 每一步跨 S 个像素。当 W >= stride，S 就是 W。
+        addi  r14, r22, 1         ; W
+        setp.ltu p1, r14, r11
+        @p1   mov r14, r11          ; 纵向步长 S = max(W,stride)
+        slli  r12, r14, 3         ; 一组 8 个像素跨 8*S
+        addi  r1, r12, -1
+        and   r2, r12, r1         ; 分组跨度必须为 2 的幂
+        and   r1, r10, r1
+        or    r2, r2, r1
+        addi  r1, r10, -1
+        srli  r1, r1, 26          ; 只接受 1..2^26 个像素，防止 dy 向相位进位
+        or    r2, r2, r1
+        setp.ne p1, r2, r0
         ipdom done
-        @p3   br.simt done, done
-        mov   r21, r0             ; i = 0
-loop:
+        @p1   br.simt general, done
+        srl   r20, r14, r25       ; 每步增加的行数
+        mov   r13, r19            ; 下一列组的字节偏移
+        slli  r19, r14, 2         ; 每步增加的字节数
+        slli  r1, r20, 26
+        add   r20, r20, r1        ; 同时推进条纹相位与 y
+        mov   r15, r17            ; 本 warp 在当前列组内的起始像素
+column:
+        and   r23, r16, r22       ; x
+        srl   r24, r16, r25       ; y
+        add   r1, r23, r24
+        add   r1, r1, r7          ; 条纹相位
+        sub   r2, r24, r8         ; y - by
+        ; r1 的高 6 位存条纹相位，符号位恰是原相位 bit 5。
+        ; 低 26 位从非负 dy 开始，迭代中用 W-1 取模，不会向高位进位。
+        slli  r1, r1, 26
+        and   r2, r2, r22
+        or    r1, r1, r2
+        sub   r3, r23, r9
+        and   r3, r3, r22         ; dx
+        setp.ltu p2, r31, r3
+        sub   r3, r31, r3
+        @p2   mov r3, r0            ; dy < max(box_size - dx, 0)
+        mov   r21, r18            ; 当前列的首地址
+        mov   r17, r15
+rows:
+        ; 展开 8 步。每条 st.g 覆盖连续的 8 个像素，组内不需要边界检查。
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        and   r26, r1, r22
+        setp.ltu p2, r26, r3
+        @p2   mov r28, r4
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        and   r26, r1, r22
+        setp.ltu p2, r26, r3
+        @p2   mov r28, r4
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        and   r26, r1, r22
+        setp.ltu p2, r26, r3
+        @p2   mov r28, r4
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        and   r26, r1, r22
+        setp.ltu p2, r26, r3
+        @p2   mov r28, r4
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        and   r26, r1, r22
+        setp.ltu p2, r26, r3
+        @p2   mov r28, r4
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        and   r26, r1, r22
+        setp.ltu p2, r26, r3
+        @p2   mov r28, r4
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        and   r26, r1, r22
+        setp.ltu p2, r26, r3
+        @p2   mov r28, r4
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        and   r26, r1, r22
+        setp.ltu p2, r26, r3
+        @p2   mov r28, r4
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        add   r17, r17, r12
+        setp.ltu p3, r17, r10
+        ipdom next_column
+        @p3   br.simt rows, next_column
+next_column:
+        ; W 大于 stride 时，横向偏移 stride 开始下一列。
+        add   r15, r15, r11
+        add   r16, r16, r11
+        add   r18, r18, r13
+        setp.ltu p3, r15, r14
+        ipdom done
+        @p3   br.simt column, done
+        j     done
+
+general:
+        ; stride 不规则或末组不满时，按原始像素顺序逐 lane 检查边界。
         setp.ltu p1, r16, r10     ; p1 = idx < N(尾部屏蔽)
         ; ── 像素坐标 ──
         and   r23, r16, r22       ; x = idx & (W-1)
         srl   r24, r16, r25       ; y = idx >> log2(W)
         ; ── 背景: 斜条纹, 相位随帧号平移 ──
-        slli  r26, r13, 2         ; frame*4
-        add   r26, r26, r23
+        add   r26, r7, r23
         add   r26, r26, r24       ; x + y + frame*4
-        srli  r26, r26, 5         ; 条纹宽 32 像素
-        andi  r26, r26, 1         ; 0/1
+        andi  r26, r26, 32        ; bit5 选择条纹颜色
         setp.ne p2, r26, r0
         mov   r28, r5
         @p2   mov r28, r6
         ; ── 菱形块: 中心 (bx,by) 沿对角线移动, 用 mod W 实现环绕 ──
-        slli  r29, r13, 1         ; frame*2
-        add   r30, r29, r13       ; frame*3
-        and   r30, r30, r22       ; bx
-        and   r29, r29, r22       ; by
-        sub   r30, r23, r30
+        sub   r30, r23, r9
         and   r30, r30, r22       ; dx = (x - bx) mod W
-        sub   r29, r24, r29
+        sub   r29, r24, r8
         and   r29, r29, r22       ; dy = (y - by) mod W
         add   r30, r30, r29
-        setp.ltu p2, r30, r31     ; p2 = 块内(|dx| + |dy| < box_size ⇒ 菱形)
+        setp.ltu p2, r30, r31     ; p2 = 块内(dx + dy < box_size)
         @p2   mov r28, r4         ; 块颜色覆盖背景
         @p1   st.g 0(r18), r28    ; 写回(尾部谓词屏蔽)
         add   r18, r18, r19
         add   r16, r16, r11
-        addi  r21, r21, 1
-        setp.ne p3, r21, r20
+
+        add   r17, r17, r11
+        setp.ltu p3, r17, r10
         ipdom done
-        @p3   br.simt loop, done
+        @p3   br.simt general, done
 done:
         exit

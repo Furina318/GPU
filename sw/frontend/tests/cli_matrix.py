@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -54,6 +56,28 @@ def md5(path):
     return hashlib.md5(pathlib.Path(path).read_bytes()).hexdigest()
 
 
+def check_perf(ctx, result):
+    """Verify the default path, opt-out, append mode and both SM probes."""
+    log = pathlib.Path(ctx.bin).parent / "perf/kernel-clear.log"
+    previous = log.stat().st_size
+    text = log.read_text().split("=== RTL PERF |")[-1]
+    cycles = re.search(r"共 (\d+) 周期", result.stdout).group(1)
+    if f"work={cycles} frames=1 " not in text or "AXI vs RTL: OK" not in text:
+        return False
+    disabled = ctx.run(["--image", "clear", "--no-perf"])
+    if disabled.returncode or disabled.stdout != result.stdout or log.stat().st_size != previous:
+        return False
+    custom = ctx.path("perf/two-sm.log")
+    for _ in range(2):
+        p = ctx.run(["clear", "--warps", "8", "--perf", "--perf-log", str(custom), "--quiet"])
+        if p.returncode or "性能日志" in p.stderr:
+            return False
+    data = custom.read_text()
+    return (data.count("AXI vs RTL: OK") == 2
+            and len(re.findall(r"^SM[01]\s+[1-9]", data, re.M)) == 4
+            and len(re.findall(r"^A/SM[01]\s+[1-9]", data, re.M)) == 4)
+
+
 # 每个用例: dict(name, args, rc=0, stdin=None, timeout, out=子串, err=子串,
 #                not_out=子串, files=[(相对路径, 最小字节数)], check=callable(ctx, p))
 def cases(backend):
@@ -90,6 +114,9 @@ def cases(backend):
         out="校验通过")
     add("anim-double-sm", ["--image", "anim", "--warps", "8", "--frames", "4",
                            "--check"], out="校验通过")
+    # 24 lane 依次处理 32 列，只有 warp 0 需要第二组。跨多帧检查条纹与坐标回绕。
+    add("anim-columns", ["--image", "anim", "--warps", "3", "--fb", "32x32",
+                         "--frames", "13", "--check"], out="校验通过")
     add("warps-zero", ["--image", "clear", "--warps", "0"], rc=1)
     add("frames", ["--image", "clear", "--frames", "2"])
 
@@ -132,6 +159,7 @@ def cases(backend):
         files=[("out.json", 20)],
         check=lambda c, p: json.loads((c.path("out.json")).read_text())["ok"] is True)
     add("manifest-golden-bad", [], rc=3, err="不符")   # 下面单独构造
+    add("manifest-clear-matmul", ["--manifest", "{work}/clear-matmul.kmeta"], out="通过")
 
     if is_rtl:
         add("fps-view", ["--image", "clear", "--view", "--frames", "1", "--fps", "0"])
@@ -141,6 +169,27 @@ def cases(backend):
         add("scale-vsync", ["--image", "clear", "--view", "--frames", "1",
                             "--scale", "2", "--vsync"])
         add("trace-rtl", ["--image", "clear", "--trace-rtl"])
+        add("perf-default", ["--image", "clear"], err="性能日志", check=check_perf)
+        add("perf-conflict", ["--no-perf", "--perf-log", "{work}/off.log"], rc=1, err="不能和")
+        add("perf-manifest", ["--manifest", MANIFEST, "--perf-log", "{work}/manifest.log"],
+            check=lambda c, p: "AXI vs RTL: OK" in c.path("manifest.log").read_text())
+        add("manifest-ring-wrap", ["--manifest", "{work}/badpkg/long.kmeta"], out="通过")
+        add("perf-hybrid-overlap", ["--manifest", "sw/tests/hybrid_frame/hybrid_frame.kmeta",
+                                    "--perf-log", "{work}/hybrid.log"],
+            check=lambda c, p: re.search(r"\boverlap=[1-9]\d*", c.path("hybrid.log").read_text())
+            is not None and "AXI vs RTL: OK" in c.path("hybrid.log").read_text())
+        add("launch-sem", ["clear", "--fb", "37x1", "--frames", "3", "--fps", "0",
+                           "--dump", "0x03000000,1,{work}/sem.bin"], out="校验通过",
+            check=lambda c, p: int.from_bytes(c.path("sem.bin").read_bytes(), "little") == 3)
+        # 64 像素，24 lane，通用路径的最后一轮只有部分 warp 有效。
+        add("anim-tail", ["anim", "--warps", "3", "--fb", "8x8", "--frames", "3",
+                                 "--fps", "0", "--dump", "0x10000100,32,{work}/tail.bin"],
+            out="校验通过", check=lambda c, p: c.path("tail.bin").read_bytes() == bytes(128))
+        add("perf-scene", ["--scene", "gfx2d", "--frames", "2", "--perf-log", "{work}/scene.log"],
+            check=lambda c, p: "frames=2 " in c.path("scene.log").read_text()
+            and "AXI vs RTL: OK" in c.path("scene.log").read_text())
+        add("perf-failed", ["matmul", "--warps", "8", "--perf-log", "{work}/error.log"],
+            rc=1, check=lambda c, p: "exit=1 " in c.path("error.log").read_text())
         add("fst", ["--image", "clear", "--fst", "{work}/wave.fst"],
             files=[("wave.fst", 1)])
         add("vcd", ["--image", "clear", "--vcd", "{work}/wave.vcd"], rc=1, err="trace")
@@ -190,6 +239,8 @@ def build_special(ctx, C):
     shutil.copytree(ROOT / "sw/tests/gfx2d_ops", pkg)
     (pkg / "bad.golden").write_bytes(b"\0" * 3072 * 4)
     text = (pkg / "gfx2d_ops.kmeta").read_text()
+    # 追加一整圈命令，若未先提交就回卷，会覆盖绘图指令。
+    (pkg / "long.kmeta").write_text(text + "\n" + "cmd flush\n" * 64)
     lines = []
     for ln in text.splitlines():
         if ln.startswith("check "):
@@ -200,6 +251,21 @@ def build_special(ctx, C):
     for c in C:
         if c["name"] == "manifest-golden-bad":
             c["args"] = ["--manifest", str(pkg / "bad.kmeta"), "--quiet"]
+
+    # 两个镜像共用上传地址。先用 clear 写出全 1.0 的 B，再用 matmul 算前 8 行。
+    # K 块按 24、16、8、0 累加时先抵消大数，结果是 0.25。升序则会舍入为 0。
+    images = ROOT / "sim/simulator/build"
+    a = [0.0] * 32
+    a[0], a[8], a[24] = 0.25, 2**26, -(2**26)
+    (work / "a.bin").write_bytes(b"".join(struct.pack("<f", x) * 32 for x in a))
+    (work / "c.golden").write_bytes(struct.pack("<f", 0.25) * (8 * 32))
+    (work / "clear-matmul.kmeta").write_text(
+        "schema 2\nname clear_matmul\nmem 0x10001000 file=a.bin\n"
+        f"image {images}/clear.bin\nparam 0 1024\nparam 4 0x3f800000\nparam 8 32\n"
+        "param 12 0\nparam 16 0\nlaunch warps=4\n"
+        f"image {images}/matmul.bin\nparam 0 0x10001000\nparam 4 0x10000000\n"
+        "param 8 0x10002000\nparam 12 32\nparam 16 32\nparam 20 32\nparam 24 8\n"
+        "launch warps=1\ncheck 0x10002000 words=256 file=c.golden\n")
 
     # cp-script: 2D 引擎的最小命令流(配 64x48 视口)
     if ctx.backend == "simu":

@@ -9,12 +9,12 @@
 
 namespace simu {
 
-constexpr uint32_t IMG_MAGIC       = 0x53474B31;             // "SGK1"
-constexpr uint32_t IMG_HDR_BYTES   = 32;         
-constexpr uint32_t RESET_VECTOR    = 0x0;                    // 指令 SRAM 内的 PC 起点
-constexpr uint32_t KERNEL_IMG_BASE = 0x0200'1000;            // 全局内存里的内核镜像区
-constexpr uint32_t CONST_SIZE      = 0x1000;                 // 常量区 4KB
-constexpr uint32_t MMIO_END        = 0x0000'1000;            
+using gpu::cfg::IMG_MAGIC;
+using gpu::cfg::IMG_HDR_BYTES;
+using gpu::cfg::KERNEL_IMG_BASE;
+using gpu::cfg::CONST_SIZE;
+using gpu::cfg::MMIO_END;
+constexpr uint32_t RESET_VECTOR = gpu::cfg::RESET_PC;
 constexpr int      INSTR_WORDS     = INSTR_SRAM_SIZE / 4;    // 4096 条 = 16KB
 
 enum class MemErr { NONE, ALIGN, OOB, NO_SM };

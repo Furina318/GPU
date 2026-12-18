@@ -530,7 +530,9 @@ async def test_kernel_gouraud(dut):
     done, err, _pc = await run_kernel(dut, src, gmem=gmem)
     sb.check_int(done, 1, "sm_done")
     sb.check_int(err, 0, "sm_error")
-    sb.check_int(len(gmem.reqs), 10 + 6, "常量 10 笔，顶点 6 笔")
+    sb.check_int(len(gmem.reqs), 3 + 6, "常量 3 笔，顶点 6 笔")
+    sb.check_int(gmem.reqs.count(0x0200_0000 >> 5), 1, "首行 8 个常量只读一次")
+    sb.check_int(gmem.reqs.count(0x0200_0020 >> 5), 2, "ty 和步长各读一次")
     sb.check_int(len(gmem.writes), 6, "合并写 6 笔")
     for i in range(8):
         # 这些取值在 f32 与 f64 下都精确 ⇒ 直接用 double 算再取位模式即可
@@ -644,6 +646,20 @@ async def test_relaunch(dut):
     sb.check_int(gb.peek(0x1000_0010), 100, "第二个内核真的执行了")
 
     sb.report()
+
+
+@cocotb.test()
+async def test_relaunch_fewer_warps(dut):
+    """4 → 1 warp 时，未重启的 warp 不应把上一次 exit 后的预取交给译码。"""
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    # 在第一段程序末尾预置一条非法指令，确保误执行能被观察到。
+    first = "addi r1, r0, 5\nexit\n"
+    await load_image(dut, assemble(first).image() + b"\xff" * 4)
+    for src, warps in ((first, 4), ("addi r1, r0, 6\nexit\n", 1)):
+        done, err, pc = await run_kernel(dut, src, num_warps=warps)
+        assert done and not err, f"warps={warps} done={done} err={err} pc={pc:#x}"
 
 
 # ---------------------------------------------------------------------------

@@ -81,11 +81,13 @@ ARGS   ?=
 # 运行入口: 不 cd(镜像由测试台自己按名字找), 参数原样透传
 RUN := $(abspath $(BIN))
 
-.PHONY: all run lint check check-cli demo demo-headless scene2d clean images clear gouraud matmul abs anim
+.PHONY: all run lint check check-cli bench demo demo-headless scene2d clean images clear gouraud matmul abs anim
 
 all: $(BIN)
 
-$(BIN): rtl/gpu_system.sv tb_main.cpp $(SRCS) $(wildcard $(ROOT)/sw/frontend/*.h) \
+include $(ROOT)/sw/gpu_config.mk
+
+$(BIN): $(GPU_HEADER) $(GPU_DEFINES) rtl/gpu_system.sv tb_main.cpp perf_monitor.h perf.vlt $(SRCS) $(wildcard $(ROOT)/sw/frontend/*.h) \
         $(wildcard $(ROOT)/sw/kernels/*.h) $(wildcard $(ROOT)/sw/verify/*.h) \
         $(wildcard $(ROOT)/sw/driver/*.h) $(wildcard $(ROOT)/sw/api/*.h) \
         $(wildcard $(ROOT)/sw/demo/*.h)
@@ -93,10 +95,10 @@ $(BIN): rtl/gpu_system.sv tb_main.cpp $(SRCS) $(wildcard $(ROOT)/sw/frontend/*.h
 	$(VERILATOR) --cc --exe --build $(VERILATOR_FLAGS) \
 	    --top-module gpu_system $(RTL_INC) \
 	    --Mdir $(OBJ_DIR) -o $(abspath $(BIN)) \
-	    $(SRCS) tb_main.cpp \
+	    perf.vlt $(SRCS) tb_main.cpp \
 	    -CFLAGS "$(CXXFLAGS) $(DEFS) -I$(ROOT)/sw" -LDFLAGS "$(LDFLAGS)"
 
-lint:
+lint: $(GPU_HEADER)
 	$(VERILATOR) --lint-only -Wall --top-module gpu_system $(RTL_INC) $(SRCS)
 
 images:
@@ -164,6 +166,9 @@ check: $(BIN) images
 ## make check-cli → 逐个选项跑真实二进制(与模拟器共用同一份矩阵)
 check-cli: $(BIN) images
 	@python3 $(ROOT)/sw/frontend/tests/cli_matrix.py --bin $(RUN) --backend rtl
+
+bench: $(BIN) images
+	@python3 bench.py $(if $(BASELINE),--baseline "$(BASELINE)")
 
 clean:
 	rm -rf $(BUILD)

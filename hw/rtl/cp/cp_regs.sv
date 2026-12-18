@@ -2,10 +2,10 @@
 
 module cp_regs import cp_pkg::*; #(
     parameter logic [31:0] QUEUE_BASE_DEF = `CMD_QUEUE_BASE,
-    parameter logic [31:0] QUEUE_SIZE_DEF = 32'd4096,
-    parameter logic [31:0] SEM_BASE_DEF   = 32'h0300_0000,
+    parameter logic [31:0] QUEUE_SIZE_DEF = `CMD_QUEUE_SIZE,
+    parameter logic [31:0] SEM_BASE_DEF   = `SEM_BASE,
     parameter logic [31:0] FB_BASE_DEF    = `FB_BASE,
-    parameter logic [31:0] TIMEOUT_DEF    = 32'h0010_0000
+    parameter logic [31:0] TIMEOUT_DEF    = `CP_TIMEOUT_CYCLES
 ) (
     input  wire         clk              ,
     input  wire         rst              ,
@@ -122,7 +122,14 @@ module cp_regs import cp_pkg::*; #(
 
     function automatic logic [31:0] read_reg(input logic [11:0] a);
         case (a)
-            {4'h0, `MMIO_CP_STATUS}:       return {29'h0, cp_error != CPERR_NONE, busy_i, idle_i};
+            {4'h0, `MMIO_CP_STATUS}: begin
+                logic [31:0] status;
+                status = '0;
+                status[`CP_STATUS_BIT_IDLE]  = idle_i;
+                status[`CP_STATUS_BIT_BUSY]  = busy_i;
+                status[`CP_STATUS_BIT_ERROR] = cp_error != CPERR_NONE;
+                return status;
+            end
             {4'h0, `MMIO_CP_ERROR}:        return {28'h0, cp_error};
             {4'h0, `MMIO_CMD_HEAD}:        return head;
             {4'h0, `MMIO_CMD_TAIL}:        return tail;

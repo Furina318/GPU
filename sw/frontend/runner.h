@@ -102,9 +102,22 @@ inline int run_manifest(const Manifest& m, Backend& be, const RunOptions& opt,
     be.begin();
     be.set_view(m.view);
 
-    // 1. 按文件顺序执行: 铺数据 / 内核 / 2D 命令。混合帧就靠这个顺序表达
-    //    (例如 先 FILL 背景 → 再 LAUNCH 着色 → 再 BLIT 前景 → 最后 FLUSH)。
+    // 两个后端都在 host 侧直接写数据和镜像，CP 在敲门后才读取它们。
+    // 后续 mem 或复用镜像槽之前提交前一批，独立的 2D 与内核仍可一起提交。
+    auto drain = [&]() {
+        std::string err;
+        if (be.run(max_cycles, &err)) return true;
+        res->error = "运行失败: " + err;
+        res->exit_code = kUsage;
+        return false;
+    };
+    bool pending = false, image_pending = false;
     for (const Action& a : m.actions) {
+        if ((pending && a.kind == Action::kMem) || (image_pending && a.kind == Action::kKernel)) {
+            if (!drain()) return res->exit_code;
+            be.begin();
+            pending = image_pending = false;
+        }
         if (a.kind == Action::kMem) {
             std::vector<uint8_t> bytes;
             const std::string p = m.path_of(a.mem.file);
@@ -126,6 +139,7 @@ inline int run_manifest(const Manifest& m, Backend& be, const RunOptions& opt,
             if (!opt.quiet)
                 std::printf("[manifest] 输入 %s → 0x%08x (%zu 字)\n", p.c_str(), a.mem.addr, bytes.size() / 4);
         } else if (a.kind == Action::kKernel) {
+            pending = image_pending = true;
             const std::string p = m.path_of(a.kern.image);
             std::string err;
             if (!be.kernel_image(a.kern, p, &err)) {
@@ -137,6 +151,7 @@ inline int run_manifest(const Manifest& m, Backend& be, const RunOptions& opt,
                 std::printf("[manifest] 内核 %s: warps=%u%s\n", p.c_str(), a.kern.warps,
                             a.kern.has_flags ? " (flags 显式)" : "");
         } else {
+            pending = true;
             std::string err;
             if (!be.submit_2d(a.cmd.op, a.cmd.args, a.cmd.flags, &err)) {
                 res->error = "提交 2D 命令 " + hex32(a.cmd.op) + " 失败: " + err;
@@ -146,13 +161,7 @@ inline int run_manifest(const Manifest& m, Backend& be, const RunOptions& opt,
         }
     }
 
-    // 3. 跑到 CP 空闲
-    std::string err;
-    if (!be.run(max_cycles, &err)) {
-        res->error = "运行失败: " + err;
-        res->exit_code = kUsage;
-        return res->exit_code;
-    }
+    if (!drain()) return res->exit_code;
     res->cycles = be.cycles();
 
     // 4. 逐项校验

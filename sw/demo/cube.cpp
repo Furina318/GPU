@@ -40,8 +40,8 @@
 
 namespace {
 
-constexpr uint32_t VTX_BASE   = 0x8000'0000u;   // 顶点缓冲(DDR)
-constexpr uint32_t DEPTH_BASE = 0x8000'8000u;   // 深度缓冲
+constexpr uint32_t VTX_BASE   = gpu::cfg::DDR_BASE;   // 顶点缓冲(DDR)
+constexpr uint32_t DEPTH_BASE = gpu::cfg::DDR_BASE + 0x8000u;   // 深度缓冲
 constexpr uint32_t TRI_COUNT  = 12;             // 立方体 6 面 × 2
 constexpr uint32_t VTX_COUNT  = TRI_COUNT * 3;
 

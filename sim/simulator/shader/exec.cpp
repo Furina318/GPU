@@ -29,15 +29,15 @@ const char* sm_err_name(SmErr e) {
     return "?";
 }
 
-static const uint32_t LAUNCH_F_USES_BARRIER       = 1u << 0;
-static const uint32_t LAUNCH_F_USES_SHARED        = 1u << 1;
-static const uint32_t LAUNCH_F_REQUIRES_SINGLE_SM = 1u << 3;
+static const uint32_t LAUNCH_F_USES_BARRIER       = 1u << gpu::cfg::FLAG_USES_BARRIER;
+static const uint32_t LAUNCH_F_USES_SHARED        = 1u << gpu::cfg::FLAG_USES_SHARED;
+static const uint32_t LAUNCH_F_REQUIRES_SINGLE_SM = 1u << gpu::cfg::FLAG_REQUIRES_SINGLE_SM;
 
 // CMDS.md §8.1
-static const uint32_t CPERR_CMD_ERROR      = 1;
-static const uint32_t CPERR_LAUNCH_REJECT  = 2;
-static const uint32_t CPERR_ILLEGAL_STATE  = 5;
-static const uint32_t CPERR_STALE_SM_ERROR = 6;
+static const uint32_t CPERR_CMD_ERROR      = gpu::cfg::CPERR_CMD;
+static const uint32_t CPERR_LAUNCH_REJECT  = gpu::cfg::CPERR_LAUNCH_REJECT;
+static const uint32_t CPERR_ILLEGAL_STATE  = gpu::cfg::CPERR_ILLEGAL_STATE;
+static const uint32_t CPERR_STALE_SM_ERROR = gpu::cfg::CPERR_STALE_SM_ERROR;
 
 static int sms_used(uint32_t nw) { return int((nw + WARPS_PER_SM - 1) / WARPS_PER_SM); }
 
@@ -461,7 +461,9 @@ const char* Machine::region_name(uint32_t addr) const {
     if (cp_) { qb = cp_->queue_base(); qs = cp_->queue_size(); }
     if (addr >= qb && addr - qb < qs) return "命令队列";
     if (addr >= CONST_BASE && addr - CONST_BASE < CONST_SIZE) return "常量区";
-    if (addr >= KERNEL_IMG_BASE && addr - KERNEL_IMG_BASE < 0x7000) return "内核镜像区";
+    if (addr >= KERNEL_IMG_BASE && addr - KERNEL_IMG_BASE < gpu::cfg::KERNEL_IMG_SIZE) return "内核镜像区";
+    const uint32_t sem = cp_ ? cp_->sem_base() : SEM_BASE_DEFAULT;
+    if (addr >= sem && addr - sem < gpu::cfg::SEM_SIZE) return "信号量区";
     if (addr >= fb_base && addr - fb_base < fb_size) return "帧缓冲";
     if (addr >= DDR_BASE) return "DDR";
     return nullptr;
@@ -697,11 +699,11 @@ bool Machine::execute_one(Warp& w, const DecodedInst& d, uint32_t& next_pc, uint
         if (d.is_shared) {
             // 每个 bank 这一拍要服务的**不同地址**数;每个 bank 串行服务 1 个地址 ⇒ 额外拍数 = Σ(不同地址数 − 1),
             // 只对非空 bank 求和(空 bank 不能减 1,否则单个 bank 的冲突会被空 bank 抵消成 0)
-            std::set<uint32_t> per_bank[8];
+            std::set<uint32_t> per_bank[gpu::cfg::SHARED_BANKS];
             for (int l = 0; l < WARP_SIZE; ++l)
-                if (eff >> l & 1) per_bank[(addr[l] >> 2) & 7].insert(addr[l]);
+                if (eff >> l & 1) per_bank[(addr[l] >> 2) % gpu::cfg::SHARED_BANKS].insert(addr[l]);
             int conflicts = 0;
-            for (int b = 0; b < 8; ++b)
+            for (int b = 0; b < gpu::cfg::SHARED_BANKS; ++b)
                 if (!per_bank[b].empty()) conflicts += int(per_bank[b].size()) - 1;
             if (conflicts > 0 && model.shared_conflicts) {
                 extra = uint32_t(conflicts);

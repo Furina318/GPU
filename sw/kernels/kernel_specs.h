@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include "generated/gpu_config.h"
+
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -22,7 +24,7 @@
 namespace gpu {
 namespace kernels {
 
-constexpr uint32_t kLanesPerWarp = 8;
+constexpr uint32_t kLanesPerWarp = gpu::cfg::WARP_SIZE;
 
 enum class Src : uint8_t {
     kImm = 0,
@@ -100,8 +102,8 @@ static const Param kClearParams[] = {
 };
 
 static const Param kGouraudParams[] = {
-    {  0, Src::kImm, 0x1000'0000u },              // in_base(顶点输入缓冲)
-    {  4, Src::kImm, 0x1000'1000u },              // out_base(顶点输出缓冲)
+    {  0, Src::kImm, gpu::cfg::FB_BASE },              // in_base(顶点输入缓冲)
+    {  4, Src::kImm, gpu::cfg::FB_BASE + 0x1000u },              // out_base(顶点输出缓冲)
     {  8, Src::kImm, 32 },                        // N ≤ num_warps*8
     { 12, Src::kF32, fbits(1.5f) },               // m00
     { 16, Src::kF32, fbits(0.25f) },              // m01
@@ -113,14 +115,14 @@ static const Param kGouraudParams[] = {
 };
 
 static const Param kAbsParams[] = {
-    { 0, Src::kImm, 0x1000'0000u },               // base(输入缓冲, 结果原地写回)
+    { 0, Src::kImm, gpu::cfg::FB_BASE },               // base(输入缓冲, 结果原地写回)
     { 4, Src::kImm, 32 },                         // N
 };
 
 static const Param kAnimParams[] = {
     {  0, Src::kFbPixels, 0 },                    // N
     {  4, Src::kWarpsLanes, 0 },                  // stride_elems(驱动契约)
-    {  8, Src::kImm, 0x1000'0000u },              // fb_base
+    {  8, Src::kImm, gpu::cfg::FB_BASE },              // fb_base
     { 12, Src::kImm, 0 },                         // frame(host 每帧改这一个字)
     { 16, Src::kFbWm1, 0 },                       // W_mask
     { 20, Src::kLog2FbW, 0 },                     // H_shift
@@ -131,9 +133,9 @@ static const Param kAnimParams[] = {
 };
 
 static const Param kMatmulParams[] = {
-    {  0, Src::kImm, 0x1000'0000u },              // a_base(A 列主序, M×K)
-    {  4, Src::kImm, 0x1000'1000u },              // b_base(B 行主序, K×N)
-    {  8, Src::kImm, 0x1000'2000u },              // c_base(C 行主序, M×N)
+    {  0, Src::kImm, gpu::cfg::FB_BASE },              // a_base(A 列主序, M×K)
+    {  4, Src::kImm, gpu::cfg::FB_BASE + 0x1000u },              // b_base(B 行主序, K×N)
+    {  8, Src::kImm, gpu::cfg::FB_BASE + 0x2000u },              // c_base(C 行主序, M×N)
     { 12, Src::kImm, 32 },                        // M
     { 16, Src::kImm, 32 },                        // N(内核要求 32)
     { 20, Src::kImm, 32 },                        // K

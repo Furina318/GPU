@@ -10,7 +10,7 @@
 
 module cp import cp_pkg::*; #(
     parameter logic [31:0] QUEUE_BASE_DEF = `CMD_QUEUE_BASE,
-    parameter logic [31:0] QUEUE_SIZE_DEF = 32'd4096,
+    parameter logic [31:0] QUEUE_SIZE_DEF = `CMD_QUEUE_SIZE,
     parameter bit          HAS_GEMM       = 1'b1,
     parameter int          LINE_WORDS     = 16                 // 64B 行
 ) (
@@ -274,7 +274,7 @@ module cp import cp_pkg::*; #(
     wire       eng_status_err = eng_status_sel[ENG_ST_ERROR];
     wire       eng_status_ok  = eng_status_sel[ENG_ST_DONE] && !eng_status_sel[ENG_ST_BUSY];
     wire       timeout_hit    = (timeout_cnt >= timeout_cycles);   // 所有等待态共用
-    wire       is_2d_op       = (op_q >= 8'h10) && (op_q <= 8'h17);
+    wire       is_2d_op       = (op_q >= `CMD_2D_FILL) && (op_q <= `CMD_2D_SET_PALETTE);
 
     // 异步 LAUNCH 的完成监视(只看异步 LAUNCH 涉及的 SM 组)
     wire [3:0] async_sm_err   = (async_sm_sel_q[0] ? sm0_error : 4'h0) |
@@ -310,7 +310,7 @@ module cp import cp_pkg::*; #(
         if ((bank_mask[bank] & inv) != inv) return CPERR_CMD;            // 涉及的 SM 都装过镜像
         if (img_flags[bank][3:0] != lflags) return CPERR_CMD;            // flags 与镜像头逐位一致
         if ((lflags[FLAG_USES_BARRIER] | lflags[FLAG_USES_SHARED] |
-             lflags[FLAG_REQUIRES_SINGLE_SM]) && (nw > 4'd4))
+             lflags[FLAG_REQUIRES_SINGLE_SM]) && (nw > `WARPS_PER_SM))
             return CPERR_LAUNCH_REJECT;                                  // 单 SM 语义却跨了 SM
         return CPERR_NONE;
     endfunction
@@ -325,7 +325,7 @@ module cp import cp_pkg::*; #(
     wire wr_reg_bad_value = (wr_que_base & ~que_base_val_ok) |
                             (wr_que_size & ~que_size_val_ok);
 
-    wire [1:0] sm_sel_c = (cmd_w[3][3:0] > 4'd4) ? 2'b11 : 2'b01;
+    wire [1:0] sm_sel_c = (cmd_w[3][3:0] > `WARPS_PER_SM) ? 2'b11 : 2'b01;
     wire [3:0] launch_err_c = launch_check(cmd_w[2], cmd_w[3][3:0], cmd_w[4][3:0],
                                            sm_sel_c, loaded_bank);
 
@@ -1123,7 +1123,7 @@ module cp import cp_pkg::*; #(
                     end
 
                     `CMD_GEMM, `CMD_2D_FILL, `CMD_2D_BLIT, `CMD_2D_DRAW,
-                    `CMD_2D_SET_REG, `CMD_2D_FLUSH, 8'h15, 8'h16, 8'h17: begin
+                    `CMD_2D_SET_REG, `CMD_2D_FLUSH, `CMD_2D_DRAW_INDEXED, `CMD_2D_BLIT_STRETCH, `CMD_2D_SET_PALETTE: begin
                         eng_sel_q    <= dec_engine;     // cmd_decode 已按 opcode 定好引擎
                         eng_hdr_sent <= 1'b0;
                         idx          <= 12'd2;

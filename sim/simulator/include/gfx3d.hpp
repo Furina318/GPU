@@ -38,9 +38,9 @@ enum : uint16_t {
 
 // ── GFX.md §10.4: 命令 opcode(长度=字, 参数从 word2 起) ──
 enum : uint8_t {
-    G3_CMD_SET_REG = 0x1A,  // 4 字: {offset, value}
-    G3_CMD_CLEAR   = 0x1B,  // 6 字: {color, depth_bits, 0, 0}
-    G3_CMD_DRAW    = 0x1C,  // 8 字: {vtx_addr, vtx_count, fmt|prim<<8, flags, 0, 0}
+    G3_CMD_SET_REG = gpu::cfg::CMD_3D_SET_REG,  // 4 字: {offset, value}
+    G3_CMD_CLEAR   = gpu::cfg::CMD_3D_CLEAR,  // 6 字: {color, depth_bits, 0, 0}
+    G3_CMD_DRAW    = gpu::cfg::CMD_3D_DRAW,  // 8 字: {vtx_addr, vtx_count, fmt|prim<<8, flags, 0, 0}
 };
 
 // 顶点格式(GFX.md §10.2): 8×f32 = 32B = {x, y, z, w, r, g, b, a}

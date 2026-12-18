@@ -136,6 +136,15 @@ static int test_image()
         const driver::ImageHeader rh = driver::parse_header(real);
         CHECK(driver::check_image(real, rh) == driver::ImageError::kOk);
         CHECK(rh.entry_off == 32);
+        FakePort port;
+        api::Gpu gpu(port);
+        CHECK(gpu.enqueue_kernel("sim/simulator/build/clear.bin"));
+        CHECK(gpu.image().entry_off == rh.entry_off);
+        CHECK(gpu.launch({32, 0, 32}));
+        CHECK(port.doorbells == 0);
+        CHECK(gpu.flush_and_wait() == 0 && port.doorbells == 1);
+        CHECK(gpu.load_kernel("sim/simulator/build/clear.bin"));
+        CHECK(port.doorbells == 2);
     }
     return 0;
 }
@@ -176,8 +185,10 @@ static int test_api()
     FakePort p;
     api::Gpu gpu(p);
     gpu.set_warps(4);
+    CHECK(!gpu.enqueue_kernel("") && !gpu.error().empty());
 
     CHECK(gpu.push(cmd::nop(4)));                        // 只排队
+    CHECK(gpu.error().empty());
     CHECK(gpu.flush_and_wait(1000) == 0);                // 敲门(假平台恒 IDLE)
     CHECK(p.doorbells == 1);
     CHECK(p.regs[driver::kRegCmdTail] == gpu.tail());    // CMD_TAIL = 环内绝对地址

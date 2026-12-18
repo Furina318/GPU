@@ -95,7 +95,7 @@ inline ImageHeader parse_header(const std::vector<uint8_t>& b)
 {
     ImageHeader h;
     const uint32_t* w = reinterpret_cast<const uint32_t*>(b.data());   // 小端对齐读
-    if (b.size() >= 32) {
+    if (b.size() >= cmd::IMG_HDR_BYTES) {
         h.magic = w[0]; h.entry_off = w[1]; h.size_bytes = w[2]; h.flags = w[3];
         h.crc32 = w[4]; h.payload = w[5];   h.reserved[0] = w[6]; h.reserved[1] = w[7];
     }
@@ -131,9 +131,9 @@ inline const char* image_error_name(ImageError e)
 // 校验一份镜像(与 CP 的 LOAD_KERNEL/ST_LOADK_ND 判据一致, 但更早失败)
 inline ImageError check_image(const std::vector<uint8_t>& b, const ImageHeader& h, uint32_t expect_size = 0)
 {
-    if (b.size() < 32)                              return ImageError::kTooSmall;
+    if (b.size() < cmd::IMG_HDR_BYTES)                              return ImageError::kTooSmall;
     if (h.magic != cmd::IMG_MAGIC)                return ImageError::kMagic;
-    if ((h.entry_off & 3u) || h.entry_off < 32u || h.entry_off > h.size_bytes)
+    if ((h.entry_off & 3u) || h.entry_off < cmd::IMG_HDR_BYTES || h.entry_off > h.size_bytes)
         return ImageError::kEntryAlign;
     if (h.size_bytes != b.size())                   return ImageError::kSizeMismatch;
     if (expect_size && h.size_bytes != expect_size) return ImageError::kSizeMismatch;

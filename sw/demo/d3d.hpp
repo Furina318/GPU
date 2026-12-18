@@ -33,10 +33,10 @@ namespace d3d {
 
 // ─────────────────────────────── 基础 ───────────────────────────────
 
-constexpr uint32_t kFbBase    = 0x1000'0000u;   // 帧缓冲(与 Machine::fb_base 一致)
-constexpr uint32_t kVtxBase   = 0x8000'0000u;   // 顶点缓冲(DDR, ≥MMIO_END 且 4B 对齐)
-constexpr uint32_t kVtxBase2  = 0x8000'4000u;   // 第二块顶点缓冲(分屏 demo: 一份几何画两次)
-constexpr uint32_t kDepthBase = 0x8010'0000u;   // 深度缓冲
+constexpr uint32_t kFbBase    = gpu::cfg::FB_BASE;   // 帧缓冲(与 Machine::fb_base 一致)
+constexpr uint32_t kVtxBase   = gpu::cfg::DDR_BASE;   // 顶点缓冲(DDR, ≥MMIO_END 且 4B 对齐)
+constexpr uint32_t kVtxBase2  = gpu::cfg::DDR_BASE + 0x4000u;   // 第二块顶点缓冲(分屏 demo: 一份几何画两次)
+constexpr uint32_t kDepthBase = gpu::cfg::DDR_BASE + 0x100000u;   // 深度缓冲
 constexpr uint32_t kVtxBytes  = 32;            // 8 × f32: x,y,z,w,r,g,b,a
 
 // 3D 命令的长度(GFX.md §10.4)

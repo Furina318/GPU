@@ -34,7 +34,7 @@ sim/run-sim/build/run_sim     --manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta --js
 | 参数与校验 | `--param OFF=VAL`(可重复)、`--check` / `--no-check`、`--init` / `--no-init`、`--max-cycles N` |
 | 输出 | `--dump A,L[,FILE]`(可重复)、`--fb-out FILE`(PPM)、`--fb-base ADDR`、`--w N --h N`、`--scale N`、`--ascii[--ascii-cols/rows]`、`--ppm-dir DIR`、`--quiet`、`--log FILE` |
 | 清单测试 | `--manifest FILE`、`--json FILE`、`--update-golden` |
-| 后端专属 | simu:`--debug/-d`、`--direct`、`--cp-script FILE`、`--cp-fill`、`--write-word`、`--load-extra`、`--strict-mem`、`--div-cost`、`--dump-regs`;**rtl**:`--fst FILE`、`--vcd FILE`、`--trace-rtl` |
+| 后端专属 | simu:`--debug/-d`、`--direct`、`--cp-script FILE`、`--cp-fill`、`--write-word`、`--load-extra`、`--strict-mem`、`--div-cost`、`--dump-regs`;**rtl**:`--fst FILE`、`--vcd FILE`、`--trace-rtl`、[`--perf`（默认开启）、`--no-perf`、`--perf-log FILE`](../../sim/run-sim/README.md#软件性能日志) |
 
 约定:
 

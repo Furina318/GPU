@@ -35,7 +35,9 @@
 
 ## 2. 快速开始
 
-依赖:Python 3、g++(C++17)、make;RTL 仿真另需 Verilator(由 `tb/` 自带的固定版本提供,见第 3 节)。SDL2 可选,只影响帧缓冲窗口显示。
+硬件接口统一维护在 [defines.vh](hw/rtl/defines.vh)，软件模拟选项在 [Kconfig](sim/simulator/Kconfig)。调整方法和限制见[配置指南](docs/CONFIG.md)。
+
+需要 Python 3、g++（C++17）和 make。C++ 模拟器还需 Linux Kconfig 的 `conf`，常见 Linux headers 或 linux-kbuild 包中已包含该工具。RTL 仿真使用 Verilator，见第 3 节。SDL2 仅用于可选的帧缓冲窗口。
 
 ```bash
 # 1) C++ 全系统模拟器:汇编内核并运行

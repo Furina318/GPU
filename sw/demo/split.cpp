@@ -121,8 +121,8 @@ int main(int argc, char** argv) {
         const auto set2d = [&](uint32_t off, uint32_t val) {
             return g.push(gpu::cmd::two_d(gpu::cmd::kOp2dSetReg, {off, val}));
         };
-        if (!set2d(0x00, uint32_t(o.w)) || !set2d(0x04, uint32_t(o.h)) || !set2d(0x08, 0) ||
-            !set2d(0x0c, 0) || g.flush_and_wait() != 0) {
+        if (!set2d(gpu::cfg::GFX_REG_FB_WIDTH, uint32_t(o.w)) || !set2d(gpu::cfg::GFX_REG_FB_HEIGHT, uint32_t(o.h)) || !set2d(gpu::cfg::GFX_REG_FB_STRIDE, 0) ||
+            !set2d(gpu::cfg::GFX_REG_FB_FORMAT, 0) || g.flush_and_wait() != 0) {
             std::fprintf(stderr, "2D 寄存器下发失败: %s\n", g.error().c_str());
             return 1;
         }

@@ -98,7 +98,7 @@ module core import core_pkg::*; #(
     logic [3:0]             smem_conflict;
     logic                   smem_err_align, smem_err_oob;
 
-    shared_mem #(.SIZE_BYTES(`SHARED_MEM_SIZE), .LANES(LANES), .BANKS(8)) u_smem (
+    shared_mem #(.SIZE_BYTES(`SHARED_MEM_SIZE), .LANES(LANES), .BANKS(`SHARED_BANKS)) u_smem (
         .clk            (clk),
         .rst            (rst),
         .req_valid      (smem_req_valid),
@@ -332,7 +332,8 @@ module core import core_pkg::*; #(
             // 原来它是寄存器(离开 W_IDLE 时清 0、回到 W_IDLE 后下一拍才置 1),
             // 于是每取一条指令都白等一拍 —— 组合化之后取指到译码少一拍。
             logic                   fet_out_ready;
-            assign fet_out_ready = (wst == W_IDLE) && !dec_in_v;
+            // 缩减 launch_warps 后，未重启的 warp 可能仍握有上次 exit 之后的预取。
+            assign fet_out_ready = warp_run[W] && (wst == W_IDLE) && !dec_in_v;
             logic [31:0]            f_pc, f_inst;
             logic [LANES-1:0]       f_inst_mask;
             logic [31:0]            f_target_pc;
@@ -635,11 +636,11 @@ module core import core_pkg::*; #(
             logic [31:0] err_pc_now;
             always_comb begin : err_sel
                 err_now      = f_err_imem | f_err_simt_ovf | f_err_no_recov | f_err_internal;
-                err_code_now = 4'd8;
+                err_code_now = `SMERR_INTERNAL;
                 err_pc_now   = f_fault_pc;
-                if (f_err_imem)        err_code_now = 4'd1;
-                else if (f_err_simt_ovf) err_code_now = 4'd2;
-                else if (f_err_no_recov) err_code_now = 4'd5;
+                if (f_err_imem)        err_code_now = `SMERR_ILLEGAL_INSTR;
+                else if (f_err_simt_ovf) err_code_now = `SMERR_SIMT_OVF;
+                else if (f_err_no_recov) err_code_now = `SMERR_NO_RECOV;
             end
 
             // ---------------- 每 warp 控制 ----------------
@@ -707,13 +708,13 @@ module core import core_pkg::*; #(
                             W_EXEC: begin
                                 if (dec_lat.illegal) begin
                                     warp_err_pulse[W] <= 1'b1;
-                                    warp_err_code[W]  <= 4'd1;
+                                    warp_err_code[W]  <= `SMERR_ILLEGAL_INSTR;
                                     warp_err_pc[W]    <= dec_lat.pc;
                                     wst               <= W_EXIT;
                                 end else if (dec_lat.is_barrier) begin
                                     if (!(&mask_lat) || !stack_empty_lat) begin
                                         warp_err_pulse[W] <= 1'b1;
-                                        warp_err_code[W]  <= 4'd4; // BAR_DIVERGENT
+                                        warp_err_code[W]  <= `SMERR_BAR_DIVERGENT; // BAR_DIVERGENT
                                         warp_err_pc[W]    <= dec_lat.pc;
                                         wst               <= W_EXIT;
                                     end else begin

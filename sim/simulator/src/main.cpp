@@ -54,9 +54,9 @@ struct Options {
     std::map<uint32_t, uint32_t> params;       // 字节偏移 -> 值
     std::map<uint32_t, uint32_t> params_words; // 旧 --params 字下标 -> 值
 
-    uint64_t max_cycles = 1u << 20;
-    uint32_t div_cost = 8;
-    bool strict_mem = false;
+    uint64_t max_cycles = gpu::cfg::CP_TIMEOUT_CYCLES;
+    uint32_t div_cost = CONFIG_SIM_DIV_COST;
+    bool strict_mem = DEFAULT_STRICT_MEM;
     bool direct = false;
     bool do_check = true;
     bool do_init = true;
@@ -71,7 +71,7 @@ struct Options {
     std::string fb_out;
     std::vector<std::string> dump_specs;
     int fb_w = 640, fb_h = 480;
-    uint32_t fb_base = 0x10000000u;
+    uint32_t fb_base = gpu::cfg::FB_BASE;
     bool help = false;
 };
 
@@ -119,7 +119,7 @@ static bool parse_args(int argc, char** argv, Options& o)
 
     uint64_t v = 0;
     if (p.has("warps")) {
-        if (!num(p.get("warps"), &v) || v < 1 || v > 8) return bad("--warps 需要 1..8");
+        if (!num(p.get("warps"), &v) || v < 1 || v > gpu::cfg::MAX_WARPS) return bad("--warps 需要 1..8");
         o.warps = int(v);
     }
     if (p.has("frames")) {
@@ -132,7 +132,7 @@ static bool parse_args(int argc, char** argv, Options& o)
     o.do_check = !p.has("no-check");
     o.do_init  = !p.has("no-init");
     o.direct   = p.has("direct");
-    o.strict_mem = p.has("strict-mem");
+    if (p.has("strict-mem")) o.strict_mem = true;
     o.cp_demo  = p.has("cp-demo");
     if (p.has("cp-script")) o.cp_script = p.get("cp-script");
     if (p.has("cp-fill")) {
@@ -309,7 +309,7 @@ static void print_banner(const Options& o, Machine& m, CommandProcessor& cp,
     (void)o;
     char fl[128] = "";
     uint32_t magic = 0, entry = 0, isize = 0, flags = 0, crc = 0, csize = 0;
-    if (img_bytes.size() >= 32) {
+    if (img_bytes.size() >= IMG_HDR_BYTES) {
         auto rd32 = [&](size_t off) {
             return uint32_t(img_bytes[off]) | uint32_t(img_bytes[off + 1]) << 8 |
                    uint32_t(img_bytes[off + 2]) << 16 | uint32_t(img_bytes[off + 3]) << 24;
@@ -317,7 +317,11 @@ static void print_banner(const Options& o, Machine& m, CommandProcessor& cp,
         magic = rd32(0); entry = rd32(4); isize = rd32(8);
         flags = rd32(12); crc = rd32(16); csize = rd32(20);
         const struct { uint32_t bit; const char* n; } fb[] = {
-            {1, "USES_BARRIER"}, {2, "USES_SHARED"}, {4, "USES_GLOBAL_WRITE"}, {8, "REQUIRES_SINGLE_SM"}};
+            {1u << gpu::cfg::FLAG_USES_BARRIER, "USES_BARRIER"},
+            {1u << gpu::cfg::FLAG_USES_SHARED, "USES_SHARED"},
+            {1u << gpu::cfg::FLAG_USES_GLOBAL_WRITE, "USES_GLOBAL_WRITE"},
+            {1u << gpu::cfg::FLAG_REQUIRES_SINGLE_SM, "REQUIRES_SINGLE_SM"},
+        };
         for (const auto& b : fb) {
             if (!(flags & b.bit)) continue;
             if (fl[0]) std::strncat(fl, "|", sizeof(fl) - std::strlen(fl) - 1);
@@ -329,9 +333,10 @@ static void print_banner(const Options& o, Machine& m, CommandProcessor& cp,
                 NUM_SM, WARPS_PER_SM, WARP_SIZE, NUM_SM * WARPS_PER_SM * WARP_SIZE);
     std::printf("            指令 SRAM %dKB/SM(%d 条), 共享内存 %dKB/SM\n",
                 INSTR_SRAM_SIZE / 1024, INSTR_WORDS, SHARED_SIZE / 1024);
-    std::printf(" 周期模型 : 每 SM 每周期发射 %u 条; div/rem 占用 %u 周期;\n"
-                "            共享内存同 bank 异地址按 +1 拍/额外地址串行化\n",
-                m.model.issue_per_sm, m.model.div_cost);
+    std::printf(" 周期模型   每 SM 每周期发射 %u 条，div/rem 占用 %u 周期\n"
+                "            共享存储冲突计时%s，严格访存检查%s\n",
+                m.model.issue_per_sm, m.model.div_cost, m.model.shared_conflicts ? "开启" : "关闭",
+                m.strict_mem ? "开启" : "关闭");
     std::printf(" 内核镜像 : %s\n", img_name.c_str());
     std::printf("            magic=0x%08x(%s) entry=0x%03x image_size=%u code_size=%u crc=0x%08x\n",
                 magic, magic == IMG_MAGIC ? "SGK1" : "非法!", entry, isize, csize, crc);
@@ -707,7 +712,7 @@ int main(int argc, char** argv) {
     vctx.fb_base_given = true;                 // 显示口径由 --fb/--fb-out 决定, 不让用例覆盖
     vctx.fb_w          = uint32_t(o.fb_w);
     vctx.fb_h          = uint32_t(o.fb_h);
-    vctx.lanes         = uint32_t(prof.warps) * 8;
+    vctx.lanes         = uint32_t(prof.warps) * WARP_SIZE;
     vctx.params        = P;
     gpu::verify::view(o.kernel.c_str(), vctx);  // 只补 w/h 的默认值
     if (o.do_init) gpu::verify::init(o.kernel.c_str(), vctx);
@@ -779,7 +784,7 @@ int main(int argc, char** argv) {
             bool ok = cp.submit_signal(sem + 7 * 4, 0x1234u, &err) &&
                       cp.submit_wait(sem + 3 * 4, 1, &err) &&
                       // dst 放到 DDR: 别落在帧缓冲里(帧缓冲大小是可配的, 写进去会污染画面)
-                      cp.submit_read_reg(MMIO_SM_KERNEL_MASK, 0x8000'0000u, &err) &&
+                      cp.submit_read_reg(MMIO_SM_KERNEL_MASK, DDR_BASE, &err) &&
                       cp.submit_fence(&err) &&
                       cp.submit_nop(4, &err) &&
                       cp.submit_irq(3, &err);

@@ -13,3 +13,7 @@ results.xml
 
 # 临时工作区(判据表/调度器原型,不入库)
 temp/
+
+# Local simulator settings
+/sim/simulator/.config
+/sim/simulator/.config.old

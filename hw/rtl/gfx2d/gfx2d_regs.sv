@@ -1,3 +1,5 @@
+`include "defines.vh"
+
 // ============================================================================
 //  gfx2d_regs —— 2D 引擎的只写寄存器组(GFX.md §3)
 //
@@ -38,23 +40,23 @@ module gfx2d_regs (
     output logic        tex_filter
 );
 
-    localparam logic [3:0] ERR_BAD_FORMAT = 4'd1;
-    localparam logic [3:0] ERR_BAD_REG    = 4'd2;
+    localparam logic [3:0] ERR_BAD_FORMAT = `GFXERR_BAD_FORMAT;
+    localparam logic [3:0] ERR_BAD_REG    = `GFXERR_BAD_REG;
 
-    localparam logic [15:0] REG_FB_WIDTH   = 16'h00;
-    localparam logic [15:0] REG_FB_HEIGHT  = 16'h04;
-    localparam logic [15:0] REG_FB_STRIDE  = 16'h08;
-    localparam logic [15:0] REG_FB_FORMAT  = 16'h0c;
-    localparam logic [15:0] REG_SCISSOR_X  = 16'h10;
-    localparam logic [15:0] REG_SCISSOR_Y  = 16'h14;
-    localparam logic [15:0] REG_SCISSOR_W  = 16'h18;
-    localparam logic [15:0] REG_SCISSOR_H  = 16'h1c;
-    localparam logic [15:0] REG_BLEND_MODE = 16'h20;
-    localparam logic [15:0] REG_COLKEY     = 16'h24;
-    localparam logic [15:0] REG_COLKEY_EN  = 16'h28;
-    localparam logic [15:0] REG_TEX_BASE   = 16'h2c;
-    localparam logic [15:0] REG_TEX_FORMAT = 16'h30;
-    localparam logic [15:0] REG_TEX_FILTER = 16'h34;
+    localparam logic [15:0] REG_FB_WIDTH   = `GFX_REG_FB_WIDTH;
+    localparam logic [15:0] REG_FB_HEIGHT  = `GFX_REG_FB_HEIGHT;
+    localparam logic [15:0] REG_FB_STRIDE  = `GFX_REG_FB_STRIDE;
+    localparam logic [15:0] REG_FB_FORMAT  = `GFX_REG_FB_FORMAT;
+    localparam logic [15:0] REG_SCISSOR_X  = `GFX_REG_SCISSOR_X;
+    localparam logic [15:0] REG_SCISSOR_Y  = `GFX_REG_SCISSOR_Y;
+    localparam logic [15:0] REG_SCISSOR_W  = `GFX_REG_SCISSOR_W;
+    localparam logic [15:0] REG_SCISSOR_H  = `GFX_REG_SCISSOR_H;
+    localparam logic [15:0] REG_BLEND_MODE = `GFX_REG_BLEND_MODE;
+    localparam logic [15:0] REG_COLKEY     = `GFX_REG_COLKEY;
+    localparam logic [15:0] REG_COLKEY_EN  = `GFX_REG_COLKEY_EN;
+    localparam logic [15:0] REG_TEX_BASE   = `GFX_REG_TEX_BASE;
+    localparam logic [15:0] REG_TEX_FORMAT = `GFX_REG_TEX_FORMAT;
+    localparam logic [15:0] REG_TEX_FILTER = `GFX_REG_TEX_FILTER;
 
     // 目标格式的像素字节数; 只在 FILL 前要求 FORMAT 合法。
     function automatic logic [31:0] bpp_of(input logic [7:0] fmt);

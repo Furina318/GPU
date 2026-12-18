@@ -62,20 +62,20 @@ gpu.set_warps(4);
 if (!gpu.load_kernel("build/clear.bin"))            // mem_loader: 读 + 校验 + 铺盘 + LOAD_KERNEL
     return fail(gpu.error());
 
-std::map<uint32_t, uint32_t> params = ...;           // 常量区: 字节偏移 → 值
+std::vector<uint32_t> params = {32, 0xff00ff00, 32, 0, 6};
 for (int frame = 0; frame < frames; ++frame) {
     gpu.rewind();                                    // 每帧回到队列基址(HEAD/TAIL 一起写)
-    gpu.launch(params, /*signal_id=*/0, /*wait_id=*/gpu::cmd::SEM_NONE, /*num_warps=*/0, /*flags=~0u*/);
-    gpu.wait_sem(gpu::cmd::SEM_BASE, frame + 1);
+    params[3] = frame;
+    if (!gpu.launch(params, /*signal_id=*/0)) return fail(gpu.error());
     const int rc = gpu.flush_and_wait(1'000'000);     // 写 TAIL + 敲门 + 等 IDLE
     if (rc != 0) { gpu.dump(stderr); return fail(gpu.error()); }
 }
 // 读回结果: port.peek(addr)
 ```
 
-`flush_and_wait()` 的返回值：`0` 成功、`1` CP 报错（`gpu.error()` 有人话）、`-2` 超时。
-`launch()` 的 `num_warps=0` 表示用 `set_warps()`；`flags=~0u` 表示用镜像头里的 flags
-（CP 会把两者逐位比对）。`params` 为空时不发 `PARAMS` 命令。
+`load_kernel()` 上传镜像并等待加载完成。要将加载、启动和独立的 2D 命令合并提交，可用 `enqueue_kernel()` 代替它，接着调用 `launch()`，最后只调用一次 `flush_and_wait()`。在 CP 读完镜像前，调用方须保留 `src_addr` 处的内容。复用同一上传地址前先等待上一批完成。
+
+`flush_and_wait()` 成功返回 0，CP 报错返回 1，超时返回 -2。同步启动会在进入 IDLE 前更新指定的完成信号量。需要显式等待其他生产者时可用 `wait_sem()`。`launch()` 的 `num_warps=0` 表示用 `set_warps()`，省略 `flags` 会沿用镜像头的值。若 `params` 为空则跳过 `PARAMS`。
 
 ### 2.3 不用门面（自己拼命令）
 

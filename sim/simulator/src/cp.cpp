@@ -56,16 +56,18 @@ const char* cmd_opcode_name(uint8_t op) {
     case G3_CMD_DRAW:     return "3D_DRAW";
     default: break;
     }
-    if (op >= 0x10 && op <= 0x17) return "2D_保留";
+    if (op >= GFX_CMD_FILL && op <= GFX_CMD_SET_PALETTE) return "2D_保留";
     if (op == 0x19 || (op >= 0x1D && op <= 0x1F)) return "矩阵引擎保留";
     return "保留";
 }
 
 // IRQ 位(CMDS §7.4)
-static const uint32_t IRQ_CP_ERROR = 1u << 0, IRQ_CMD_DONE = 1u << 1,
-                      IRQ_LAUNCH_DONE = 1u << 2, IRQ_2D_DONE = 1u << 3,
-                      IRQ_GEMM_DONE = 1u << 4,
-                      IRQ_3D_DONE = 1u << 5;   // GFX.md §10.7: 某个 3D 命令完成(模拟器新增)
+static constexpr uint32_t IRQ_CP_ERROR = 1u << gpu::cfg::IRQ_BIT_CP_ERROR;
+static constexpr uint32_t IRQ_CMD_DONE = 1u << gpu::cfg::IRQ_BIT_CMD_DONE;
+static constexpr uint32_t IRQ_LAUNCH_DONE = 1u << gpu::cfg::IRQ_BIT_LAUNCH_DONE;
+static constexpr uint32_t IRQ_2D_DONE = 1u << gpu::cfg::IRQ_BIT_2D_DONE;
+static constexpr uint32_t IRQ_GEMM_DONE = 1u << gpu::cfg::IRQ_BIT_GEMM_DONE;
+static constexpr uint32_t IRQ_3D_DONE = 1u << gpu::cfg::IRQ_BIT_3D_DONE;
 
 // ── 3D 命令的长度表(GFX.md §10.4) ──
 static const int kLen3D[3] = {4, 6, 8};   // 0x1A SET_REG, 0x1B CLEAR, 0x1C DRAW
@@ -93,7 +95,7 @@ void     CommandProcessor::qwrite(uint32_t addr, uint32_t v)   { machine_.mem.st
 uint32_t CommandProcessor::sem_read(uint32_t id)               { return machine_.mem.ld_global(sem_base_ + id * 4); }
 
 void CommandProcessor::sem_add(uint32_t id) {
-    if (id >= 0x100) { set_err(CpErr::CMD_ERROR, "signal_id " + std::to_string(id) + " 超出 0..255(§10.2)"); return; }
+    if (id >= gpu::cfg::SEM_COUNT) { set_err(CpErr::CMD_ERROR, "signal_id " + std::to_string(id) + " 超出 0..255(§10.2)"); return; }
     const uint32_t v = sem_read(id) + 1;
     qwrite(sem_base_ + id * 4, v);
     LogI("信号量 SEM[%u] += 1 ⇒ %u (地址 0x%08x)", id, v, sem_base_ + id * 4);
@@ -101,9 +103,9 @@ void CommandProcessor::sem_add(uint32_t id) {
 
 uint32_t CommandProcessor::status() const {
     uint32_t s = 0;
-    if (idle_and_empty())                                                     s |= 1u << 0;
-    if (machine_.active() || launch_pending_ || !queue_empty())               s |= 1u << 1;
-    if (in_error())                                                          s |= 1u << 2;
+    if (idle_and_empty())                                                     s |= 1u << gpu::cfg::CP_STATUS_BIT_IDLE;
+    if (machine_.active() || launch_pending_ || !queue_empty())               s |= 1u << gpu::cfg::CP_STATUS_BIT_BUSY;
+    if (in_error())                                                          s |= 1u << gpu::cfg::CP_STATUS_BIT_ERROR;
     return s;
 }
 
@@ -187,7 +189,7 @@ bool CommandProcessor::submit_irq(uint8_t irq_id, std::string* err) {
 
 bool CommandProcessor::submit_params(uint32_t dst_off, const std::vector<uint32_t>& params,
                                      std::string* err) {
-    if (params.empty() || params.size() > 256) {
+    if (params.empty() || params.size() > gpu::cfg::PARAMS_MAX_WORDS) {
         if (err) *err = "PARAMS 的 N 必须在 1..256(§6.10)";
         return false;
     }
@@ -203,11 +205,11 @@ bool CommandProcessor::submit_2d(uint8_t opcode, const std::vector<uint32_t>& pa
                                   uint8_t flags) {
     // GFX.md §4 的长度是固定值: 0x10..0x14 各有规定值, 0x15..0x17 是保留(≥ 2 字, 参数未定)
     static const int fixed[5] = {6, 9, 8, 4, 2};
-    if (opcode < 0x10 || opcode > 0x17) {
+    if (opcode < GFX_CMD_FILL || opcode > GFX_CMD_SET_PALETTE) {
         if (err) *err = "不是 2D opcode(0x10..0x17)";
         return false;
     }
-    const size_t plen = (opcode <= 0x14) ? size_t(fixed[opcode - 0x10]) : (2 + params.size());
+    const size_t plen = (opcode <= GFX_CMD_FLUSH) ? size_t(fixed[opcode - GFX_CMD_FILL]) : (2 + params.size());
     if (params.size() != plen - 2) {
         if (err) *err = std::string(cmd_opcode_name(opcode)) + " 需要 " + std::to_string(plen) +
                         " 个字(现有 " + std::to_string(params.size() + 2) + ", GFX.md §4)";
@@ -220,8 +222,8 @@ bool CommandProcessor::exec_2d(uint8_t opcode, CmdInfo& ci, const uint32_t* w) {
     // CP 侧只做 §2.4 的长度校验(参数含义不解释, GFX.md §4); 参数/几何问题由引擎报 2D_ERROR,
     // 再由这里转成 CP_ERROR = ENGINE_FAULT(GFX.md §7.3)。
     static const int fixed[5] = {6, 9, 8, 4, 2};
-    if (opcode <= 0x14) {
-        const int want = fixed[opcode - 0x10];
+    if (opcode <= GFX_CMD_FLUSH) {
+        const int want = fixed[opcode - GFX_CMD_FILL];
         if (ci.len != want) {
             char e[128];
             std::snprintf(e, sizeof(e), "%s 的 length_words 必须是 %d(§2.4/GFX.md §4)", cmd_opcode_name(opcode), want);
@@ -328,11 +330,11 @@ int CommandProcessor::process(bool run_kernels, std::string* err) {
                 break;
             }
         }
-        uint8_t allowed_flags = 0x3u;
-        if (ci.opcode == CMD_LAUNCH) allowed_flags |= 0x4u;          // ASYNC_LAUNCH
-        if (ci.opcode >= 0x10 && ci.opcode <= 0x17) allowed_flags |= 0x8u; // ASYNC_2D
+        uint8_t allowed_flags = cmd::kFlagSync | cmd::kFlagIrqOnDone;
+        if (ci.opcode == CMD_LAUNCH) allowed_flags |= cmd::kFlagAsyncLaunch;          // ASYNC_LAUNCH
+        if (ci.opcode >= GFX_CMD_FILL && ci.opcode <= GFX_CMD_SET_PALETTE) allowed_flags |= cmd::kFlagAsync2d; // ASYNC_2D
         if (ci.flags & ~allowed_flags) { set_err(CpErr::CMD_ERROR, "cmd_flags 含未允许位"); break; }
-        if (ci.signal_id != SEM_NONE && ci.signal_id >= 0x100u) {
+        if (ci.signal_id != SEM_NONE && ci.signal_id >= gpu::cfg::SEM_COUNT) {
             char e[96];
             std::snprintf(e, sizeof(e), "signal_id=%u 落在保留区 0x0100..0xFFFE(CMDS §10.2)", ci.signal_id);
             set_err(CpErr::CMD_ERROR, e);
@@ -355,7 +357,7 @@ int CommandProcessor::process(bool run_kernels, std::string* err) {
         // 后续 process() 直接返回 ⇒ 失败的命令不会被重复执行。
         head_ += ci.len * 4u;
         if (head_ >= queue_base_ + queue_size_) head_ -= queue_size_;
-        if (ok && (ci.flags & 0x2u)) set_irq(IRQ_CMD_DONE);
+        if (ok && (ci.flags & cmd::kFlagIrqOnDone)) set_irq(IRQ_CMD_DONE);
         ++cmds_done_;
         if (ci.signal_id != SEM_NONE && ok && ci.opcode != CMD_LAUNCH && ci.opcode != CMD_GEMM)
             sem_add(ci.signal_id);                   // LAUNCH/GEMM 在完成判定里打信号量(§4.3/§6.11)
@@ -367,7 +369,7 @@ int CommandProcessor::process(bool run_kernels, std::string* err) {
 
 bool CommandProcessor::check_wait(uint16_t wait_id, const CmdInfo& ci) {
     if (wait_id == SEM_NONE) return true;
-    if (wait_id >= 0x100) {
+    if (wait_id >= gpu::cfg::SEM_COUNT) {
         set_err(CpErr::CMD_ERROR, "wait_id " + std::to_string(wait_id) + " 落在保留区 0x0100..0xFFFE(§10.2)");
         return false;
     }
@@ -495,7 +497,7 @@ bool CommandProcessor::exec_cmd(CmdInfo& ci, const uint32_t* w) {
         if (w[3] & 0xFFFF0000u)                return set_err(CpErr::CMD_ERROR, "PARAMS word3 的 reserved[31:16] 必须为 0");
         const uint32_t off = w[2] & 0xFFFFu, n = w[3] & 0xFFFFu;
         if (off & 3u || off >= CONST_SIZE)     return set_err(CpErr::CMD_ERROR, "PARAMS 的 dst_off 必须 4B 对齐且 < 4096");
-        if (n < 1 || n > 256)                  return set_err(CpErr::CMD_ERROR, "PARAMS 的 N 必须在 1..256");
+        if (n < 1 || n > gpu::cfg::PARAMS_MAX_WORDS) return set_err(CpErr::CMD_ERROR, "PARAMS 的 N 必须在 1..256");
         if (ci.len != 4 + n)                   return set_err(CpErr::CMD_ERROR, "PARAMS 的 length_words 必须等于 4+N");
         if (off + n * 4u > CONST_SIZE) {
             char e[128];
@@ -515,7 +517,7 @@ bool CommandProcessor::exec_cmd(CmdInfo& ci, const uint32_t* w) {
         return exec_gemm(w, ci);
 
     default:
-        if (ci.opcode >= 0x10 && ci.opcode <= 0x17) return exec_2d(ci.opcode, ci, w);
+        if (ci.opcode >= GFX_CMD_FILL && ci.opcode <= GFX_CMD_SET_PALETTE) return exec_2d(ci.opcode, ci, w);
         if (ci.opcode >= CMD_3D_SET_REG && ci.opcode <= CMD_3D_DRAW) return exec_3d(ci.opcode, ci, w);
         if (ci.opcode >= 0x80) {
             ci.summary = "厂商自定义 opcode 0x" + std::to_string(ci.opcode) + "(" +
@@ -574,15 +576,17 @@ bool CommandProcessor::exec_launch(const uint32_t* w, CmdInfo& ci) {
     char b[256];
     std::snprintf(b, sizeof(b), "LAUNCH kernel_pc=0x%03x num_warps=%u(= %u 线程) flags=0x%x%s",
                   kernel_pc, num_warps, num_warps * WARP_SIZE, flags,
-                  (flags & 1) ? " USES_BARRIER" : "");
+                  (flags & (1u << gpu::cfg::FLAG_USES_BARRIER)) ? " USES_BARRIER" : "");
     ci.summary = b;
 
     LogI("LAUNCH 分发: kernel_pc=0x%03x(= 镜像 entry 0x%x), %u 个 warp × %d lane = %d 线程",
          kernel_pc, machine_.mem.img[0].entry, num_warps, WARP_SIZE, num_warps * WARP_SIZE);
     LogI("  launch_flags=0x%x(%s%s%s%s), 与镜像 image_flags 交叉核对通过",
          flags,
-         (flags & 1) ? "USES_BARRIER " : "", (flags & 2) ? "USES_SHARED " : "",
-         (flags & 4) ? "USES_GLOBAL_WRITE " : "", (flags & 8) ? "REQUIRES_SINGLE_SM" : "");
+         (flags & (1u << gpu::cfg::FLAG_USES_BARRIER)) ? "USES_BARRIER " : "",
+         (flags & (1u << gpu::cfg::FLAG_USES_SHARED)) ? "USES_SHARED " : "",
+         (flags & (1u << gpu::cfg::FLAG_USES_GLOBAL_WRITE)) ? "USES_GLOBAL_WRITE " : "",
+         (flags & (1u << gpu::cfg::FLAG_REQUIRES_SINGLE_SM)) ? "REQUIRES_SINGLE_SM" : "");
     for (uint32_t i = 0; i < num_warps; ++i)
         LogI("  warp %u ⇒ SM%d 槽 %d (槽号 = wid mod %d)", i, machine_.warp_sm(int(i)),
              machine_.warp_slot(int(i)), WARPS_PER_SM);
@@ -818,7 +822,7 @@ void CommandProcessor::write_reg(uint32_t off, uint32_t v, bool from_cmd) {
         head_ = tail_ = queue_base_;
         return;
     case MMIO_TIMEOUT_CYCLES:
-        timeout_cycles_ = v ? v : 0x100000;
+        set_timeout_cycles(v);
         LogI("TIMEOUT_CYCLES ← %u", timeout_cycles_);
         return;
     case MMIO_3D_ERROR:

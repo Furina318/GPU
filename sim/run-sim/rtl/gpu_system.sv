@@ -3,8 +3,8 @@
 // 按区搬进局部空间
 function automatic logic [31:0] loc_addr(input logic [31:0] a);
     if (a >= `DDR_BASE)                       loc_addr = 32'h0100_0000 + (a - `DDR_BASE);
-    else if (a >= 32'h1000_0000)              loc_addr = 32'h0010_0000 + (a - 32'h1000_0000);
-    else if (a >= 32'h0300_0000)              loc_addr = 32'h0002_0000 + (a - 32'h0300_0000);
+    else if (a >= `FB_BASE)                   loc_addr = 32'h0010_0000 + (a - `FB_BASE);
+    else if (a >= `SEM_BASE)                  loc_addr = 32'h0002_0000 + (a - `SEM_BASE);
     else if (a >= `CONST_BASE)                loc_addr = 32'h0001_0000 + (a - `CONST_BASE);
     else if (a >= `CMD_QUEUE_BASE)            loc_addr = 32'h0000_0000 + (a - `CMD_QUEUE_BASE);
     else                                      loc_addr = 32'h01F0_0000 + {12'h0, a[19:0]};
@@ -218,7 +218,7 @@ module gpu_system #(
     logic [7:0][31:0] sm_grsp_data [2], sm_gwr_data [2];
 
     // LAUNCH 传入总数，SM1 只启用剩余的 1..4 个槽。
-    wire [3:0] sm0_warps = cp_launch_warps > 4 ? 4'd4 : cp_launch_warps;
+    wire [3:0] sm0_warps = cp_launch_warps > `WARPS_PER_SM ? 4'(`WARPS_PER_SM) : cp_launch_warps;
     wire [3:0] sm1_warps = cp_launch_warps - sm0_warps;
 
     core u_core0 (
@@ -268,7 +268,7 @@ module gpu_system #(
         .launch_pc      (cp_launch_pc         ),
         .launch_warps   (sm1_warps            ),
         .launch_flags   (cp_launch_flags      ),
-        .warp_base      (3'd4                 ),
+        .warp_base      (3'(`WARPS_PER_SM)   ),
         .sram_load_en   (cp_sram_load_en[1]   ), 
         .sram_load_bank (cp_sram_load_bank    ),
         .fetch_bank     (cp_sm_fetch_bank     ),
@@ -617,8 +617,8 @@ module gpu_system #(
         wire [3:0] code = i == 0 ? cp_sm0_error : cp_sm1_error;
         always_ff @(posedge clk)
             last_err[i] <= fabric_rst ? 4'd0 : code;
-        assign mmio_fault[i] = last_err[i] == 0 && code == 6;
-        assign unmapped_fault[i] = last_err[i] == 0 && code == 7;
+        assign mmio_fault[i] = last_err[i] == 0 && code == `SMERR_MMIO_ACCESS;
+        assign unmapped_fault[i] = last_err[i] == 0 && code == `SMERR_NO_MEM_REGION;
     end
     wire [1:0] ev_line = {1'b0, m_arvalid && m_arready} +
                            {1'b0, m_awvalid && m_awready};

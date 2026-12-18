@@ -75,11 +75,11 @@ module axi_ram_dual #(
     localparam int IDX_W  = $clog2(DEPTH_WORDS);
     localparam int WORD_W = 3;
 
-    assign a_arready = 1'b1;
-    assign a_awready = 1'b1;
+    assign a_arready = !a_rd_act;
+    assign a_awready = !a_wr_act && (!a_b_pend || a_bready);
     assign a_wready  = a_wr_act;
-    assign b_arready = 1'b1;
-    assign b_awready = 1'b1;
+    assign b_arready = !b_rd_act;
+    assign b_awready = !b_wr_act && (!b_b_pend || b_bready);
     assign b_wready  = b_wr_act;
 
     // ---------------- A read ----------------
@@ -158,7 +158,7 @@ module axi_ram_dual #(
             stat_a_aw_cnt <= 0; stat_b_aw_cnt <= 0;
         end else begin
             if (!a_wr_act) begin
-                if (a_awvalid) begin
+                if (a_awvalid && a_awready) begin
                     a_wr_act <= 1'b1; a_wr_addr <= a_awaddr;
                     a_wr_len <= a_awlen; a_wr_beat <= '0;
                     stat_a_aw_cnt <= stat_a_aw_cnt + 32'd1;
@@ -172,7 +172,7 @@ module axi_ram_dual #(
                 end else a_wr_beat <= a_wr_beat + 8'd1;
             end
             if (!b_wr_act) begin
-                if (b_awvalid) begin
+                if (b_awvalid && b_awready) begin
                     b_wr_act <= 1'b1; b_wr_addr <= b_awaddr;
                     b_wr_len <= b_awlen; b_wr_beat <= '0;
                     stat_b_aw_cnt <= stat_b_aw_cnt + 32'd1;

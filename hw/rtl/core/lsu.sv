@@ -99,17 +99,18 @@ module lsu #(
     logic [3:0]                  coal_num;
     logic [LANES-1:0][31:0]      coal_line;
     logic [LANES-1:0][LANES-1:0] coal_lanes;
-    logic [LANES-1:0][7:0]       coal_wen;
+    logic [LANES-1:0][7:0]       coal_wen, coal_ren;
     logic [LANES-1:0][2:0]       coal_word;      // lane → 行内字号
 
     lsu_coalescer #(.LANES(LANES)) u_coalescer (
-        .lane_en   (eff_mask   ),
-        .lane_addr (lane_addr  ),
-        .is_store  (mem_we     ),
+        .lane_en   (cur_mask   ),
+        .lane_addr (cur_addr   ),
+        .is_store  (cur_we     ),
         .req_num   (coal_num   ),
         .req_line  (coal_line  ),
         .req_lanes (coal_lanes ),
         .req_wen   (coal_wen   ),
+        .req_ren   (coal_ren   ),
         .lane_word (coal_word  )
     );
 
@@ -125,7 +126,7 @@ module lsu #(
         for (pi = 0; pi < LANES; pi = pi + 1)
             for (li = 0; li < LANES; li = li + 1)
                 if (coal_lanes[req_idx][li] && (coal_word[li] == pi[2:0]))
-                    coal_wdata[pi] = lane_wdata[li];
+                    coal_wdata[pi] = wdata_q[li];
     end
 
     typedef enum logic [2:0] {
@@ -152,9 +153,9 @@ module lsu #(
         if (|bad_align)          begin err_now = 1'b1; err_code_now = 4'd3; end // BAD_ALIGN
         else if (cur_shared && (|bad_shared))
                                  begin err_now = 1'b1; err_code_now = 4'd7; end // NO_MEM_REGION
-        else if (!cur_shared && (|m_region_mmio))
+        else if (!cur_shared && (|(cur_mask & m_region_mmio)))
                                  begin err_now = 1'b1; err_code_now = 4'd6; end // MMIO_ACCESS
-        else if (!cur_shared && (|m_region_none))
+        else if (!cur_shared && (|(cur_mask & m_region_none)))
                                  begin err_now = 1'b1; err_code_now = 4'd7; end // NO_MEM_REGION
         else if (!cur_shared && cur_we && (|(cur_mask & ~m_region_wr)))
                                  begin err_now = 1'b1; err_code_now = 4'd7; end // 只读区域写
@@ -162,7 +163,6 @@ module lsu #(
                                  begin err_now = 1'b1; err_code_now = 4'd3; end
         else if (cur_shared && smem_err_oob)
                                  begin err_now = 1'b1; err_code_now = 4'd7; end
-        else if (gmem_rsp_err)   begin err_now = 1'b1; err_code_now = 4'd8; end // INTERNAL(总线错误)
     end
 
     assign mem_ready = (st == L_IDLE);
@@ -178,7 +178,7 @@ module lsu #(
     assign gmem_req_valid  = (st == L_GM_REQ);
     assign gmem_req_we     = we_q;
     assign gmem_req_line   = coal_line[req_idx][31:5];   // 32B 行号
-    assign gmem_req_wen    = coal_wen[req_idx];
+    assign gmem_req_wen    = we_q ? coal_wen[req_idx] : coal_ren[req_idx];
     assign gmem_req_wdata  = coal_wdata;
 
     assign mem_done       = (st == L_DONE);
@@ -186,7 +186,7 @@ module lsu #(
     assign mem_done_addr  = rd_q;
     assign mem_done_pc    = pc_q;
     assign mem_done_inst  = inst_q;
-    assign mem_done_we    = (st == L_DONE) ? (we_q ? mask_q : rdata_vld) : '0;
+    assign mem_done_we    = (st == L_DONE && !mem_err) ? (we_q ? mask_q : rdata_vld) : '0;
     assign mem_done_rdata = rdata_acc;
     assign mem_busy       = (st != L_IDLE);
     assign mem_conflict   = smem_conflict;
@@ -256,7 +256,12 @@ module lsu #(
                 end
 
                 L_GM_WAIT: begin
-                    if (gmem_rsp_valid) begin
+                    if (gmem_rsp_valid && gmem_rsp_err) begin
+                        // No partial writeback, even if earlier lines succeeded.
+                        mem_err      <= 1'b1;
+                        mem_err_code <= `SMERR_BUS;
+                        st           <= L_DONE;
+                    end else if (gmem_rsp_valid) begin
                         // 该行的 lane 按行内字号取回数据
                         for (int wi = 0; wi < LANES; wi = wi + 1) begin
                             if (coal_lanes[req_idx][wi])

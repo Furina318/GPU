@@ -16,6 +16,7 @@ WORD = 32
 ERR_BAD_ALIGN = 3
 ERR_MMIO = 6
 ERR_NO_REGION = 7
+ERR_BUS = 9
 
 
 async def setup(dut):
@@ -59,7 +60,7 @@ class Mem:
         return self.mem.get(addr & ~3, 0)
 
 
-async def model(dut, mem):
+async def model(dut, mem, error_at=None):
     """AXI/tie 模型: 收到请求的下一拍给 rsp_valid。"""
     pend = None
     hold = 0
@@ -86,6 +87,7 @@ async def model(dut, mem):
                         mem.mem[((line << 5) + 4 * w) & 0xFFFF_FFFF] = wdata[w]
             for w in range(LANES):
                 dut.gmem_rsp_data[w].value = mem.word((line << 5) + 4 * w)
+            dut.gmem_rsp_err.value = int(len(mem.gmem_reqs) == error_at)
             dut.gmem_rsp_valid.value = 1
             pend = "g"
             hold = 2
@@ -258,3 +260,57 @@ async def test_mmio_and_unmapped(dut):
     r = await issue(dut, 0xFF, addrs, shared=0, rd=7)
     sb.check_int(r["code"], ERR_NO_REGION, "未映射错误码")
     sb.report()
+
+
+@cocotb.test()
+async def test_masked_address_and_last_line(dut):
+    await setup(dut)
+    mem = Mem()
+    cocotb.start_soon(model(dut, mem))
+    inactive = [0, 0xDEAD, 0x1000, 3, 4, 7, 0]
+    assert not (await issue(dut, 0, [0]*8))["err"]
+    mem.load_words(0xffff_fffc, [42])
+    r = await issue(dut, 1, [0xffff_fffc] + inactive)
+    assert not r["err"] and r["rdata"][0] == 42
+    assert [r[:2] for r in mem.gmem_reqs] == [(0x7ff_ffff, 0x80)]
+
+
+@cocotb.test()
+async def test_response_error_stops_multiline_load(dut):
+    await setup(dut)
+    mem = Mem()
+    cocotb.start_soon(model(dut, mem, error_at=2))
+    # 第一行成功，第二行报错。先前缓存的 lane 0 结果也不能提交。
+    r = await issue(dut, 0xFF, [0x80000000 + 32*i for i in range(8)])
+    assert (r["err"], r["code"], r["we"]) == (1, ERR_BUS, 0)
+    assert len(mem.gmem_reqs) == 2
+    # 上一条的错误信号仍在，只有新响应握手时才能采样它。
+    r = await issue(dut, 1, [0x80000000] * LANES)
+    assert (r["err"], r["we"]) == (0, 1)
+
+
+@cocotb.test()
+async def test_store_payload_stable(dut):
+    """握手后更改输入并阻塞下游，检查原始掩码、数据和后续行。"""
+    await setup(dut)
+    mem = Mem()
+    dut.gmem_req_ready.value = 0
+    cocotb.start_soon(model(dut, mem))
+    base = 0x8000_0000
+    task = cocotb.start_soon(issue(dut, 3, [base, base+36] + [0]*6, list(range(10, 18)), we=1))
+    await RisingEdge(dut.gmem_req_valid)
+    dut.eff_mask.value = 0
+    dut.mem_we.value = 0
+    for lane in range(LANES):
+        dut.lane_addr[lane].value = 0
+        dut.lane_wdata[lane].value = 0
+    for _ in range(3):
+        await FallingEdge(dut.clk)
+        assert dut.gmem_req_valid.value and dut.gmem_req_we.value
+        assert int(dut.gmem_req_line.value) == base >> 5
+        assert int(dut.gmem_req_wen.value) == 1
+        assert int(dut.gmem_req_wdata[0].value) == 10
+    await RisingEdge(dut.clk)
+    dut.gmem_req_ready.value = 1
+    assert not (await task)["err"]
+    assert mem.mem == {base: 10, base+36: 11}

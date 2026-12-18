@@ -17,6 +17,8 @@
         ld.g  r25, 20(r9)         ; H_shift
         ld.g  r31, 24(r9)         ; box_size
         ld.g  r4,  36(r9)         ; box color(块颜色)
+        ld.g  r5, 28(r9)          ; bg0、bg1 在一次 LAUNCH 内不变，每个 warp 只读一次
+        ld.g  r6, 32(r9)          ; 两个颜色分属不同的 32B 行
         tmov  r16, tid
         wmov  r17, wid
         slli  r17, r17, 3
@@ -42,10 +44,9 @@ loop:
         add   r26, r26, r24       ; x + y + frame*4
         srli  r26, r26, 5         ; 条纹宽 32 像素
         andi  r26, r26, 1         ; 0/1
-        slli  r26, r26, 2         ; ×4 字节
-        addi  r27, r9, 28         ; 调色板基址 = 常量区 + 28
-        add   r27, r27, r26
-        ld.g  r28, 0(r27)         ; bg = 条纹 ? bg1 : bg0(两个地址同一条 32B 行 ⇒ 1 次请求)
+        setp.ne p2, r26, r0
+        mov   r28, r5
+        @p2   mov r28, r6
         ; ── 菱形块: 中心 (bx,by) 沿对角线移动, 用 mod W 实现环绕 ──
         slli  r29, r13, 1         ; frame*2
         add   r30, r29, r13       ; frame*3

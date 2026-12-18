@@ -27,6 +27,7 @@ module lsu_coalescer #(
     output logic [LANES-1:0][31:0]      req_line  ,   // 32B 对齐的行地址(升序)
     output logic [LANES-1:0][LANES-1:0] req_lanes ,   // 该行覆盖的 lane 集合
     output logic [LANES-1:0][7:0]       req_wen   ,   // 行内要写的字(bit = addr[4:2])
+    output logic [LANES-1:0][7:0]       req_ren   ,   // 同行部分写不能覆盖其它读字
     output logic [LANES-1:0][2:0]       lane_word     // lane → 行内字号
 );
 
@@ -42,6 +43,7 @@ module lsu_coalescer #(
         req_line  = '0;
         req_lanes = '0;
         req_wen   = '0;
+        req_ren   = '0;
         lane_word = '0;
         min_line  = 32'hFFFF_FFFF;
         found     = 1'b0;
@@ -54,7 +56,7 @@ module lsu_coalescer #(
             found    = 1'b0;
             // 在未服务的 lane 里取最小的行号 addr[31:5]
             for (li = 0; li < LANES; li = li + 1) begin
-                if (lane_en[li] && !used[li] && (lane_addr[li][31:5] < min_line[31:5])) begin
+                if (lane_en[li] && !used[li] && (!found || lane_addr[li][31:5] < min_line[31:5])) begin
                     min_line = {lane_addr[li][31:5], 5'b0};
                     found    = 1'b1;
                 end
@@ -66,6 +68,7 @@ module lsu_coalescer #(
                     if (lane_en[li] && !used[li] && (lane_addr[li][31:5] == min_line[31:5])) begin
                         req_lanes[rj][li]               = 1'b1;
                         req_wen[rj][lane_addr[li][4:2]] = is_store;
+                        req_ren[rj][lane_addr[li][4:2]] = !is_store;
                         used[li]                        = 1'b1;
                     end
                 end

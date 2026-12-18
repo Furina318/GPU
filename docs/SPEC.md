@@ -1,6 +1,6 @@
 # SPEC.md —— SimpleGPU 系统规格与模块接口
 
-版本 0.26 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
+版本 0.27 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
 
 > **读者指引**
 >
@@ -16,7 +16,7 @@
 ## 1. 系统组成
 
 一台**固定功能 + 可编程**混合的简单 GPU:一个命令处理器(CP)、两个 SIMT 着色器核(SM)、
-一个矩阵引擎、一个 2D 引擎（最小 RTL 已实现 FILL/SET_REG/FLUSH）、一个 3D 引擎（当前仅参考模型），共享一套内存子系统与 host 接口（MMIO + 命令环）。
+一个矩阵引擎（仿真 SoC 暂未接入）、一个 2D 引擎（RTL 支持 SET_REG、FILL、BLIT、DRAW、FLUSH）、一个 3D 引擎（当前仅参考模型），共享一套内存子系统与 host 接口（MMIO + 命令环）。
 
 ```
         host(driver)
@@ -80,7 +80,7 @@
   参考模型默认 640×480；具体像素数由驱动参数决定，内核从常量区拿自己的 `N`/`W`。
   内核不需要知道帧缓冲几何:它从常量区参数拿自己的 `N`/`W`(§7-2 已关闭)。
 - **2D 引擎的状态/错误**在 CP MMIO 的 `2D_STATUS`(0x68)/`2D_ERROR`(0x6C),编码见 `GFX.md` §7.2/§7.3。
-  **C++ 参考模型已实现；RTL 未实现**，所以 RTL 侧读回 0（成熟度见 §3.5）。
+  C++ 参考模型与仿真 SoC 均接入这些寄存器（见 §3.5）。
 - **3D 引擎的状态/错误**在 CP MMIO 的 `3D_STATUS`(0x70)/`3D_ERROR`(0x74)，编码见 `GFX.md` §10.6/§10.7；
   当前只有模拟器实现（§3.6），RTL 未实现。
 - **MMIO 基址定为 `0x0000_0000`**。
@@ -102,7 +102,7 @@
 |---|---|---|---|
 | in/out | `mmio_req/rsp` | AXI4-Lite | host 写门铃/队列指针、读状态与错误。**CMDS §7 的寄存器只有一份实现,位于 CP 内部**(契约 5) |
 | in/out | `dma_req/rsp` | AXI4 | **全局内存**一侧:命令环读取、镜像加载、`READ_REG` 落地写、`PARAMS`/`SIGNAL`/信号量 |
-| out | `sm_launch[1:0]` | `{pc[32], num_warps[4], flags[4], valid}` | 分发 LAUNCH(放置规则见 `CMDS.md` §4.2);SM 顶层再翻译成每个 warp 的 `{launch, launch_pc, launch_warp}`(`launch_warp` = 启动时的 lane 掩码,典型全 1) |
+| out | `sm_launch[1:0]` | `{pc[32], num_warps[4], flags[4], valid}` | CP 输出 warp 总数。SoC 按 `CMDS.md` §4.2 分配给两个 SM，SM 再翻译成每个 warp 的 `{launch, launch_pc, launch_warp}`(`launch_warp` = 启动时的 lane 掩码,典型全 1) |
 | in | `sm_done[1:0]` / `sm_error[1:0]` / `sm_fault_pc[1:0]` | 1 / 4 / 32 | 完成与错误(ISA §2.5/§2.6);这三个**归 SM 所有**,CP 只转发到 MMIO 读口(契约 6) |
 | out/in | `sram_load[1:0]` | `{load_en, load_bank, load_addr[13], load_data[32], load_last}` / `{load_done, err_ovf}` | `LOAD_KERNEL` 写指令 SRAM;**端口以 `hw/rtl/mem/instr_mem.sv` 为准**:13 bit **字**地址、`load_last` 定序、下一拍 `load_done` 脉冲、越界 `err_ovf` 粘滞 |
 | out/in | `engine_cmd` / `engine_rsp` | `{valid, engine[1:0], opcode[7:0], len[15:0]}` + payload 流 `{wdata[32], wvalid, wlast}` / `{ready, status[2:0], error[7:0]}` | 转交 2D/GEMM 命令;`status` = `{ERROR, DONE, BUSY}`(CMDS §7/GFX §7.2),`error` = `2D_ERROR`/`GEMM_ERROR` 的码字 |
@@ -112,7 +112,9 @@
 1. `LOAD_KERNEL` 只在 CP `IDLE` 且队列为空时执行(镜像在取指脚下,不支持原地改)。
 2. LAUNCH 默认阻塞到"涉及的 SM 全部 `SM_DONE=1` 且 `SM_ERROR==0`"才处理下一条命令;带 `cmd_flags[2]=ASYNC_LAUNCH` 时改为非阻塞,完成监视器在 `SM_DONE` 时补信号量/IRQ,`WAIT`/`PARAMS`/下一次 `LAUNCH`/`FENCE` 仍等 kernel 空闲,`LOAD_KERNEL` 可写非活跃 I-SRAM bank(`CMDS.md` §4.3);
    `SM_DONE` 由 CP 在**分发时**清(warp 侧只读),否则第二个 kernel 会看到残留的 `SM_DONE=1` 而立刻"完成"。
-2b. 2D 默认同步等待 `2D_STATUS.DONE`;带 `cmd_flags[3]=ASYNC_2D` 时 CP 分发后立即推进,完成监视器在 `2D_STATUS.DONE` 补信号量/IRQ,错误/超时置 `CP_ERROR` 且不写信号量;下一条 2D/`WAIT`/`FENCE` 等它完成,`LAUNCH`/`PARAMS`/`LOAD_KERNEL` 可继续,`2D_FLUSH` 必须同步(`CMDS.md` §4.4)。
+2b. 命令头的 `wait_id` 可以依赖异步 SM 或 2D。CP 在两次轮询之间先处理已完成的生产者，串行更新信号量，再按原地址与门限重新读取。错误优先，失败的生产者不发成功信号。仿真 SoC 的 `HAS_GEMM=0`，收到 GEMM 描述符时直接报 `CMD_ERROR`，不向 2D 分发。
+
+2c. 2D 默认同步等待 `2D_STATUS.DONE`;带 `cmd_flags[3]=ASYNC_2D` 时 CP 分发后立即推进,完成监视器在 `2D_STATUS.DONE` 补信号量/IRQ,错误/超时置 `CP_ERROR` 且不写信号量;下一条 2D/`WAIT`/`FENCE` 等它完成,`LAUNCH`/`PARAMS`/`LOAD_KERNEL` 可继续,`2D_FLUSH` 必须同步(`CMDS.md` §4.4)。
 3. 依赖:`wait_id` 在分发前等 `SEM[id]`;`signal_id` 在完成后 `SEM[id] += 1`;超过 `TIMEOUT_CYCLES` ⇒ `TIMEOUT`。
 4. 任一 SM 出错 ⇒ `CP_ERROR = SM_FAULT`,不写信号量、不执行依赖它的命令(ISA §2.5)。
 5. **MMIO 访问模型(一份状态,两个访问口)**:CP 的状态机**直接读写自己的寄存器**(每拍可见,不经总线);
@@ -131,7 +133,7 @@
 
 | 方向 | 端口 | 宽度/组成 | 说明 |
 |---|---|---|---|
-| in | `launch` | `{pc[32], num_warps[4], flags[4]}` | 来自 CP;`flags` 已与镜像头交叉核对 |
+| in | `launch` | `{pc[32], num_warps[4], flags[4]}` | 由 SoC 传入本 SM 的 warp 数，`flags` 已与镜像头交叉核对 |
 | out | `imem_req` | `{pc[32], valid}` | 每周期最多 1 次取指;`valid` 限定"这一拍要读";SM 内部接 `mem/instr_mem.sv` 的取指口(取 `pc[13:2]` 当字地址) |
 | in | `imem_rsp` | `{inst[32], valid}` | 指令 SRAM(预加载,无 icache);`valid` 比 `req` 晚 1 拍。SM 内部 4 个 warp 共用这一个口:轮转仲裁、同拍同 PC 共读一次(ISA §8) |
 | in | `imem_load` | 见 §3.1 的 `sram_load`(含 `load_bank`) | `LOAD_KERNEL` 的预加载口(来自 CP),写非活跃 bank;端口定义以 `mem/instr_mem.sv` 为准 |
@@ -182,6 +184,10 @@
    反压期间上游保持请求，仲裁器保持地址、ID、LEN、SIZE 和 BURST，READY 只转给对应主设备。
    新到达的 CP 请求在下一次仲裁时优先。读归属保持到 RLAST 握手，写归属保持到 B 握手。
 
+5. SM 对 load 给出逐字需求掩码，在读握手时保存 WCB 及在途写覆盖的字。每个字优先取 WCB 的新值，其次为在途写，缺失字由 DDR 补齐。任一读拍或写响应失败时按 `CMDS.md` §8.2 报错。
+6. 共享存储按 8 个 bank 独立同步读写。每轮每个 bank 服务一个字，同址读广播，同址写取最低 lane。无冲突请求从接受到响应为 2 拍，每多一轮增加 1 拍。
+7. 全系统帧周期按上升沿计。A 口和 B 口分别累计 AR、AW 握手和实际传输字节，写字节按 WSTRB 计。A 口包含 CP 的单字访问，同拍 AR 和 AW 计两笔。
+
 ### 3.5 2D 引擎与 host 接口
 
 2D 引擎的**参数、寄存器映射、顶点与帧缓冲格式全部由 `GFX.md` 定义**。
@@ -194,7 +200,7 @@
 - **完成/错误**:完成且无错 ⇒ `SEM[id] += 1` + `IRQ_2D_DONE`;引擎错误 ⇒ `2D_ERROR`(权威)+ `CP_ERROR = ENGINE_FAULT`;
 - **成熟度**: **C++ 参考模型已实现**(`2D-engine/gfx2d.cpp`),并有独立 Python 参考模型逐像素对拍
   (`tests/gfx2d_ref.py`,`make test` 第 ⑪ 节);**RTL 最小版已实现** `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`
-  (`hw/rtl/gfx2d/`，52 个 cocotb 用例 + 52 个 `gfx2d64` + 3 个 `soc_2d` CP→2D smoke)，FILL/BLIT/DRAW 支持目标读 + `BLEND_MODE` 0/1/2，DRAW 使用 s32.16 边方程/top-left/bbox；v1 不含纹理与 `0x15–0x17`
+  (`hw/rtl/gfx2d/`，52 个 cocotb 用例 + 52 个 `gfx2d64` + 7 个 `soc_2d` 系统集成用例)，FILL/BLIT/DRAW 支持目标读 + `BLEND_MODE` 0/1/2，DRAW 使用 s32.16 边方程/top-left/bbox；v1 不含纹理与 `0x15–0x17`
   三条保留命令（§7-1）。
 
 host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CMDS.md` §10),三条路径的编码互不重叠。
@@ -216,8 +222,7 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 1. 顶点 `32B = 8×f32`；`vtx_addr` 4B 对齐（GFX §10.4.3），`vtx_count` 必须是 3 的倍数。
 2. 完成：`3D_STATUS.DONE=1` 且 `BUSY=0` 且 `ERROR=0`；无错 ⇒ `SEM[id] += 1` + `IRQ_3D_DONE`。
 3. 与 2D 一样**没有缓存一致性**；跨引擎可见性靠“完成 + `FENCE`”（`CMDS.md` §10.3）。
-4. **RTL 未实现**：`hw/rtl` 里没有 3D 引擎，CP 译码里 `0x1A–0x1C` 仍是保留区；`axi_arb` 当前
-   `NUM_M=4`（CP/SM0/SM1/2D），3D 落地时要加第 5 个主口并重新做带宽/QoS 规划（GFX §8）。
+4. **RTL 未实现**：`hw/rtl` 里没有 3D 引擎，CP 译码里 `0x1A–0x1C` 仍是保留区；`axi_arb` 当前连接 CP 和两个 SM，2D 独占 B 口。接入 3D 时需要重新规划读写带宽和仲裁（GFX §8）。
 5. **精度**：v1 是 FP32 确定性算法（GFX §10.10），参考模型与 C++ 模型逐位对拍；RTL 不能用
    double 中间量，也不能在未登记的情况下换成倒数近似。
 
@@ -320,5 +325,6 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 23 | v0.24 | ROP 响应计数/在飞写:删除等待 B 的 `S_RESP`,`outstanding[1:0]` 允许 2 笔 B 在飞;全零 strobe 丢弃不分配 entry;64B pair 不跨 4KB;`gfx2d` 43/43、`gfx2d64` 43/43、`soc_2d` 3/3;FILL 1424→1297、FILL 64×36 3184→2897、BLIT 1507→1500、DRAW 579→555;hybrid 9422→9100、gfx2d_ops 7616→7168;全量 27 DUT/235、essential 155 |
 | 24 | v0.25 | RV32F `fdiv`/`fsqrt` 进入 ISA 与工具链:核心 `fpu_op_t`/`decode` 增加两个操作,汇编器/反汇编、simulator `fp_r`、ISA/FPU 文档同步;新增 core `test_fdiv_fsqrt`;`fpu` 18/18、`core` 18/18、全量 27 DUT/236 |
 | 25 | v0.26 | §3.4 明确 AXI 地址保持、响应归属及双端口拓扑。§3.5 更新 2D 回归范围。 |
+| 26 | v0.27 | §2、§3 更新引擎接线、异步依赖、逐字旁路、共享存储延迟与仿真计数口径。 |
 
 > 每条改动的理由与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

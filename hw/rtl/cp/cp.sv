@@ -11,6 +11,7 @@
 module cp import cp_pkg::*; #(
     parameter logic [31:0] QUEUE_BASE_DEF = `CMD_QUEUE_BASE,
     parameter logic [31:0] QUEUE_SIZE_DEF = 32'd4096,
+    parameter bit          HAS_GEMM       = 1'b1,
     parameter int          LINE_WORDS     = 16                 // 64B 行
 ) (
     input  wire         clk            ,
@@ -35,6 +36,7 @@ module cp import cp_pkg::*; #(
     output logic [31:0] s_rdata        ,
     output logic [ 1:0] s_rresp        ,
     output wire         irq            ,
+    output wire         reset_engines  ,
 
     // 内存
     output logic        mem_rd_req     ,
@@ -147,7 +149,7 @@ module cp import cp_pkg::*; #(
     logic        bank_valid[0:1];
     logic [31:0] img_hdr [0:7];     // 镜像头 = 镜像前 32B(8 字),流式装的时候顺手抓
     logic [ 1:0] load_sm_mask;      // LOAD_KERNEL 装给哪些 SM
-    logic [ 3:0] launch_warps_q;    // 每个 SM 拿到的 warp 数(≤ 4)
+    logic [ 3:0] launch_warps_q;    // 本次启动的 warp 总数，顶层连续分配给两个 SM
     logic [ 3:0] launch_flags_q;
     logic [31:0] launch_pc_q;       // = LAUNCH 的 kernel_pc(指令 SRAM 内的字节 PC)
     logic [ 1:0] sm_sel_q, eng_sel_q;
@@ -524,6 +526,7 @@ module cp import cp_pkg::*; #(
     wire [31:6] tail_adv_end = 26'(((ext_wdata - 32'd1) >> 6) + 32'd1);   // 行号, 开区间
     wire [31:6] repub_end    = 26'(((tail      - 32'd1) >> 6) + 32'd1);   // 行号, 开区间
 
+    assign reset_engines = cp_reset_evt;
     assign cc_inval_all = cp_reset_evt | head_wr | base_wr | size_wr | tail_bad;
 
     always_comb begin
@@ -581,7 +584,7 @@ module cp import cp_pkg::*; #(
         .BLOCK_SIZE (LINE_WORDS)
     ) u_cmd_cache (
         .clk        (clk        ),
-        .rst        (rst        ),
+        .rst        (rst || cp_reset_evt),
         .req_valid  (cc_req     ),
         .req_line   (cc_req_line),
         .rsp_valid  (cc_rsp     ),
@@ -757,6 +760,11 @@ module cp import cp_pkg::*; #(
             async_sig_q <= SEM_NONE;
             async_sm_sel_q <= 2'b00; async_sem_done <= 1'b0;
             async_ret_state <= ST_IDLE;
+            cc_req <= 1'b0;
+            twod_async_q <= 1'b0; twod_async_active_q <= 1'b0;
+            twod_async_fired_q <= 1'b0; twod_async_sem_done <= 1'b0;
+            twod_async_irq_q <= 1'b0; twod_async_ret_state <= ST_IDLE;
+            twod_async_sig_q <= SEM_NONE;
             img_cons <= 2'b00;
             img_wr_buf <= 1'b0; img_total_lines <= 12'h0;
         end
@@ -791,6 +799,8 @@ module cp import cp_pkg::*; #(
                 req_sent        <= 1'b0;
                 line_valid      <= 1'b0; 
                 cc_req          <= 1'b0;
+                stream_active   <= 1'b0;
+                eng_hdr_sent    <= 1'b0;
                 kernel_active_q <= 1'b0; 
                 timeout_cnt     <= 32'h0;
                 img_rd_active   <= 1'b0;
@@ -916,6 +926,13 @@ module cp import cp_pkg::*; #(
                     ev_cp_error    <= 1'b1; 
                     cp_state       <= ST_ERR;
                 end
+                else if (!HAS_GEMM && (dec_engine == ENG_GEMM)) begin
+                    // No accelerator attached: never forward GEMM words to 2D.
+                    cp_err_we      <= 1'b1;
+                    cp_err_we_data <= CPERR_CMD;
+                    ev_cp_error    <= 1'b1;
+                    cp_state       <= ST_ERR;
+                end
                 else if ((op_q == `CMD_WRITE_REG) && wr_reg_bad_value) begin
                     cp_err_we      <= 1'b1; 
                     cp_err_we_data <= CPERR_CMD;
@@ -960,15 +977,32 @@ module cp import cp_pkg::*; #(
 
             // 条件等待:ST_POLL 发起读,ST_POLL_WAIT 判值并按 poll_gap 节流。
             ST_POLL: begin
-                scratch2 <= poll_addr;
-                mop      <= OP_RD_WORD;
-                req_sent <= 1'b0;
-                cp_ret_state   <= ST_POLL_WAIT;
-                cp_state       <= ST_MEM;
+                // A header wait_id may depend on an async producer. Retire
+                // pending work between bus accesses. Resume by re-reading
+                // poll_addr because the semaphore RMW also uses scratch.
+                if (async_active_q && (async_err_pending ||
+                    (async_done_pending && !twod_async_err_pending))) begin
+                    async_ret_state <= ST_POLL;
+                    cp_state        <= ST_ASYNC_FIN;
+                end else if (twod_async_active_q &&
+                             (twod_async_err_pending || twod_async_done_pending)) begin
+                    twod_async_ret_state <= ST_POLL;
+                    cp_state             <= ST_ASYNC2D_FIN;
+                end else begin
+                    scratch2     <= poll_addr;
+                    mop          <= OP_RD_WORD;
+                    req_sent     <= 1'b0;
+                    cp_ret_state <= ST_POLL_WAIT;
+                    cp_state     <= ST_MEM;
+                end
             end
             ST_POLL_WAIT: begin
                 timeout_cnt <= timeout_cnt + 32'd1;
-                if (poll_gap > 8'h1) begin                  // 节流窗口(8..2):只倒数
+                if (async_err_pending || twod_async_err_pending) begin
+                    poll_gap <= '0;
+                    cp_state <= ST_POLL;
+                end
+                else if (poll_gap > 8'h1) begin                  // 节流窗口(8..2):只倒数
                     poll_gap <= poll_gap - 8'h1;
                 end
                 else if (poll_gap == 8'h1) begin            // 窗口到头 ⇒ 重新读一次(D6)
@@ -1071,9 +1105,7 @@ module cp import cp_pkg::*; #(
 
                     `CMD_LAUNCH: begin
                         launch_pc_q     <= w2_q;
-                        // num_warps ≤ 4 ⇒ 只发 SM0, 拿全部; num_warps ≥ 5 ⇒ 跨 SM,
-                        // SM0 拿 wid 0..3、SM1 拿 4..7, 每个 SM 都是 4。
-                        launch_warps_q  <= (w3_q > 4'd4) ? 4'd4 : w3_q[3:0];
+                        launch_warps_q  <= w3_q[3:0];
                         launch_flags_q  <= w4_q[3:0];
                         sm_sel_q        <= sm_sel_c;
                         kernel_active_q <= 1'b1;
@@ -1297,7 +1329,7 @@ module cp import cp_pkg::*; #(
             end
 
             // 异步 LAUNCH 的完成处理: 等监视器置 pending, 补信号量/IRQ, 再回到
-            // async_ret_state(IDLE 或 ST_EXEC 重新执行被 gate 的命令)。
+            // async_ret_state(IDLE、ST_POLL 重读信号量或 ST_EXEC 继续执行)。
             ST_ASYNC_FIN: begin
                 if (async_err_pending) begin
                     cp_err_we      <= 1'b1;
@@ -1523,14 +1555,13 @@ module cp import cp_pkg::*; #(
                         img_rd_req <= 1'b0;
                         if (img_line >= img_total_lines) begin
                             // 读完; 主 FSM 看到 img_line>=total 后清 img_rd_active
+                        // 消费端固定按 0、1 交替取行。命令预取占用总线时保留
+                        // 当前槽，只有成功收到整行才能切换到下一槽。
                         end else if (!cc_busy &&
                                      (img_prod[img_rd_buf] == img_cons[img_rd_buf])) begin
                             img_rd_addr  <= load_src + {14'h0, img_line, 6'b0};
                             img_rd_req   <= 1'b1;
                             img_rd_state <= IR_AR;
-                        end else if (img_prod[~img_rd_buf] == img_cons[~img_rd_buf]) begin
-                            // 当前 buffer 还被主 FSM 占着, 换另一个空 buffer
-                            img_rd_buf  <= ~img_rd_buf;
                         end
                     end
                     IR_AR: begin

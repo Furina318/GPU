@@ -24,6 +24,7 @@ const char* sm_err_name(SmErr e) {
     case SmErr::MMIO_ACCESS:   return "MMIO_ACCESS";
     case SmErr::NO_MEM_REGION: return "NO_MEM_REGION";
     case SmErr::INTERNAL:      return "INTERNAL";
+    case SmErr::BUS_ERROR:     return "BUS_ERROR";
     }
     return "?";
 }

@@ -874,3 +874,31 @@ async def test_async_2d_flush_is_sync_only(dut):
     code = await tb.q.run_expect_error()
     sb.check_int(code, E.CPERR_CMD, "异步 FLUSH 被拒")
     sb.report()
+
+
+@cocotb.test()
+async def test_async_header_dependency(dut):
+    """An outstanding producer must retire even while CP polls a header wait_id."""
+    tb = CpTb(dut)
+    await tb.bring_up(timeout_cycles=512, sm_run=120)
+    tb.eng.run_cycles = 120
+    tb.q.pad = 64
+    image = E.assemble_image("nested7.S")
+    info = E.image_fields(image)
+    await tb.q.submit(_load_kernel_cmd(tb.mem, image))
+    await tb.q.run()
+    for slot, kind in enumerate(("2d", "sm", "both"), start=1):
+        if kind != "sm":
+            await tb.q.submit(E.make_cmd(E.CMD_2D_FILL,
+                              [E.FB_BASE, 0x11223344, 0, (8 << 16) | 8],
+                              signal_id=slot, flags=E.CFLAG_ASYNC_2D))
+        if kind != "2d":
+            await tb.q.submit(E.make_cmd(E.CMD_LAUNCH,
+                              [info["entry"], 4, info["flags"]],
+                              signal_id=slot, flags=E.CFLAG_ASYNC_LAUNCH))
+        marker = E.SEM_BASE + 0x80
+        await tb.q.submit(E.make_cmd(E.CMD_SIGNAL, [marker, slot], wait_id=slot))
+        await tb.q.run()
+        assert await E.axil_read(dut, E.MMIO_CP_ERROR) == 0
+        assert tb.mem.peek(E.SEM_BASE + 4 * slot) == (2 if kind == "both" else 1)
+        assert tb.mem.peek(marker) == slot

@@ -1,6 +1,6 @@
 # 命令集编码、内存映射、驱动接口手册 (CMDS.md)
 
-版本 0.10 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ GFX.md(2D/3D 图形引擎语义)· 变更记录见 [附录 B](#附录-b-变更记录)
+版本 0.11 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ GFX.md(2D/3D 图形引擎语义)· 变更记录见 [附录 B](#附录-b-变更记录)
 
 **目录**
 
@@ -202,7 +202,7 @@ CP 连续打包(ISA §2.2 的硬性规则):
 
 - 先填满 SM0 的 4 个 warp 槽,再填 SM1。
 - `num_warps ≤ 4` → 单 SM 常驻(SM0)。
-- `num_warps ≥ 5` → 跨 SM: SM0 拿 `wid` 0..3,SM1 拿 4..7。
+- `num_warps ≥ 5` → 跨 SM: SM0 拿 `wid` 0..3，SM1 拿 4..(`num_warps`−1)。
 - SM 内的槽号 = **`wid mod 4`**(SM 内部所有位图/表都按槽号索引,ISA §2.2)。
 - **一个 LAUNCH 只启动一个 kernel**,且同一时刻两个 SM 不跑不同 kernel —— 每个 SM 有 **2 个指令 SRAM bank**(§6.4),一个 active、一个可被 `LOAD_KERNEL` 预加载;但只有一个 active kernel。多内核同时常驻仍需参数块/槽位扩展(§13)。
 
@@ -563,7 +563,8 @@ word15: 保留                      ; 必须为 0
    丢弃未落盘的像素与全部 2D 寄存器,GFX.md §7);
 6. 保持 `CMD_QUEUE_*`、`SEM_BASE`、`FB_BASE` 等配置寄存器不变(方便重新提交)。
 
-- 恢复流程固定为: `CP_RESET` → 读 `SM*_FAULT_PC`/`SM*_ERROR` 定位 → `LOAD_KERNEL` → 重新提交命令。
+- 恢复前先读取 `CP_ERROR`、`SM*_FAULT_PC` 和 `SM*_ERROR`。向错误寄存器写任意值可清除诊断状态，停机的 SM 仍需要 `CP_RESET`。复位后重新 `LOAD_KERNEL` 并提交命令。
+- 仿真 SoC 同步复位 SM、2D、仲裁器和本地双口 RAM 的事务状态。已写入的 RAM 数据保留，未完成的操作可能只写入一部分。接外部 DDR 时需在复位前排空已接受的事务，或隔离旧响应。
 - **为什么必须有它**: barrier 挂起(flags 漏置)、信号量等不到、SM 停机都会让 CP 卡在 `WAIT`;没有软件复位路径,一次实验就只能重启仿真/断电。超时门限 `TIMEOUT_CYCLES` 与 `CP_RESET` 是一对: 前者保证"卡住会被发现",后者保证"发现后能继续"。
 
 ### 7.4 中断编号
@@ -616,11 +617,12 @@ word15: 保留                      ; 必须为 0
 | 5 | ERR_NO_RECOV | 发散时 recov 有效位为 0 |
 | 6 | MMIO_ACCESS | **内核访问了 MMIO 窗口**: MMIO 属于 CP/各引擎(§7), shader 不该碰它。放行等于允许内核误写 `CP_RESET`/`DOORBELL`, 比报错难查一个数量级(ISA D14) |
 | 7 | NO_MEM_REGION | 访存地址不在 §7.2 映射总表的任何区内(驱动自分配缓冲属正常, 只有越界才报) |
-| 8 | INTERNAL | 参考模型自身的一致性检查失败(实现 bug, 不是 ISA 错误) |
-| 9–15 | 保留 | 未来扩展 |
+| 8 | INTERNAL | 参考模型自身的一致性检查失败 |
+| 9 | BUS_ERROR | SM 全局访存收到非 OKAY 的 AXI R 或 B 响应。CP 将本次执行报告为 `SM_FAULT` |
+| 10–15 | 保留 | 未来扩展 |
 
 - ISA §2.6 表里的 `LAUNCH_REJECT` **不进这张表**: 它由 CP 在分发前判定(§4.1 第 7 条),永远不会写进 SM 寄存器。参考模型若把它当 SM 错误码,会去找一个永远不存在的值。
-- 同一 SM 上的 `SM*_FAULT_PC`(§7)记录置错时的 PC,用于把错误定位到具体指令。
+- `SM*_FAULT_PC` 记录出错指令的 PC。读突发中任一拍失败，整次 load 取消写回。延迟写响应可能对应多条已合并的 store，无法唯一定位 PC，故用 `0xFFFFFFFF` 表示。写失败优先于屏障放行和退出成功。
 
 ### 8.3 错误处理流程
 
@@ -784,5 +786,7 @@ v1 范围内:上文列出的命令、MMIO 寄存器与错误码**全部实现且
 | 6 | v0.7 | 命令环允许带缓存:§2.1 的"必须在命令之间重新从内存取指"改为"可以缓存,但必须在 `CP_RESET` / 写 `DOORBELL` / 写 `CMD_HEAD`、`CMD_TAIL`、`CMD_QUEUE_BASE`、`CMD_QUEUE_SIZE` 时整片失效"。驱动侧的可执行约定不变:改写已消费区域后必须写一次 `TAIL` 或 `DOORBELL`。 |
 | 7 | v0.8 | 预取上界澄清:CP 的命令预取以**命令环末尾**为界,允许读进 `tail` 之后尚未发布的行(失效集合保证看不到旧字节);命中/缺失的拍数与时序口径见 `hw/rtl/cp/cp.md` §2.3、§14 |
 | 8 | v0.9 | §2.1 的缓存失效从"整片"细化到"按范围":写 `CMD_TAIL` 只失效新发布的那一段,`DOORBELL` 就地重发布时失效活跃区,只有搬动整个读区域的动作与 `CP_RESET` 才整片失效;发布事件同时触发缓存**主动预取**新区域(可越过 `tail` 走到环尾)。命中率因此不再被门铃打冷 |
-| 9 | v0.10(本次) | 新增 3D 引擎:`0x19–0x1F` 拆为 `0x1A–0x1C`(3D_SET_REG/CLEAR/DRAW,长度 4/6/8)+ 两段保留;MMIO 增 `3D_STATUS 0x70`/`3D_ERROR 0x74`;中断位 5 定名 `IRQ_3D_DONE`;§8.1 的 `ENGINE_FAULT` 覆盖 3D。语义与编码权威在 GFX.md §10 |
+| 9 | v0.10 | 新增 3D 引擎:`0x19–0x1F` 拆为 `0x1A–0x1C`(3D_SET_REG/CLEAR/DRAW,长度 4/6/8)+ 两段保留;MMIO 增 `3D_STATUS 0x70`/`3D_ERROR 0x74`;中断位 5 定名 `IRQ_3D_DONE`;§8.1 的 `ENGINE_FAULT` 覆盖 3D。语义与编码权威在 GFX.md §10 |
+| 10 | v0.11 | §4.2 明确 SM1 有效槽数。§7.3、§8.2 规定先读现场再复位，以及 SM 总线错误码 9 和延迟写的 PC。 |
+
 > 每条改动的理由、被否决的方案与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

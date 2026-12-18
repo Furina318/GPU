@@ -18,6 +18,9 @@
 `define INSTR_SRAM_SIZE  16*1024
 `define CLOG_INSTR       12      // 指令 SRAM 字数 4096 = 2^12
 
+// CMDS §8.2, distinct from CP_ERROR.BUS_ERROR.
+`define SMERR_BUS 4'd9
+
 // MEMORY
 `define CONST_BASE       32'h0200_0000
 `define CONST_END        32'h0200_0fff

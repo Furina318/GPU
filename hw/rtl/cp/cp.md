@@ -493,7 +493,9 @@ ldc != 0 → ldc >= n
 
 ### 8.3 WAIT 的轮询节流
 
-`ST_POLL` 发一次读，`ST_POLL_WAIT` 判值：
+`ST_POLL` 在发读前检查异步 LAUNCH 和 2D 的完成事件。若有待处理项，先处理错误或提交信号量递增，再回到 `ST_POLL` 重新读取 `poll_addr`，避免把完成路径使用过的临时数据当作轮询值。保留原命令、阈值与已消耗的超时预算。
+
+`ST_POLL_WAIT` 判值：
 
 - 值 `>= poll_val` ⇒ 成功，清零超时计数，按 `poll_dst_upd` 去 `ST_EXEC`（WAIT 命令）
   或 `ST_UPD_FIN`（`wait_id` 路径）；
@@ -584,12 +586,10 @@ ldc != 0 → ldc >= n
 `sm_sel = (num_warps > 4) ? 2'b11 : 2'b01`（`cp.sv:296`）：
 
 - `num_warps ∈ [1,4]`：只给 SM0，SM0 拿全部 `num_warps`；
-- `num_warps ∈ [5,8]`：两个 SM 各拿 4 个，warp 0-3 落 SM0、4-7 落 SM1。
+- `num_warps ∈ [5,8]`：SM0 启用 4 个槽，SM1 启用剩余的 `num_warps - 4` 个槽。
 
 `ST_LAUNCH` 那一拍 `sm_launch_valid = sm_sel_q`（组合），SM 侧 `fetch.sv:168`
-就在这一拍把 `pc ← launch_pc`。CP 只发 `num_warps`，**不**重复 ISA §2.2 的
-"warp 槽位"放置逻辑（那是 SM 自己的事，`core.sv:366` 里
-`launch && (W < launch_warps)`）。
+就在这一拍把 `pc ← launch_pc`。CP 的 `sm_launch_warps` 输出本次启动总数。顶层 `gpu_system` 连续分配两个 SM 的槽，分别传入各自的 `launch_warps` 和 `warp_base`。
 
 ### 10.3 完成
 
@@ -737,7 +737,7 @@ HEAD"，`CP_ERROR` + `CMD_HEAD` 两个寄存器就能定位到出错的命令。
 `ST_LOADK` 不再"读满 16 拍 → 写 16 拍"串行，而是：
 
 - 两个 16 字 buffer，`img_prod[2]`/`img_cons[2]` 做生产/消费 toggle（读引擎只翻 prod，主 FSM 只翻 cons）；
-- 读引擎把下一行读进另一个 buffer，主 FSM 同时把当前行写进指令 SRAM；
+- 读写两端均从槽 0 开始交替。命令预取占用总线时保持槽号，读引擎只在成功收到一整行后切槽，主 FSM 同时把当前行写进指令 SRAM。
 - 每行从约 `16 读 + 16 写 + 握手 ≈ 34–36` 拍降到约 **18 拍/行**（读与写重叠）；
 - CRC 和镜像头仍在写侧算，时序不变；`ST_LOADK` 只等 `img_prod != img_cons` 的 buffer。
 
@@ -806,7 +806,7 @@ HEAD"，`CP_ERROR` + `CMD_HEAD` 两个寄存器就能定位到出错的命令。
 
 ## 16. 验证
 
-### 16.1 用例清单（`tb/tests/cp/test_cp.py`，24 个）
+### 16.1 用例清单（`tb/tests/cp/test_cp.py`，25 个）
 
 | 用例 | 覆盖 |
 |------|------|
@@ -833,6 +833,7 @@ HEAD"，`CP_ERROR` + `CMD_HEAD` 两个寄存器就能定位到出错的命令。
 | `test_async_2d_completes_and_signals` | 异步 2D 与 SIGNAL 重叠、`SEM`/`IRQ_2D_DONE`、只提交一条 2D |
 | `test_async_2d_engine_fault` | 异步 2D 引擎报错 ⇒ ENGINE_FAULT、不写信号量 |
 | `test_async_2d_timeout` | 异步 2D 超时 ⇒ TIMEOUT、不写信号量 |
+| `test_async_header_dependency` | 命令头等待 SM、2D 或二者递增同一信号量 |
 | `test_async_2d_flush_is_sync_only` | `2D_FLUSH` 带 async 位 ⇒ CMD_ERROR |
 
 `test_crc32.py` 用 zlib 交叉验证 `crc32_word`。
@@ -843,8 +844,8 @@ HEAD"，`CP_ERROR` + `CMD_HEAD` 两个寄存器就能定位到出错的命令。
 # 1) 静态检查(整颗 SoC, -Wall)
 make -C sim/run-sim lint
 
-# 2) CP 的 cocotb 用例(24 个)
-make -C tb dut DUT=cp                 # 或 make -C tb test 跑全部 DUT
+# 2) CP 的 cocotb 用例(25 个)
+make -C tb dut DUT=cp                 # 或 make -C tb test 跑默认 DUT
 make -C tb dut DUT=cp TEST=test_nop   # 只跑名字匹配的用例
 make -C tb waves DUT=cp               # 带波形
 make -C tb dut DUT=crc32_word         # 单独验证 CRC32

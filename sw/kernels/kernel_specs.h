@@ -137,6 +137,7 @@ static const Param kMatmulParams[] = {
     { 12, Src::kImm, 32 },                        // M
     { 16, Src::kImm, 32 },                        // N(内核要求 32)
     { 20, Src::kImm, 32 },                        // K
+    { 24, Src::kWarpsLanes, 0 },                  // SM 内协作搬运 B 块的 lane 数
 };
 
 #define GPU_SPEC(name, warps, arr) { name, warps, arr, sizeof(arr) / sizeof(arr[0]) }

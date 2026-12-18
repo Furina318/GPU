@@ -175,6 +175,11 @@ def main():
     check("命令环回绕: NOP 填充后回绕, 内核结果仍然正确",
           rc == 0 and "队列回绕" in out and "校验通过" in out, out[-400:])
     rc, out = run([os.path.join(OUT, "matmul.bin"), "--cp-fill", "126"])
+    # 126 × 32 B 后还剩 64 B。LOAD_KERNEL 5 字 + PARAMS (4 + 7) 字恰好填满。
+    check("命令环恰好填满尾部: LAUNCH 从队首继续",
+          rc == 0 and "校验通过" in out, out[-300:])
+    # 显式固定参数块为 6 字，LOAD_KERNEL + PARAMS 共 60 B，保留 4 B 的负例。
+    rc, out = run([os.path.join(OUT, "clear.bin"), "--param", "20=0", "--cp-fill", "126"])
     check("命令环剩余 4 字节: 报错而不是静默错位(§6.1 要求 NOP ≥ 2 字)",
           rc == 1 and "放不下 NOP 填充" in out, out[-300:])
 

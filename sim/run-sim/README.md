@@ -57,7 +57,7 @@ make -C sim/run-sim
 # 2) 跑内核。运行只有一个入口: make run,参数写进 ARGS
 make -C sim/run-sim run ARGS="--image clear --warps 8"
 make -C sim/run-sim run ARGS="--image gouraud"
-make -C sim/run-sim run ARGS="--image matmul --warps 8"
+make -C sim/run-sim run ARGS="--image matmul --warps 4"
 make -C sim/run-sim run ARGS="--image abs --warps 4"
 make -C sim/run-sim run ARGS="--manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta"  # 2D 清单用例
 make -C sim/run-sim run ARGS="--manifest sw/tests/hybrid_frame/hybrid_frame.kmeta"  # 2D + shader 混合帧
@@ -131,14 +131,14 @@ make check-cli                 # 逐个选项跑真实二进制(CLI 矩阵,与�
 校验可以关掉(`--no-check`),用来单独看性能或看画面:默认每个内核都会与参考
 模型对拍(clear 逐像素、gouraud 逐顶点、matmul 逐元素、abs 逐 lane、anim 逐帧逐像素)。
 
-波形用 `--fst FILE`(单位是拍,文件按需截断):
+波形用 `--fst FILE`，时间轴单位为 ps，每半拍采样一次:
 
 ```bash
 make run ARGS="--image clear --fst wave.fst --max-cycles 200000"
 gtkwave wave.fst        # 或者 surge / verilator 自带的工具
 ```
 
-波形是**逐拍全信号**的,越跑越大:只跑一个小内核(`clear --warps 1` 约 1300 拍)
+波形是**逐拍全信号**的,越跑越大:只跑一个小内核(如 `clear --warps 1`)
 或者用 `--max-cycles` 截断,取一段有代表性的窗口就够了。
 
 波形功能在编译期决定,`make` 时用 `TRACE=` 切换:
@@ -179,18 +179,13 @@ FST 需要 lz4 的开发包(`liblz4-dev`,提供 `<lz4.h>` 与 `liblz4.so`)。没
 `--warps N` 是**全系统**的 warp 数(CMDS §4.2 的放置规则):
 
 - `N ≤ 4`:只启动 SM0,`wid` 0..N−1;
-- `N ≥ 5`:SM0 拿 `wid` 0..3、SM1 拿 4..7,每个 SM 都是 4 个 warp;
+- `N ≥ 5`:SM0 拿 `wid` 0..3、SM1 拿 4..(N−1)，只启用 N−4 个槽;
 - `wmov` 给出的是**全局** `wid`(SM1 的基址是 4),所以 `idx = tid + wid*8` 这类
   写法在跨 SM 时仍然连续、不重不漏;
 - 带 `bar.sync` / 跨 warp 共享内存的内核只能单 SM 跑(`num_warps ≤ 4`,CMDS §4.1
   第 7 条)—— 两个 SM 之间没有屏障设施。
 
-内核的分工是 `idx = tid + wid*8`,也就是**只有前 `warps*8` 个元素会有人算**。所以
-`--warps 1` 时 gouraud 只处理前 8 个顶点、matmul 只算前 8 行 —— 这不是硬件错误,
-而是驱动契约(内核头注释写着"N ≤ num_warps*8")。测试台就按这个契约**自动缩放
-工作量**:gouraud 的顶点数、matmul 校验的行数、clear 的像素数都取
-`min(内核上限, warps*8)`,于是 `--warps 1/2/3` 也能通过校验(以前是拿满额的
-期望值去比,于是报"顶点不符")。
+`gouraud` 和 `matmul` 用 `idx = tid + wid*8` 分工。启动 1 个 warp 只处理前 8 个顶点或前 8 行，测试台按实际启动量校验。完整的 32×32 矩阵需要 4 个 warp。两个后端的内置驱动都在常量区偏移 24 写入 `warps*8`，用于协作读取 B 块。自定义参数块也应写入该值。填零时，warp 0 负责读取整个 B 块。
 
 镜像(`sim/simulator/build/*.bin`)由 `sw/` 的汇编器生成:
 
@@ -210,8 +205,8 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 | `--json FILE` | 清单模式输出机器可读报告(`commands/cycles/checks/failed/ok/exit_code`);非清单模式给 `--json` 是用法错误 |
 | `--update-golden` | 清单模式把读回结果写回 `check` 行的黄金文件(重新生成基线) |
 | `--kernel NAME` | `clear` / `gouraud` / `matmul` / `abs` / `anim` 的预设输入与校验;省略时按镜像名推断,推断不出来就只跑不校验 |
-| `--warps N` | 全系统 warp 数(1–8;>4 时 SM0 跑 `wid` 0..3、SM1 跑 4..7) |
-| `--w N` / `--h N` | 画面尺寸(anim 默认 32×32;clear 默认 `warps*8` × 1,给多大就填多大;gouraud 6×顶点数、matmul 32×32) |
+| `--warps N` | 全系统 warp 数(1–8;>4 时 SM0 跑 `wid` 0..3、SM1 跑 4..(N−1)) |
+| `--w N` / `--h N` | 画面尺寸(anim 默认 64×64;clear 默认 `warps*8` × 1,给多大就填多大;gouraud 6×顶点数、matmul 32×32) |
 | `--box N` | anim 菱形块边长(默认 6) |
 | `--frames N` | 跑多少帧;`0` = 一直跑到关窗(`--view` 时的默认值) |
 | `--fps N` | 限速(默认 30;`0` = 不限速) |
@@ -232,17 +227,14 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 
 1. 测试台把镜像逐字写进 DDR 的 `0x0200_1000`(`KERNEL_IMG_BASE`),并从镜像头
    取 `entry` 与 `flags`。
-2. 一次性铺好命令流:`LOAD_KERNEL → PARAMS → LAUNCH → WAIT`,每条命令按
-   **64B 边界**补齐(见下),然后写 `CMD_TAIL` 与 `DOORBELL`。
-3. CP 校验镜像 CRC、把代码搬进 SM 的指令 SRAM、把 `PARAMS` 写进常量区,再启动 SM。
-4. SM 跑内核,`bar.sync` 触发写合并缓冲冲刷,`exit` 汇总成 `SM_DONE`;
-   CP 置信号量,`WAIT` 命令满足后置 `LAUNCH_DONE` 中断。
-5. 测试台回到 IDLE 后读回结果并校验。
+2. 先提交 `LOAD_KERNEL`。CP 将镜像装入指令 SRAM 并校验头部和 CRC。测试台单独报告这一阶段的周期。
+3. 每帧提交 `PARAMS → LAUNCH → WAIT`，通过 `CMD_TAIL` 和 `DOORBELL` 发布到命令环。CP 写入常量区，按实际 warp 数启动 SM。
+4. SM 到达 `bar.sync` 或 `exit` 后等待写缓冲排空。所有参与的 SM 成功完成后，CP 发出完成事件并更新信号量。
+5. 测试台等 `WAIT` 满足、CP 回到 IDLE 后读回结果并校验。
 
-**两个容易踩的契约**(都写在 `docs/CMDS.md`):
+**命令流约定**见 [CMDS](../../docs/CMDS.md)。
 
-- 命令必须补齐到 64B 边界,而且**补齐物必须是一条 NOP**,不能是一串 0 ——
-  `len=0` 的命令会被 CP 判成 `CMD_ERROR`。
+- 该测试台在 64 B 边界补齐命令。填充时使用合法 NOP，零字的 `len=0` 会触发 `CMD_ERROR`。
 - `LAUNCH` 的 `flags` 必须与镜像头 word3 一致,否则 CP 按 `CMDS.md` §5 判
   `CMD_ERROR`。
 
@@ -253,26 +245,19 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 
 ## 与参考模型的对拍
 
-| 内核 | 参考模型 | RTL 全系统(`--warps 4`) |
-|---|---|---|
-| `clear.S` | `make test` → `clear` | 1862 拍,行请求 50,32 个像素逐位一致(第 0 帧 `0xFF00FF00`,之后逐帧变色;`--frames 60 --view` 可看动画) |
-| `gouraud.S` | `make test` → `gouraud` | 5706 拍,行请求 337,32 个顶点逐位一致 |
-| `matmul.S` | `make test` → `matmul` | 115480 拍,行请求 1893,1024 个元素逐位一致 |
-| `abs.S` | `make test` → `abs` | 1044 拍,行请求 33,32 个 FP32 元素逐 lane 条件一致(含 -0.0/NaN) |
-| `anim.S` | `make anim` | 每帧约 14855 拍(32×32),逐帧逐像素一致 |
-| `gfx2d_ops`(清单) | `make check` 的清单项 | 13 条命令,3072 字帧缓冲与黄金图逐位一致;7168 拍 |
-| `hybrid_frame`(清单) | `make check` 的清单项 | 7 条命令 + 1 次内核,2D 异步底 + shader 着色带 + 2D 精灵,9100 拍 |
-| `--scene gfx2d` | `sw/demo/gfx2d.cpp` 同源的 `gfx2d_scene::Ref` | 64×48,每帧约 33 条 2D 命令,约 10173 拍/帧,逐帧逐像素一致(60 帧) |
+每个内核使用 `--warps 4 --frames 1 --check`。从镜像加载完成开始计算帧周期，包含命令提交与轮询。每个上升沿计一拍。旧版全系统测试台每半拍都计一次，比较时需先将旧值除以 2。独立 cocotb 测试沿用原口径。
 
-(上面的周期数是 4 warp、带 CP 命令缓存 `hw/rtl/cache/cmd_cache.sv` 的实测值;
-命令环的 64B 行在缓存里,取指不再每条命令都等一次行读。)
+| 内核 | 逐位校验范围 | 帧周期 | 帧内 A 口 AR / AW |
+|---|---|---:|---:|
+| `clear.S` | 32 个像素 | 812 | 28 / 10 |
+| `abs.S` | 32 个 FP32 元素 | 490 | 20 / 7 |
+| `gouraud.S` | 32 个顶点，坐标与颜色 | 1,631 | 72 / 35 |
+| `anim.S` | 64×64 像素 | 16,870 | 48 / 523 |
+| `matmul.S` | 32×32 矩阵的 1,024 个元素 | 44,653 | 668 / 136 |
 
-`gouraud`/`matmul` 的期望值在测试台里用 `std::fma` 重算一遍(单次舍入,与内核的
-`fma.f32` 同语义),按位比较;`clear` 直接比较像素颜色;`anim` 按 `anim.S` 的公式
-重算整幅画面。
+A 口统计 CP 与两个 SM 的所有事务，包含单字读写。B 口统计 2D 事务。读字节按成功握手的数据拍宽度累计，写字节按 WSTRB 中的有效位数累计。日志中的“帧区间”覆盖所有被测帧，“总计”还包含装载阶段。复位会清零计数器。
 
-`--warps` 只改"谁来算":`warps 8` 时 clear 1394 拍、gouraud 6280 拍(`matmul` 有
-共享内存/屏障,按 `CMDS.md` §4.1 只能 ≤4 warp,给 8 会被 CP 判 `LAUNCH_REJECT`)。
+`gouraud`、`matmul` 的计算结果与 `std::fma` 单次舍入结果按位比较。`make check` 还会运行两份清单和 3 帧 2D 场景。两份清单各校验 3,072 个帧缓冲字。详细数据和优化前对照见[架构评审](../../hw/rtl/SimpleGPU_Architecture_RTL_Review.md)。
 
 ### 混合帧清单(`sw/tests/hybrid_frame/`)
 
@@ -281,7 +266,7 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 把顶部 12 行染成随时间变化的颜色、最后用 `BLIT` 把精灵盖上去,一次 `check` 校验整帧。
 它同时验证三件事:①清单 v2 的 `image/param/launch` 语义;②2D 命令与内核命令在**同一条
 CP 命令流**里提交；2D 可异步执行，与后续内核命令重叠，下一条 2D/WAIT/FENCE 等完成;③同一份清单在 simu 与 RTL 上产出
-同一张黄金图。RTL 上 9100 拍:底部 36 行 2D `FILL` 异步执行,与 `LOAD_KERNEL`/顶部 12 行 shader 重叠,最后 `BLIT` + `FLUSH`;相比最初同步全屏 FILL 版本 14112 拍约 -35.5%，相比 Stage1 32-bit 的 12922 拍约 -29.6%，相比上一版 9422 拍约 -3.4%。
+同一张黄金图。底部 36 行 2D `FILL` 与 `LOAD_KERNEL` 及顶部 12 行 shader 重叠，最后执行 `BLIT` 和 `FLUSH`。
 
 ### 2D 引擎清单用例(`sw/tests/gfx2d_ops/`)
 
@@ -300,7 +285,7 @@ CP 命令流**里提交；2D 可异步执行，与后续内核命令重叠，下
 `--scene gfx2d`(RTL 上真实跑 2D 引擎)、以及 `gfx2d_scene::Ref`(逐像素参考模型)。
 场景每帧是一条完整命令流:`SET_REG`(首帧写画布/stride/格式)、关 scissor、整屏 `FILL`
 底色、横幅 `FILL`、开 scissor、两个 `BLIT`(COLKEY;一个带 FLIP_X/FLIP_Y)、最后
-`FLUSH` 打信号量。60 帧在 RTL 上约 61.0 万拍(10173 拍/帧),逐帧与参考模型逐像素一致。
+`FLUSH` 打信号量。测试台逐帧对照参考模型校验每个像素。
 
 ```bash
 make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"        # 逐帧校验
@@ -339,10 +324,11 @@ sim/run-sim/
 └── rtl/gpu_system.sv   # 系统顶层: CP + 2×core + gfx2d + 2×global_mem + axi_arb + DDR 模型
 ```
 
-`gpu_system.sv` 里的 `loc_addr()` 把架构地址折叠到 `axi_ram_model` 的连续存储上
+`gpu_system.sv` 里的 `loc_addr()` 把架构地址折叠到 `axi_ram_dual` 的连续存储上
 (它只有一块双口内存,不是真的分段地址空间);这只是仿真便利,不影响 RTL 行为。
 
-## 还没接的部件
+## 引擎支持范围
 
-2D 引擎的**最小 RTL** 已接入(`hw/rtl/gfx2d/`，`SET_REG`/`FILL`/`BLIT`/`DRAW`/`FLUSH`，独立 64-bit AXI 通道、读/写各一套)；CP→2D 真实 FILL/BLIT/DRAW 由 `tb/tests/gfx2d/test_soc_2d.py` 的 `soc_2d` smoke 覆盖；
-矩阵引擎与 3D 引擎尚未有独立 RTL，系统顶层只把它们的**状态**接 0；CP 的 engine 命令口目前接 2D，非 2D 的 engine opcode 会由 2D 收完 payload 后报 `BAD_PARAM`。2D 的 FILL/BLIT/DRAW 均已在 RTL 中执行（DRAW 为 s32.16 光栅化，FILL/BLIT/DRAW 支持目标读 + 混合 0/1/2）；矩阵/3D 仍只能在参考模型上跑。
+2D 引擎通过独立的 64 位 AXI 端口执行 `SET_REG`、`FILL`、`BLIT`、`DRAW` 和 `FLUSH`。专用矩阵引擎与 3D 引擎尚未接入。顶层配置 `HAS_GEMM=0`，CP 收到 GEMM 命令时返回 `CMD_ERROR`，不向 2D 发送载荷。内置 `matmul` 由 SM 运行。
+
+`CP_RESET` 同步复位引擎和本地 RAM 的读写状态机，保留已经落盘的内容。请在复位前读取错误寄存器与故障 PC，复位后重新加载镜像。详见 [CMDS §7.3](../../docs/CMDS.md)。

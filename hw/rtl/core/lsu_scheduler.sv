@@ -74,7 +74,7 @@ module lsu_scheduler #(
     output logic [LANES-1:0]             gmem_wr_wen      ,
     output logic [LANES-1:0][31:0]       gmem_wr_wdata    ,
     /* verilator lint_off UNUSEDSIGNAL */
-    input  wire                          gmem_wr_err      ,   // 写错误在 flush 时统一上报
+    input  wire                          gmem_wr_err      ,   // 延迟写错由 core 直接接收，不与当前 owner 绑定
     /* verilator lint_on UNUSEDSIGNAL */
     output logic                         flush_req        ,
     input  wire                          flush_done       ,
@@ -90,18 +90,21 @@ module lsu_scheduler #(
     logic [WP-1:0]     sm_grant;
     logic              sm_grant_vld;
 
-    always_comb begin : sm_pick
-        integer wi;
-        sm_grant_vld = 1'b0;
-        sm_grant     = '0;
-        for (wi = WARPS - 1; wi >= 0; wi = wi - 1) begin
-            if (w_smem_req_valid[wi] && !sm_busy &&
-                (!sm_grant_vld || (wi <= sm_rr))) begin
-                sm_grant_vld = 1'b1;
-                sm_grant     = wi[WP-1:0];
-            end
+    // rr points to the next candidate. Once valid is advertised, a
+    // newly arriving requester must not change the stalled payload.
+    function automatic logic [WP-1:0] choose(input logic [WARPS-1:0] req,
+                                               input logic [WP-1:0] rr);
+        logic [WP-1:0] idx;
+        choose = '0;
+        for (int i = WARPS-1; i >= 0; i--) begin
+            idx = WP'((int'(rr) + i) % WARPS);
+            if (req[idx]) choose = idx;
         end
-    end
+    endfunction
+
+    logic sm_locked, gm_locked;
+    assign sm_grant = sm_locked ? sm_owner : choose(w_smem_req_valid, sm_rr);
+    assign sm_grant_vld = !sm_busy && w_smem_req_valid[sm_grant];
 
     assign smem_req_valid  = sm_grant_vld;
     assign smem_req_we     = w_smem_req_we[sm_grant];
@@ -125,18 +128,8 @@ module lsu_scheduler #(
     logic [WP-1:0]     gm_grant;
     logic              gm_grant_vld;
 
-    always_comb begin : gm_pick
-        integer wi;
-        gm_grant_vld = 1'b0;
-        gm_grant     = '0;
-        for (wi = WARPS - 1; wi >= 0; wi = wi - 1) begin
-            if (w_gmem_req_valid[wi] && !gm_busy &&
-                (!gm_grant_vld || (wi <= gm_rr))) begin
-                gm_grant_vld = 1'b1;
-                gm_grant     = wi[WP-1:0];
-            end
-        end
-    end
+    assign gm_grant = gm_locked ? gm_owner : choose(w_gmem_req_valid, gm_rr);
+    assign gm_grant_vld = !gm_busy && w_gmem_req_valid[gm_grant];
 
     // 写: 直接进 global_mem 的 WCB(写合并), 立刻回"已接受";
     // 读: 发 32B 行请求, 等整行回来。两条路共用一个 owner。
@@ -174,6 +167,8 @@ module lsu_scheduler #(
     // ---- 时序 ----
     always_ff @(posedge clk) begin
         if (rst) begin
+            sm_locked <= 1'b0;
+            gm_locked <= 1'b0;
             sm_busy <= 1'b0;
             sm_owner <= '0;
             sm_rr   <= '0;
@@ -193,14 +188,23 @@ module lsu_scheduler #(
             w_smem_rsp_valid <= '0;
             w_gmem_rsp_valid <= '0;
 
+            w_gmem_rsp_err   <= '0;
+            if (sm_grant_vld) begin
+                sm_locked <= !smem_req_ready;
+                sm_owner  <= sm_grant;
+            end
+            if (gm_grant_vld) begin
+                gm_locked <= !w_gmem_req_ready[gm_grant];
+                gm_owner  <= gm_grant;
+            end
+
             // 共享内存: 授予 → 等响应 → 归还
             if (sm_grant_vld && smem_req_ready) begin
                 sm_busy  <= 1'b1;
-                sm_owner <= sm_grant;
             end
             if (sm_busy && smem_rsp_valid) begin
                 sm_busy <= 1'b0;
-                sm_rr   <= sm_owner + 1'b1;
+                sm_rr   <= (sm_owner == WP'(WARPS-1)) ? '0 : sm_owner + 1'b1;
                 w_smem_rsp_valid[sm_owner] <= 1'b1;
                 w_smem_rsp_data[sm_owner]  <= smem_rsp_data;
                 w_smem_conflict[sm_owner]  <= smem_conflict;
@@ -210,16 +214,15 @@ module lsu_scheduler #(
             if (gm_grant_vld && (w_gmem_req_we[gm_grant] ? gmem_wr_ready : gmem_rd_ready)) begin
                 gm_busy  <= 1'b1;
                 gm_is_wr <= w_gmem_req_we[gm_grant];
-                gm_owner <= gm_grant;
             end
             if (gm_busy && gm_is_wr) begin
                 gm_busy <= 1'b0;
-                gm_rr   <= gm_owner + 1'b1;
+                gm_rr   <= (gm_owner == WP'(WARPS-1)) ? '0 : gm_owner + 1'b1;
                 w_gmem_rsp_valid[gm_owner] <= 1'b1;
                 w_gmem_rsp_err[gm_owner]   <= 1'b0;
             end else if (gm_busy && gmem_rsp_valid) begin
                 gm_busy <= 1'b0;
-                gm_rr   <= gm_owner + 1'b1;
+                gm_rr   <= (gm_owner == WP'(WARPS-1)) ? '0 : gm_owner + 1'b1;
                 w_gmem_rsp_valid[gm_owner] <= 1'b1;
                 w_gmem_rsp_data[gm_owner]  <= gmem_rsp_data;
                 w_gmem_rsp_err[gm_owner]   <= gmem_rsp_err;

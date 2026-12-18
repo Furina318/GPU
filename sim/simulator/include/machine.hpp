@@ -19,12 +19,12 @@ class CommandProcessor;
 
 // CMDS.md §8.2 的 SM 错误码(0..15 为文档取值;>=16 是模拟器补充, 不占文档的保留值)
 enum class SmErr : uint32_t {
-    // 0..5 来自 CMDS §8.2;6..15 是文档的保留区, 这里占用 6/7/8 并在 CMDS §8.2 表里登记(否则
-    // 就得用一个文档没定义的码, 或者把"内核越界访问"错报成别的错误)
+    // 与 CMDS §8.2、RTL defines.vh 的 SMERR_* 保持一致。
     NONE = 0, ILLEGAL_INSTR = 1, SIMT_OVF = 2, BAD_ALIGN = 3,
     BAR_DIVERGENT = 4, ERR_NO_RECOV = 5,
     MMIO_ACCESS = 6,        // 内核访问 MMIO 窗口: MMIO 属于 CP/host(CMDS §7), 内核碰它必是算错的地址
     NO_MEM_REGION = 7,      // 访问了任何已知内存区之外的地址(CMDS §7.2 的映射总表)
+    BUS_ERROR = 9,          // RTL 的全局访存 AXI 读写响应错误
     INTERNAL = 8,           // 模拟器自身的一致性检查失败(出现即为模拟器 bug)
 };
 const char* sm_err_name(SmErr e);

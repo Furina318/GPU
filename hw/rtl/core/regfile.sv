@@ -3,6 +3,7 @@
 module regfile (
     input  wire                 clk          ,
     input  wire                 valid        ,
+    input  wire                 clear        ,
 
     input  wire [`CLOG_GPR-1:0] gpr_wr_addr  ,
     input  wire                 gpr_wr_en    ,
@@ -22,13 +23,19 @@ module regfile (
 );
 
     reg [31:0] gpr [ `NUM_GPR-1:0];
-    reg        pred[`NUM_PRED-1:0];
+    logic [`NUM_PRED-1:0] pred;
+    logic [`NUM_GPR-1:0] written;
 
     always_ff @(posedge clk) begin
-        // 使用之前一定会先写入
-        if (valid) begin
+        // ISA §3.1: invalidate the lane's registers on every launch.
+        // Only the bitmap needs a clear port, not the data array.
+        if (clear) begin
+            written <= '0;
+            pred <= '0;
+        end else if (valid) begin
             if (gpr_wr_en && |gpr_wr_addr) begin
                 gpr[gpr_wr_addr] <= gpr_wr_data;
+                written[gpr_wr_addr] <= 1'b1;
             end
             if (pred_wr_en && |pred_wr_addr) begin
                 pred[pred_wr_addr] <= pred_wr_data;
@@ -36,9 +43,9 @@ module regfile (
         end
     end
 
-    assign gpr_rs1_data = (|gpr_rs1_addr) ? gpr[gpr_rs1_addr]  : `NUM_GPR'(0);
-    assign gpr_rs2_data = (|gpr_rs2_addr) ? gpr[gpr_rs2_addr]  : `NUM_GPR'(0);
-    assign gpr_rs3_data = (|gpr_rs3_addr) ? gpr[gpr_rs3_addr]  : `NUM_GPR'(0);
+    assign gpr_rs1_data = written[gpr_rs1_addr] ? gpr[gpr_rs1_addr]  : `NUM_GPR'(0);
+    assign gpr_rs2_data = written[gpr_rs2_addr] ? gpr[gpr_rs2_addr]  : `NUM_GPR'(0);
+    assign gpr_rs3_data = written[gpr_rs3_addr] ? gpr[gpr_rs3_addr]  : `NUM_GPR'(0);
     assign pred_rd_data = (|pred_rd_addr) ? pred[pred_rd_addr] : 1'b1;
 
 endmodule

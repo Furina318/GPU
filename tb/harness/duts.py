@@ -206,6 +206,14 @@ DUTS: dict[str, Dut] = {
         include_dirs=RTL_INCLUDES,
         test_module="tests.mem.test_global_mem",
     ),
+    "global_mem_axi": Dut(
+        name="global_mem_axi",
+        essential=False,
+        toplevel="global_mem",
+        sources=(MEM_DIR / "global_mem.sv", MEM_DIR / "wcb.sv"),
+        include_dirs=RTL_INCLUDES,
+        test_module="tests.mem.test_global_mem_axi",
+    ),
     # -- 2D fixed-function engine (minimal SET_REG/FILL/FLUSH v0) -----------
     #: Full SoC smoke: CP commands -> gfx2d -> axi_arb -> DDR.
     "soc_2d": Dut(

@@ -79,6 +79,17 @@ def cases(backend):
     add("kernel-mismatch", ["--image", "clear", "--kernel", "abs", "--max-cycles", "5000"],
         rc=None, err="不是同一个程序")
     add("warps", ["--image", "clear", "--warps", "8"])
+    for warps in (1, 2, 3, 4):
+        add(f"matmul-{warps}", ["--image", "matmul", "--warps", str(warps), "--check"],
+            out="校验通过")
+    add("matmul-zero-stride", ["--image", "matmul", "--warps", "3", "--param", "24=0",
+                               "--check"], out="校验通过")
+    add("gouraud-partial", ["--image", "gouraud", "--warps", "2", "--param", "8=13",
+                            "--check"], out="13 个顶点")
+    add("gouraud-double-sm", ["--image", "gouraud", "--warps", "8", "--check"],
+        out="校验通过")
+    add("anim-double-sm", ["--image", "anim", "--warps", "8", "--frames", "4",
+                           "--check"], out="校验通过")
     add("warps-zero", ["--image", "clear", "--warps", "0"], rc=1)
     add("frames", ["--image", "clear", "--frames", "2"])
 

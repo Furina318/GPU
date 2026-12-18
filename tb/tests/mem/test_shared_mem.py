@@ -103,6 +103,7 @@ async def do_access(
 
     rdata = [int(dut.lane_rdata[lane].value) for lane in range(LANES)]
     conflict = int(dut.conflict_extra.value)
+    assert cycles == 2 + expected_conflict(addrs, mask), "末轮不应额外空转"
     # 请求撤回到下一拍的 IDLE
     dut.req_valid.value = 0
     dut.lane_en.value = 0

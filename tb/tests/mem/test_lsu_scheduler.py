@@ -179,3 +179,46 @@ async def test_flush_owner(dut):
     await Timer(1, "ns")
     sb.check_equal(int(dut.flush_req.value), 0, "冲刷结束后应撤销请求")
     sb.report()
+
+
+@cocotb.test()
+async def test_four_persistent_requesters(dut):
+    await setup(dut)
+    for w in range(WARPS):
+        set_smem(dut, w, w * 32, w)
+        dut.w_gmem_req_valid[w].value = 1
+        dut.w_gmem_req_we[w].value = 1
+        dut.w_gmem_req_line[w].value = w
+    for i in range(12):
+        await FallingEdge(dut.clk)
+        for ready in (dut.w_smem_req_ready, dut.w_gmem_req_ready):
+            assert [w for w in range(WARPS) if int(ready[w].value)] == [i % WARPS]
+        await FallingEdge(dut.clk)
+        dut.smem_rsp_valid.value = 1
+        await RisingEdge(dut.clk)
+        dut.smem_rsp_valid.value = 0
+
+
+@cocotb.test()
+async def test_stalled_request_keeps_owner(dut):
+    """warp 3 等待 READY 时，新到的更高优先级请求不得替换地址和写数据。"""
+    await setup(dut)
+    dut.gmem_wr_ready.value = 0
+    dut.smem_req_ready.value = 0
+    for w in (3, 0):
+        set_smem(dut, w, 0x100 * w, 0xB000 + w)
+        dut.w_gmem_req_valid[w].value = 1
+        dut.w_gmem_req_we[w].value = 1
+        dut.w_gmem_req_line[w].value = 0x200 + w
+        dut.w_gmem_req_wen[w].value = 1
+        dut.w_gmem_req_wdata[w][0].value = 0xD000 + w
+        await RisingEdge(dut.clk)
+        await FallingEdge(dut.clk)
+        assert dut.gmem_wr_valid.value and int(dut.gmem_wr_line.value) == 0x203
+        assert int(dut.gmem_wr_wdata[0].value) == 0xD003
+        assert dut.smem_req_valid.value and int(dut.smem_lane_addr[0].value) == 0x300
+    dut.gmem_wr_ready.value = 1
+    dut.smem_req_ready.value = 1
+    await Timer(1, "ns")
+    assert dut.w_gmem_req_ready[3].value and not dut.w_gmem_req_ready[0].value
+    assert dut.w_smem_req_ready[3].value and not dut.w_smem_req_ready[0].value

@@ -1,20 +1,22 @@
-"""CP→2D→axi_arb→DDR 的真实 FILL smoke test。
+"""真实 SoC 上的 CP、2D、SM 和 DDR 集成测试。
 
 与 test_gfx2d.py 的 DUT 直连不同, 本用例把真实 SoC 跑起来:
 host 通过 CP 的 AXI4-Lite 配置 FB_BASE/IRQ, 通过 DDR 旁路写命令环,
-敲门后由 CP 执行 SET_REG/FILL/FLUSH, gfx2d 作为第 4 个 AXI master 写帧缓冲,
+敲门后由 CP 执行 SET_REG/FILL/FLUSH, gfx2d 通过独立的 64 位 B 口写帧缓冲,
 最后从 DDR 旁路逐像素读回并检查 SEM/IRQ/2D_STATUS。
 """
 
 from __future__ import annotations
 
 import struct
+import sys
 
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
 
 from harness.lib.tb import Scoreboard
+from tests.cp import cp_env as E
 from tests.cp.cp_env import (
     CMD_2D_BLIT, CMD_2D_DRAW, CMD_2D_FILL, CMD_2D_FLUSH, CMD_2D_SET_REG,
     MMIO_2D_ERROR, MMIO_2D_STATUS, MMIO_CP_STATUS, MMIO_CP_ERROR,
@@ -22,6 +24,9 @@ from tests.cp.cp_env import (
     MMIO_IRQ_STATUS, MMIO_SEM_BASE,
     QUEUE_BASE, SEM_BASE, CPERR_NONE, make_cmd,
 )
+
+sys.path.insert(0, str(E.REPO / "sw"))
+from assembly import assemble  # noqa: E402
 
 # CP 复位后的 FB_BASE 是 0x1000_0000; 故意换一个基址, 用来验证 CP→2D 侧带。
 SOC_FB = 0x1000_2000
@@ -154,6 +159,8 @@ async def test_cp_2d_fill_smoke(dut):
     sb.check_int((st2 >> 1) & 1, 1, "2D_STATUS.DONE")
     sb.check_int((await h_axil_read(dut, MMIO_IRQ_STATUS)) & IRQ_2D_DONE,
                  IRQ_2D_DONE, "IRQ_STATUS.IRQ_2D_DONE")
+    assert int(dut.ctr_b_wr_bytes.value) == 8 * 4 * 4
+    assert int(dut.ctr_lines.value) == int(dut.ctr_ar.value) + int(dut.ctr_aw.value)
     sb.check_int(await ram_read(dut, SEM_BASE + 4), 1, "SEM[1]")
     sb.check_int(await h_axil_read(dut, MMIO_CMD_TAIL), QUEUE_BASE + 4 * len(words),
                  "CMD_TAIL")
@@ -246,3 +253,150 @@ async def test_cp_2d_draw_smoke(dut):
     sb.check_int(await ram_read(dut, SOC_FB + (15 * 16 + 15) * 4), 0,
                  "outside pixel")
     sb.report()
+
+
+async def submit_commands(dut, words):
+    base = await h_axil_read(dut, MMIO_CMD_TAIL)
+    for i, word in enumerate(words):
+        await ram_write(dut, base + 4 * i, word)
+    await h_axil_write(dut, MMIO_CMD_TAIL, base + 4 * len(words))
+    await h_axil_write(dut, MMIO_DOORBELL, 1)
+
+
+async def submit_shader(dut, src, sem, warps=1):
+    raw = assemble(src).image()
+    info = E.image_fields(raw)
+    for off in range(0, len(raw), 4):
+        await ram_write(dut, E.IMG_BASE + off, int.from_bytes(raw[off:off+4], "little"))
+    pad = make_cmd(E.CMD_NOP, [], length=11)
+    load = make_cmd(E.CMD_LOAD_KERNEL, [E.IMG_BASE, len(raw), 3])
+    launch = make_cmd(E.CMD_LAUNCH, [info["entry"], warps, info["flags"]], signal_id=sem)
+    await submit_commands(dut, load + pad + launch + pad)
+
+
+async def expect_fault(dut, code):
+    for _ in range(500):
+        if await h_axil_read(dut, MMIO_CP_STATUS) & 4:
+            assert await h_axil_read(dut, MMIO_CP_ERROR) == code
+            return
+    regs = [await h_axil_read(dut, addr) for addr in
+            (MMIO_CP_STATUS, E.MMIO_CMD_HEAD, MMIO_CMD_TAIL, E.MMIO_SM0_ERROR,
+             E.MMIO_SM_DONE, E.MMIO_SM_KERNEL_MASK)]
+    raise AssertionError(f"未收到 CP_ERROR={code}, status/head/tail/sm0/done/mask={regs}")
+
+
+@cocotb.test()
+async def test_sm_fault_reset_and_forward(dut):
+    """分歧屏障报错后清错、软复位、重新装载，验证屏蔽访存与同一行部分写回。"""
+    await fresh(dut)
+    sem = 11
+    await ram_write(dut, SEM_BASE + 4 * sem, 0)
+    await submit_shader(dut, (E.KERNEL_DIR / "err_bar_div.S").read_text(), sem)
+    await expect_fault(dut, E.CPERR_SM_FAULT)
+    assert await h_axil_read(dut, E.MMIO_SM0_ERROR) == 4
+    assert await h_axil_read(dut, E.MMIO_SM0_FAULT_PC) == 0x34
+    assert await ram_read(dut, SEM_BASE + 4 * sem) == 0
+    await h_axil_write(dut, E.MMIO_SM0_ERROR, 1)
+    assert await h_axil_read(dut, E.MMIO_SM0_ERROR) == 0
+    await h_axil_write(dut, E.MMIO_CP_RESET, 1)
+    await wait_idle(dut)
+    assert await h_axil_read(dut, MMIO_CP_ERROR) == CPERR_NONE
+    assert await h_axil_read(dut, E.MMIO_SM_KERNEL_MASK) == 0
+    await submit_shader(dut, """
+        @!p0 ld.g r2, 0(r0)
+        lui r1, 0x10000
+        tmov r2, tid
+        slli r3, r2, 5
+        add r3, r3, r1
+        addi r4, r0, 77
+        addi r5, r0, 42
+        setp.eq p1, r2, r0
+        @p1 st.g 228(r1), r4
+        bar.sync
+        st.g 0(r3), r5
+        @p1 ld.g r6, 228(r1)
+        @p1 st.g 0(r1), r6
+        exit
+    """, sem)
+    await wait_idle(dut)
+    assert await h_axil_read(dut, MMIO_CP_ERROR) == CPERR_NONE
+    assert await ram_read(dut, SEM_BASE + 4 * sem) == 1
+    assert await ram_read(dut, E.FB_BASE + 224) == 42
+    assert await ram_read(dut, E.FB_BASE + 228) == 77
+    assert await ram_read(dut, E.FB_BASE) == 77
+    assert int(dut.ctr_mmio.value) == 0
+    assert int(dut.ctr_lines.value) == int(dut.ctr_ar.value) + int(dut.ctr_aw.value)
+
+
+@cocotb.test()
+async def test_unsupported_gemm(dut):
+    """合法 GEMM 描述符在无 GEMM 的顶层应报 CMD_ERROR，且不影响 2D。"""
+    await fresh(dut)
+    args = [E.DDR_BASE, E.DDR_BASE + 256, E.DDR_BASE + 512, (2 << 16) | 2, 2]
+    await submit_commands(dut, make_cmd(E.CMD_GEMM, args, length=16))
+    await expect_fault(dut, E.CPERR_CMD)
+    assert await h_axil_read(dut, MMIO_2D_ERROR) == 0
+    assert await h_axil_read(dut, MMIO_2D_STATUS) == 0
+
+
+@cocotb.test()
+async def test_partial_second_sm(dut):
+    """分配 5..7 个 warp 时，SM1 的空槽不能写内存。"""
+    await fresh(dut)
+    base = E.FB_BASE + 0x5000
+    for warps in (5, 6, 7):
+        for wid in range(8):
+            await ram_write(dut, base + wid * 32, 0xFFFFFFFF)
+        await submit_shader(dut, """
+            lui r1, 0x10005
+            wmov r2, wid
+            slli r3, r2, 5
+            add r3, r3, r1
+            st.g 0(r3), r2
+            exit
+        """, E.SEM_NONE, warps=warps)
+        await wait_idle(dut)
+        for wid in range(8):
+            assert await ram_read(dut, base + wid * 32) == (wid if wid < warps else 0xFFFFFFFF)
+
+    # 只让 wid=4 访问 MMIO，SM0 不应记录 SM1 的故障。
+    await submit_shader(dut, """
+        wmov r1, wid
+        addi r2, r0, 4
+        setp.eq p1, r1, r2
+        @p1 ld.g r3, 0(r0)
+        exit
+    """, E.SEM_NONE, warps=5)
+    await expect_fault(dut, E.CPERR_SM_FAULT)
+    assert await h_axil_read(dut, E.MMIO_SM0_ERROR) == 0
+    assert await h_axil_read(dut, E.MMIO_SM1_ERROR) == 6
+    assert await h_axil_read(dut, E.MMIO_SM1_FAULT_PC) == 0x2C
+    assert int(dut.ctr_mmio.value) == 1
+
+
+@cocotb.test()
+async def test_reset_busy_2d(dut):
+    """2D 正在写 DDR 时软复位，已完成的数据保留，旧完成事件不能污染后续队列。"""
+    await fresh(dut)
+    sem = 13
+    await ram_write(dut, SEM_BASE + 4 * sem, 0)
+    await ram_write(dut, SOC_FB, 0)
+    words = make_cmd(CMD_2D_SET_REG, [REG_FB_WIDTH, 64])
+    words += make_cmd(CMD_2D_SET_REG, [REG_FB_HEIGHT, 64])
+    words += make_cmd(CMD_2D_FILL, [SOC_FB, COLOR, 0, (64 << 16) | 64], signal_id=sem)
+    await submit_commands(dut, words)
+    for _ in range(1000):
+        await FallingEdge(dut.clk)
+        if int(dut.ctr_b_wr_bytes.value) >= 32:
+            break
+    assert int(dut.ctr_b_wr_bytes.value) >= 32
+    assert (await h_axil_read(dut, MMIO_2D_STATUS)) & 1
+    await h_axil_write(dut, E.MMIO_CP_RESET, 1)
+    await wait_idle(dut)
+    assert await h_axil_read(dut, MMIO_2D_STATUS) == 0
+    assert await ram_read(dut, SOC_FB) == COLOR
+    await submit_commands(dut, make_cmd(E.CMD_SIGNAL, [SEM_BASE + 4 * (sem+1), 123]))
+    await wait_idle(dut)
+    assert await ram_read(dut, SEM_BASE + 4 * (sem+1)) == 123
+    assert await ram_read(dut, SEM_BASE + 4 * sem) == 0
+    assert int(dut.ctr_b_wr_bytes.value) == 0

@@ -77,7 +77,6 @@ static void tick(int n = 1)
     for (int i = 0; i < n; i++) {
         top->clk = 0;
         top->eval();
-        cyc++;
         sim_ps += 5000;
 #if defined(RUNSIM_FST)
         if (tfp_fst) tfp_fst->dump(sim_ps);
@@ -87,7 +86,7 @@ static void tick(int n = 1)
 #endif
         top->clk = 1;
         top->eval();
-        cyc++;
+        ++cyc;  // one rising edge per tick, two waveform samples
         sim_ps += 5000;
 #if defined(RUNSIM_FST)
         if (tfp_fst) tfp_fst->dump(sim_ps);
@@ -229,21 +228,23 @@ static int flush_and_wait(gpu::api::Gpu& gpu, uint64_t max_cycles, const char* w
     axil_read(0x04, &e);
     axil_read(0x20, &sm0);
     axil_read(0x24, &sm1);
-    axil_read(0x4C, &fpc);
+    // Select the faulting SM. If both stopped, report both PCs.
+    axil_read(sm1 && !sm0 ? 0x50 : 0x4C, &fpc);
     axil_read(0x08, &hd);
     axil_read(0x0C, &tl);
     axil_read(0x00, &st);
     std::fprintf(stderr, "%s 失败: r=%d CP_ERROR=%u SM0=%u SM1=%u FAULT_PC=0x%x\n",
                  what, r, e, sm0, sm1, fpc);
-    // 最常见的两种是"驱动传错了"(不是硬件坏了), 直接说清楚, 免得看一屏寄存器
+    if (sm0 && sm1) {
+        uint32_t pc1 = 0;
+        axil_read(0x50, &pc1);
+        std::fprintf(stderr, "  SM0_FAULT_PC=0x%x SM1_FAULT_PC=0x%x\n", fpc, pc1);
+    }
     if (e == 2)
         std::fprintf(stderr,
-            "  CP_ERROR=2 = LAUNCH_REJECT: LAUNCH 的参数被拒(CMDS §4.1/§4.2)。常见原因:\n"
-            "    - num_warps 超过 8, 或与镜像的 flags 不一致(内核用 bar.sync/共享内存时只能 ≤4 warp);\n"
-            "    - entry 不在镜像范围内, 或镜像 CRC 与加载时不同。\n");
+            "  CP_ERROR=2 = LAUNCH_REJECT。带屏障、跨 warp 共享数据或要求单 SM 的内核最多启动 4 个 warp。\n");
     else if (e == 4)
-        std::fprintf(stderr,
-            "  CP_ERROR=4 = TIMEOUT: 内核在 --cycles 拍内没跑完(可以调大 --cycles, 或查内核是否死循环)。\n");
+        std::fprintf(stderr, "  CP_ERROR=4 = TIMEOUT。请检查依赖、屏障和超时设置。\n");
     std::fprintf(stderr, "  CP_STATUS=0x%x CMD_HEAD=0x%x CMD_TAIL=0x%x\n", st, hd, tl);
     std::fprintf(stderr, "  done 信号: sm0_done=%u sm1_done=%u  mem_ctl=%04x\n",
                  unsigned(top->sm0_done), unsigned(top->sm1_done),
@@ -265,7 +266,7 @@ static int flush_and_wait(gpu::api::Gpu& gpu, uint64_t max_cycles, const char* w
                      ram_read(0x0100'0000 + o + 0), ram_read(0x0100'0000 + o + 4),
                      ram_read(0x0100'0000 + o + 8), ram_read(0x0100'0000 + o + 12));
     }
-    return (e == 3) ? 2 : 1;   // ENGINE_FAULT=3 归"引擎架构", 其余是命令/CP
+    return (e == 7 || e == 8) ? 2 : 1;  // SM_FAULT / ENGINE_FAULT
 }
 
 static std::vector<uint32_t> parse_list(const char* s)
@@ -866,7 +867,12 @@ int main(int argc, char** argv)
                     verify ? "开" : "关");
 
     // ---- 5. 逐帧: PARAMS(可选) → LAUNCH → WAIT → 读回 → 校验 → 显示 ----
+    // Snapshot after LOAD_KERNEL to keep setup out of the frame window.
     const uint64_t c0 = cyc;
+    const uint32_t a_rd0 = top->ctr_a_rd_bytes, a_wr0 = top->ctr_a_wr_bytes;
+    const uint32_t b_rd0 = top->ctr_b_rd_bytes, b_wr0 = top->ctr_b_wr_bytes;
+    const uint32_t ar0 = top->ctr_ar, aw0 = top->ctr_aw;
+    const uint32_t br0 = top->ctr_b_ar, bw0 = top->ctr_b_aw;
     const auto t_start = std::chrono::steady_clock::now();
     auto t_next = t_start;
     const auto frame_budget = std::chrono::duration<double>(fps > 0 ? 1.0 / fps : 0.0);
@@ -905,7 +911,7 @@ int main(int argc, char** argv)
             axil_read(0x04, &cp_err);
             if (cp_err) {
                 std::fprintf(stderr, "CP 错误: CP_ERROR=%u(帧 %u), 见上面的周期/寄存器诊断\n", cp_err, frame);
-                return (cp_err == 3) ? 2 : 1;   // ENGINE_FAULT=3 归"引擎架构", 其余是命令/CP
+                return (cp_err == 7 || cp_err == 8) ? 2 : 1;  // SM_FAULT / ENGINE_FAULT
             }
         }
 
@@ -965,7 +971,12 @@ int main(int argc, char** argv)
     std::printf("%s 完成: %u 帧, 共 %llu 周期(%.1f 周期/帧)\n",
                 (scene.empty() ? kernel : scene).c_str(), n_frames, (unsigned long long)(cyc - c0),
                 n_frames ? double(cyc - c0) / double(n_frames) : 0.0);
-    std::printf("统计: 行请求 %u, MMIO %u, 未映射 %u\n",
+    std::printf("帧区间: A 口 AR/AW %u/%u, 读/写 %u/%u B，B 口 AR/AW %u/%u, 读/写 %u/%u B\n",
+                top->ctr_ar - ar0, top->ctr_aw - aw0,
+                top->ctr_a_rd_bytes - a_rd0, top->ctr_a_wr_bytes - a_wr0,
+                top->ctr_b_ar - br0, top->ctr_b_aw - bw0,
+                top->ctr_b_rd_bytes - b_rd0, top->ctr_b_wr_bytes - b_wr0);
+    std::printf("总计: A 口读写事务 %u, MMIO %u, 未映射 %u\n",
                 top->ctr_lines, top->ctr_mmio, top->ctr_unmapped);
     {
         const unsigned hit  = unsigned(top->ctr_cc_hit);

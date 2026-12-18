@@ -36,6 +36,7 @@ module wcb #(
     input  wire [26:0]             mg_line     ,
     input  wire [WORDS-1:0][31:0]  mg_data_in  ,
     output logic [WORDS-1:0][31:0] mg_data_out ,
+    output logic [WORDS-1:0]       mg_mask     ,   // 当前同行有效字，读请求握手时一起快照
     // ---- 缓冲状态 ----
     output logic                   empty       ,
     output logic                   full        ,   // 缓冲已满(需要腾位置)
@@ -130,8 +131,10 @@ module wcb #(
     always_comb begin : read_merge
         integer mi;
         mg_data_out = mg_data_in;
+        mg_mask = '0;
         for (mi = 0; mi < ENTRIES; mi = mi + 1) begin
             if (vld[mi] && (line_mem[mi] == mg_line)) begin
+                mg_mask = ok_mem[mi];
                 for (int wi = 0; wi < WORDS; wi = wi + 1)
                     if (ok_mem[mi][wi])
                         mg_data_out[wi] = dat_mem[mi][wi];

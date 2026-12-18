@@ -19,6 +19,7 @@ module core import core_pkg::*; #(
     input  wire                    rst            ,
 
     // ---- CP: LAUNCH(单拍脉冲) ----
+    input  wire                    err_clr        ,
     input  wire                    launch         ,
     input  wire [31:0]             launch_pc      ,
     input  wire [3:0]              launch_warps   ,   // 1..WARPS(本配置 1..4)
@@ -190,7 +191,7 @@ module core import core_pkg::*; #(
     logic [WARPS-1:0] warp_bar;
     logic [WARPS-1:0] warp_done;        // 每 warp 已退休(等下一次 launch)
     logic [WARPS-1:0] warp_retire;      // 每 warp 的"可以退休"脉冲
-    logic             exit_retire_ok;
+    logic             flush_commit;
     logic [WARPS-1:0] warp_err_pulse;
     logic [3:0]       warp_err_code [WARPS];
     logic [31:0]      warp_err_pc  [WARPS];
@@ -229,11 +230,20 @@ module core import core_pkg::*; #(
     endfunction
 
     assign fpu_any = |f_req;
-    assign fpu_sel = rr_pick(f_req, fpu_ptr);
+    logic fpu_locked;
+    logic [WARPS_W-1:0] fpu_hold;
+    assign fpu_sel = fpu_locked ? fpu_hold : rr_pick(f_req, fpu_ptr);
 
     always_ff @(posedge clk) begin
-        if (rst) fpu_ptr <= '0;
-        else if (fpu_any && fpu_rdy) fpu_ptr <= fpu_sel + WARPS_W'(1);
+        if (rst) begin
+            fpu_locked <= 1'b0;
+            fpu_ptr    <= WARPS_W'(WARPS-1);
+            fpu_hold   <= '0;
+        end else begin
+            fpu_locked <= fpu_any && !fpu_rdy;
+            if (fpu_any && !fpu_rdy) fpu_hold <= fpu_sel;
+            if (fpu_any && fpu_rdy) fpu_ptr <= fpu_sel;
+        end
     end
 
     fpu_pkg::fpu_req_t fpu_req_packed;
@@ -348,6 +358,7 @@ module core import core_pkg::*; #(
             logic                   dec_lat_vld;
             /* verilator lint_on UNUSEDSIGNAL */
             logic [LANES-1:0]       mask_lat;
+            logic                   stack_empty_lat;
 
             logic                   ex_en, ex_ready;
             logic [LANES-1:0][31:0] rs1_d, rs2_d, rs3_d;
@@ -429,12 +440,11 @@ module core import core_pkg::*; #(
             );
 
             always_ff @(posedge clk) begin
-                if (rst)
+                // @p0 / @!p0 已由 fetch 处理，不能把 EXU 的重复回复留给下一条分支。
+                if (rst || launch || sm_halt || f_br_resolved || f_err_no_recov || f_err_imem)
                     br_pend_q <= 1'b0;
-                else if (x_br_valid)
+                else if (x_br_valid && f_br_pending)
                     br_pend_q <= 1'b1;
-                else if (f_br_resolved || f_err_no_recov || f_err_imem)
-                    br_pend_q <= 1'b0;
             end
             assign f_target_valid = br_pend_q;
             assign f_target_pc    = x_br_target;
@@ -486,6 +496,7 @@ module core import core_pkg::*; #(
                 regfile u_rf (
                     .clk          (clk),
                     .valid        (1'b1),
+                    .clear        (rst || launch),
                     .gpr_wr_addr  (wb_gpr_addr_l[li]),
                     .gpr_wr_en    (wb_gpr_en_l[li]),
                     .gpr_wr_data  (wb_gpr_data_l[li]),
@@ -638,6 +649,10 @@ module core import core_pkg::*; #(
                     dec_lat_vld   <= 1'b0;
                     dec_lat       <= '0;
                     mask_lat      <= '0;
+                    stack_empty_lat <= 1'b1;
+                    warp_err_pulse[W] <= 1'b0;
+                    warp_err_code[W]  <= '0;
+                    warp_err_pc[W]    <= '0;
                     dec_in_v      <= 1'b0;
                     latch_pc      <= 32'h0;
                     latch_inst    <= 32'h0;
@@ -646,6 +661,7 @@ module core import core_pkg::*; #(
                     warp_bar[W]   <= 1'b0;
                     warp_done[W]  <= 1'b0;
                 end else begin
+                    warp_err_pulse[W] <= 1'b0;
                     ex_en        <= 1'b0;
                     warp_exit[W] <= 1'b0;
 
@@ -684,6 +700,7 @@ module core import core_pkg::*; #(
                                     latch_pc   <= f_pc;
                                     latch_inst <= f_inst;
                                     mask_lat   <= f_inst_mask;
+                                    stack_empty_lat <= f_stack_empty;
                                     dec_in_v   <= 1'b1;
                                 end
                             end
@@ -694,8 +711,15 @@ module core import core_pkg::*; #(
                                     warp_err_pc[W]    <= dec_lat.pc;
                                     wst               <= W_EXIT;
                                 end else if (dec_lat.is_barrier) begin
-                                    warp_bar[W] <= 1'b1;
-                                    wst         <= W_BAR;
+                                    if (!(&mask_lat) || !stack_empty_lat) begin
+                                        warp_err_pulse[W] <= 1'b1;
+                                        warp_err_code[W]  <= 4'd4; // BAR_DIVERGENT
+                                        warp_err_pc[W]    <= dec_lat.pc;
+                                        wst               <= W_EXIT;
+                                    end else begin
+                                        warp_bar[W] <= 1'b1;
+                                        wst         <= W_BAR;
+                                    end
                                 end else if (dec_lat.is_exit) begin
                                     warp_exit[W] <= 1'b1;
                                     wst          <= W_EXIT;
@@ -713,16 +737,17 @@ module core import core_pkg::*; #(
                                 end
                             end
                             W_BAR: begin
-                                if (!bar_hold && !bar_pending) begin
+                                // 到齐只发起冲刷。等最后一笔写成功后，才允许越过屏障。
+                                if (!bar_hold && flush_commit) begin
                                     wst         <= W_IDLE;
                                     warp_bar[W] <= 1'b0;
                                 end
                             end
                             W_EXIT: begin
-                                // 出口冲刷排空后才退休(见 exit_retire_ok); 退休后停在
+                                // 出口冲刷排空后才退休(见 flush_commit); 退休后停在
                                 // W_RETIRED 等下一次 launch —— 不能继续停在 W_EXIT, 否则会
                                 // 反复发起冲刷请求。
-                                if (exit_retire_ok) begin
+                                if (flush_commit) begin
                                     warp_exit[W] <= 1'b0;
                                     warp_done[W] <= 1'b1;
                                     wst          <= W_RETIRED;
@@ -772,12 +797,12 @@ module core import core_pkg::*; #(
     // 由"该 warp 在 W_EXIT 且冲刷已排空"组合得到(不再是第二个 always_ff 去写位图)。
     logic exit_flush_done_p;
     assign exit_flush_done_p = bar_pending && bar_flush_done;
-    assign exit_retire_ok    = exit_flush_done_p;
+    assign flush_commit    = exit_flush_done_p && !gmem_wr_err;
 
     genvar gi_ret;
     generate
         for (gi_ret = 0; gi_ret < WARPS; gi_ret = gi_ret + 1) begin : g_retire
-            assign warp_retire[gi_ret] = warp_exit[gi_ret] && exit_retire_ok;
+            assign warp_retire[gi_ret] = warp_exit[gi_ret] && flush_commit;
         end
     endgenerate
 
@@ -812,18 +837,29 @@ module core import core_pkg::*; #(
             // 屏障到齐 / 出口冲刷完成 ⇒ 放行(各 warp 的状态位由各自的 FSM 清)
             if (bar_pending && bar_flush_done) bar_pending <= 1'b0;
 
-            // 错误汇总(取第一处, 停机)
-            for (int k = 0; k < WARPS; k = k + 1) begin
-                if (!sm_halt && warp_err_pulse[k]) begin
-                    sm_error    <= warp_err_code[k];
-                    sm_fault_pc <= warp_err_pc[k];
+            // Delayed B errors can coincide with flush_done. No store PC
+            // survives merging, so report the reserved non-instruction PC.
+            if (err_clr) begin
+                sm_error    <= '0;
+                sm_fault_pc <= '0;
+            end
+            if (!sm_halt && !launch) begin
+                if (gmem_wr_err) begin
+                    sm_error    <= `SMERR_BUS;
+                    sm_fault_pc <= 32'hffff_ffff;
                     sm_halt     <= 1'b1;
+                end else if (|warp_err_pulse) begin
+                    for (int k = WARPS-1; k >= 0; k--) begin
+                        if (warp_err_pulse[k]) begin
+                            sm_error    <= warp_err_code[k];
+                            sm_fault_pc <= warp_err_pc[k];
+                        end
+                    end
+                    sm_halt <= 1'b1;
+                end else if (!(|warp_run) && !bar_pending) begin
+                    sm_done <= 1'b1;
                 end
             end
-
-            // 全部退出 ⇒ done(屏障冲刷完才算)
-            if (!sm_halt && !(|warp_run) && !bar_pending && !launch)
-                sm_done <= 1'b1;
         end
     end
 

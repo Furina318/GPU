@@ -8,10 +8,10 @@ module mem_perf (
     input  wire         clear,             // 单拍脉冲: 全部计数器清零
 
     // 事件输入
-    input  wire         ev_line,           // 一次 32B 行请求(读或写)
+    input  wire  [ 1:0] ev_line,           // AR + AW 握手数，同拍可有两笔
     input  wire  [ 3:0] ev_shared_extra,   // 共享内存冲突额外拍
-    input  wire         ev_mmio,           // MMIO_ACCESS
-    input  wire         ev_unmapped,       // NO_MEM_REGION
+    input  wire  [ 1:0] ev_mmio,           // MMIO_ACCESS
+    input  wire  [ 1:0] ev_unmapped,       // NO_MEM_REGION
 
     // 计数器
     output logic [31:0] ctr_lines,

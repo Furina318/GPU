@@ -22,6 +22,9 @@ def fresh(dut):
     cocotb.start_soon(Clock(dut.clk, 10, "ns").start())
     dut.rst.value = 1
     dut.launch.value = 0
+    dut.err_clr.value = 0
+    dut.gmem_wr_err.value = 0
+    dut.warp_base.value = 0
     dut.launch_pc.value = 0
     dut.launch_warps.value = 1
     dut.launch_flags.value = 0
@@ -501,8 +504,7 @@ async def test_strided_load_across_lines(dut):
 async def test_kernel_gouraud(dut):
     """直接跑 ``sw/kernels/gouraud.S``(单 warp, N=8): 仿射变换 + 颜色透传逐位校验。
 
-    这个内核把 24B 步长的顶点按 6×f32 读入再写回 ⇒ 一次访存会拆成 6 条行请求,
-    不同行里的 lane 还会撞同一个行内字号(回归 ``lsu.sv`` 的 pack_wdata 必须按行过滤)。
+    8 个 24B 顶点经过 warp 私有共享区，完整的顶点组只读写 6 个 32B 行。
     """
     sb = Scoreboard("core-gouraud")
     fresh(dut)
@@ -528,6 +530,8 @@ async def test_kernel_gouraud(dut):
     done, err, _pc = await run_kernel(dut, src, gmem=gmem)
     sb.check_int(done, 1, "sm_done")
     sb.check_int(err, 0, "sm_error")
+    sb.check_int(len(gmem.reqs), 10 + 6, "常量 10 笔，顶点 6 笔")
+    sb.check_int(len(gmem.writes), 6, "合并写 6 笔")
     for i in range(8):
         # 这些取值在 f32 与 f64 下都精确 ⇒ 直接用 double 算再取位模式即可
         x, y = 0.5 * i, 0.25 * i
@@ -538,6 +542,23 @@ async def test_kernel_gouraud(dut):
         for c in range(4):
             sb.check_int(gmem.peek(0x1000_1000 + i * 24 + 8 + 4 * c), _fbits(float(i + c)),
                          f"v{i}.c{c}")
+    # 尾部少一个顶点时不能触碰第 8 个顶点，且支持带填充的记录。
+    for stride in (24, 32):
+        gmem.poke(0x0200_0008, 7)
+        gmem.poke(0x0200_0024, stride)
+        gmem.writes.clear()
+        for i in range(8):
+            for j in range(6):
+                gmem.poke(0x1000_0000 + i * stride + j * 4, _fbits(float(i+j)))
+                gmem.poke(0x1000_1000 + i * stride + j * 4, 0xDEAD_BEEF)
+        done, err, _ = await run_kernel(dut, src, gmem=gmem)
+        assert (done, err) == (1, 0)
+        for i in range(8):
+            expected = [1.5*i + 0.25*(i+1) + 3.0, 2.0*(i+1) - 0.5*i - 1.0]
+            expected += [float(i+j) for j in range(2, 6)]
+            for j, val in enumerate(expected):
+                sb.check_int(gmem.peek(0x1000_1000 + i * stride + j * 4),
+                             _fbits(val) if i < 7 else 0xDEAD_BEEF, f"stride={stride} v{i}.{j}")
     sb.report()
 
 
@@ -860,3 +881,130 @@ async def test_fp_issue_cycle_budget(dut):
     dut._log.info(f"FP 边际拍数: {per:.1f} 拍/条 (8 条={c8}, 32 条={c32})")
     sb.check_int(int(per < 50), 1, f"FP 边际拍数 {per:.1f}/条 应 < 50")
     sb.report()
+
+
+@cocotb.test()
+async def test_registers_at_launch(dut):
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    assert (await run_kernel(dut, "addi r7, r0, 42\nsetp.eq p1, r0, r0\nexit"))[:2] == (1, 0)
+    g = GMem()
+    done, err, _ = await run_kernel(dut, """
+        lui r10, 0x10000
+        addi r6, r0, 0
+        @p1 addi r6, r0, 1
+        st.g 0(r10), r7
+        st.g 4(r10), r6
+        exit
+    """, gmem=g)
+    assert (done, err) == (1, 0)
+    assert len(g.writes) == 2
+    assert [g.peek(0x10000000 + 4*i) for i in range(2)] == [0, 0]
+
+
+@cocotb.test()
+async def test_divergent_barrier(dut):
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    dut.launch_flags.value = 1
+    src = (ROOT / "sim/simulator/tests/err_bar_div.S").read_text()
+    assert await run_kernel(dut, src, max_cycles=200) == (0, 4, 0x34)
+
+
+@cocotb.test()
+async def test_delayed_write_error(dut):
+    """B 错误与出口 flush 完成同拍，必须阻止成功退休。"""
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+
+    async def inject():
+        await RisingEdge(dut.flush_done)
+        dut.gmem_wr_err.value = 1
+        await RisingEdge(dut.clk)
+        dut.gmem_wr_err.value = 0
+
+    inj = cocotb.start_soon(inject())
+    result = await run_kernel(dut, """
+        lui r1, 0x10000
+        st.g 0(r1), r0
+        exit
+    """, max_cycles=200)
+    assert result == (0, 9, 0xFFFFFFFF)
+    assert inj.done()
+    await tick(dut, 5)
+    assert not dut.sm_done.value and int(dut.sm_error.value) == 9
+    dut.err_clr.value = 1
+    await tick(dut)
+    dut.err_clr.value = 0
+    await tick(dut, 2)
+    assert not dut.sm_done.value and int(dut.sm_error.value) == 0
+    assert int(dut.sm_fault_pc.value) == 0
+    # 清状态寄存器不解除停机。SoC 的 CP_RESET 会同步复位 SM 及其取指单元。
+    dut.rst.value = 1
+    await tick(dut, 2)
+    dut.rst.value = 0
+    assert (await run_kernel(dut, "exit", max_cycles=200))[:2] == (1, 0)
+
+
+@cocotb.test()
+async def test_barrier_waits_for_flush(dut):
+    """外部写通路阻塞期间，屏障后的读请求不能发到全局内存。"""
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    img = assemble("""
+        lui r1, 0x10000
+        st.g 0(r1), r0
+        bar.sync
+        ld.g r2, 32(r1)
+        exit
+    """).image()
+    await load_image(dut, img)
+    await tick(dut, 2)
+    dut.launch_pc.value = int.from_bytes(img[4:8], "little")
+    dut.launch.value = 1
+    await tick(dut)
+    dut.launch.value = 0
+    for _ in range(100):
+        if dut.flush_req.value:
+            break
+        await tick(dut)
+    assert dut.flush_req.value
+    for _ in range(40):
+        assert not dut.gmem_rd_valid.value and not dut.sm_done.value
+        await tick(dut)
+    dut.flush_done.value = 1
+    await tick(dut)
+    dut.flush_done.value = 0
+    for _ in range(100):
+        if dut.gmem_rd_valid.value:
+            break
+        await tick(dut)
+    assert dut.gmem_rd_valid.value
+
+
+@cocotb.test()
+async def test_local_jump_then_predicated_branch(dut):
+    """取指端已处理的 j 不能给下一次条件分支留下旧的目标地址或谓词。"""
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    mem = GMem()
+    done, err, pc = await run_kernel(dut, """
+        lui r1, 0x10000
+        j check
+        exit
+check:
+        addi r2, r0, 42
+        setp.eq p1, r2, r0
+        ipdom done
+        @p1 br.simt done, done
+        st.g 0(r1), r2
+done:
+        exit
+    """, gmem=mem, max_cycles=250)
+    assert (done, err) == (1, 0), f"FAULT_PC={pc:#x}"
+    assert mem.peek(0x10000000) == 42

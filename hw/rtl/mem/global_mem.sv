@@ -4,10 +4,10 @@
 //  global_mem —— SM 侧的全局内存通路(行请求 → AXI4 + WCB,MEM_LSU.md §5 D1/D2/D3)
 //
 //  * `ld.g` : 32B 行请求 → WCB 读旁路,未命中才发 AXI4 读(arlen=7 的 8×4B burst),
-//             回来的行再用 WCB 里"写过但还没写出去"的字叠加(store→load 可见);
+//             先保存 WCB 和在途写覆盖的字，再用总线回复填补缺失字(store→load 可见);
 //  * `st.g` : 先进 WCB 按行合并,再按行写出去(AW + 8 拍 W,每拍 wstrb 标记该
 //             4B 字是否有效);`flush_req` 等缓冲排空且写通路空闲才回 done。
-//  * 总线错误(`rresp/bresp != OKAY`)通过 `rsp_err` 上报,由 LSU 转成 `BUS_ERROR`。
+//  * 总线错误(`rresp/bresp != OKAY`)分别通过 rsp_err/wr_err 上报。
 //
 //  v1 每 SM 单次在飞:一次只挂一个读/一个写,协议面小;参考模型有 4 项在飞,
 //  这里为了先用最小面积跑通内核(MEM_LSU §9 已登记)。
@@ -87,7 +87,9 @@ module global_mem (
     logic                   wcb_rd_hit;
     logic [7:0][31:0]       wcb_rd_data;
     logic [7:0][31:0]       bus_line;         // 总线回来的行(含最后一拍)
-    logic [7:0][31:0]       mg_out;           // WCB 叠加后的行
+    logic [7:0][31:0]       mg_out;
+    logic [7:0]             mg_mask, forward_mask, saved_mask;
+    logic                   rd_err_seen;
     logic                   wcb_empty, wcb_full;
     logic                   wcb_out_valid, wcb_out_ready;
     logic [26:0]            wcb_out_line;
@@ -106,9 +108,10 @@ module global_mem (
         .rd_wen     (rd_wen),
         .rd_hit     (wcb_rd_hit),
         .rd_data    (wcb_rd_data),
-        .mg_line    (rsp_line),
-        .mg_data_in (bus_line),
+        .mg_line    (rd_line),
+        .mg_data_in (wr_data_q),
         .mg_data_out(mg_out),
+        .mg_mask    (mg_mask),
         .empty      (wcb_empty),
         .full       (wcb_full),
         .out_valid  (wcb_out_valid),
@@ -149,10 +152,17 @@ module global_mem (
     assign rsp_data  = rsp_data_q;
     assign rsp_err   = rsp_err_q;
 
-    // 总线回来的行(最后一拍的数据还没进 line_buf, 组合拼上)
+    // Snapshot the newest accepted value of each word at read acceptance.
+    // mg_out overlays the WCB on the older AW/W/B transaction. Its other
+    // words are don't-care until filled by R. Neither source has to survive
+    // until RLAST (both may drain while the read is stalled).
+    assign forward_mask = mg_mask | ((wr_st != W_IDLE && wr_line_q == rd_line)
+                                     ? wr_wen_q : 8'b0);
+
+    // Include the final beat before latching the response.
     always_comb begin
         bus_line = line_buf;
-        if ((rst_r == R_BEAT) && m_rvalid)
+        if ((rst_r == R_BEAT) && m_rvalid && !saved_mask[beat_q])
             bus_line[beat_q] = m_rdata;
     end
 
@@ -170,6 +180,8 @@ module global_mem (
             rd_line_q  <= '0;
             beat_q     <= '0;
             line_buf   <= '0;
+            saved_mask <= '0;
+            rd_err_seen <= 1'b0;
             rsp_vld_q  <= 1'b0;
             rsp_data_q <= '0;
             rsp_err_q  <= 1'b0;
@@ -178,14 +190,15 @@ module global_mem (
             unique case (rst_r)
                 R_IDLE: begin
                     if (rd_valid) begin
-                        if (wcb_rd_hit) begin
-                            // 请求的字全在 WCB 里 ⇒ 当拍就回, 不必占总线(读旁路)。
-                            // 数据必须在这里锁存: 冲刷随时可能把这一项移出缓冲。
+                        rd_line_q   <= rd_line;
+                        rd_err_seen <= 1'b0;
+                        if (wcb_rd_hit || ((rd_wen & ~forward_mask) == 0)) begin
                             rsp_vld_q  <= 1'b1;
-                            rsp_data_q <= wcb_rd_data;
+                            rsp_data_q <= wcb_rd_hit ? wcb_rd_data : mg_out;
                             rsp_err_q  <= 1'b0;
                         end else begin
-                            rd_line_q <= rd_line;
+                            saved_mask <= forward_mask;
+                            line_buf   <= mg_out;
                             rst_r     <= R_AR;
                         end
                     end
@@ -198,11 +211,12 @@ module global_mem (
                 end
                 R_BEAT: begin
                     if (m_rvalid) begin
-                        line_buf[beat_q] <= m_rdata;
+                        if (!saved_mask[beat_q]) line_buf[beat_q] <= m_rdata;
+                        if (m_rresp != 0) rd_err_seen <= 1'b1;
                         if (m_rlast) begin
                             rsp_vld_q  <= 1'b1;
-                            rsp_data_q <= mg_out;      // 总线行 + WCB 里更新的字
-                            rsp_err_q  <= (m_rresp != 2'b00);
+                            rsp_data_q <= bus_line;
+                            rsp_err_q  <= rd_err_seen || (m_rresp != 2'b00);
                             rst_r      <= R_IDLE;
                         end else begin
                             beat_q <= beat_q + 3'd1;

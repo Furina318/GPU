@@ -54,7 +54,10 @@ module gpu_system #(
     output logic [15:0] dbg_mem_ctl ,
 
     // 统计
-    output logic [31:0] ctr_lines,          // 内存子系统发出的行事务数
+    output logic [31:0] ctr_lines,          // A 口事务数，含 CP 单字访问
+    output logic [31:0] ctr_b_ar, ctr_b_aw,
+    output logic [31:0] ctr_a_rd_bytes, ctr_a_wr_bytes,
+    output logic [31:0] ctr_b_rd_bytes, ctr_b_wr_bytes,
     output logic [31:0] ctr_mmio,           // 内核访问 MMIO 的次数(应为 0)
     output logic [31:0] ctr_unmapped,       // 未映射地址次数(应为 0)
     output logic [31:0] ctr_shared_extra,   // 共享内存 bank 冲突的额外拍数
@@ -101,7 +104,12 @@ module gpu_system #(
     logic [7:0]  cp_twod_error;
     logic [31:0] cp_fb_base;
 
-    cp u_cp (
+    // The simulated AXI fabric, all its masters and both RAM endpoints
+    // share this reset. DDR contents and the host AXI-Lite port survive.
+    wire reset_engines;
+    wire fabric_rst = rst || reset_engines;
+    cp #(.HAS_GEMM(1'b0)) u_cp (
+        .reset_engines(reset_engines),
         .clk(clk), 
         .rst(rst),
 
@@ -209,12 +217,17 @@ module gpu_system #(
     logic [ 7:0] sm_grd_wen [2], sm_gwr_wen [2];
     logic [7:0][31:0] sm_grsp_data [2], sm_gwr_data [2];
 
+    // LAUNCH 传入总数，SM1 只启用剩余的 1..4 个槽。
+    wire [3:0] sm0_warps = cp_launch_warps > 4 ? 4'd4 : cp_launch_warps;
+    wire [3:0] sm1_warps = cp_launch_warps - sm0_warps;
+
     core u_core0 (
+        .err_clr        (cp_sm_err_clr[0]),
         .clk            (clk                  ), 
-        .rst            (rst                  ),
+        .rst(fabric_rst),
         .launch         (cp_launch_valid[0]   ), 
         .launch_pc      (cp_launch_pc         ),
-        .launch_warps   (cp_launch_warps      ), 
+        .launch_warps   (sm0_warps            ),
         .launch_flags   (cp_launch_flags      ),
         .warp_base      (3'd0                 ),
         .sram_load_en   (cp_sram_load_en[0]   ), 
@@ -248,11 +261,12 @@ module gpu_system #(
     );
 
     core u_core1 (
+        .err_clr        (cp_sm_err_clr[1]),
         .clk            (clk                  ), 
-        .rst            (rst                  ),
+        .rst(fabric_rst),
         .launch         (cp_launch_valid[1]   ), 
         .launch_pc      (cp_launch_pc         ),
-        .launch_warps   (cp_launch_warps      ), 
+        .launch_warps   (sm1_warps            ),
         .launch_flags   (cp_launch_flags      ),
         .warp_base      (3'd4                 ),
         .sram_load_en   (cp_sram_load_en[1]   ), 
@@ -337,7 +351,7 @@ module gpu_system #(
     // CP 适配器 → 主 0
     cp_mem_adapter u_cp_ad (
         .clk      (clk           ), 
-        .rst      (rst           ),
+        .rst(fabric_rst),
         .rd_req   (cp_mem_rd_req ), 
         .rd_addr  (cp_mem_rd_addr), 
         .rd_line  (cp_mem_rd_line),
@@ -383,7 +397,7 @@ module gpu_system #(
     // SM 全局通路 → 主 1/2
     global_mem u_gm0 (
         .clk       (clk             ), 
-        .rst       (rst             ),
+        .rst(fabric_rst),
         .rd_valid  (sm_grd_valid[0] ), 
         .rd_ready  (sm_grd_ready[0] ),
         .rd_line   (sm_grd_line[0]  ), 
@@ -434,7 +448,7 @@ module gpu_system #(
 
     global_mem u_gm1 (
         .clk       (clk             ), 
-        .rst       (rst             ),
+        .rst(fabric_rst),
         .rd_valid  (sm_grd_valid[1] ), 
         .rd_ready  (sm_grd_ready[1] ),
         .rd_line   (sm_grd_line[1]  ), 
@@ -487,12 +501,12 @@ module gpu_system #(
 
     gfx2d #(.DATA_W(64)) u_gfx2d (
         .clk         (clk             ),
-        .rst         (rst             ),
-        .cmd_valid   (cp_eng_valid    ),
+        .rst(fabric_rst),
+        .cmd_valid   (cp_eng_valid && cp_eng_engine == cp_pkg::ENG_2D),
         .cmd_ready   (cp_eng_ready    ),
         .cmd_opcode  (cp_eng_opcode   ),
         .cmd_len     (cp_eng_len      ),
-        .cmd_wvalid  (cp_eng_wvalid   ),
+        .cmd_wvalid  (cp_eng_wvalid && cp_eng_engine == cp_pkg::ENG_2D),
         .cmd_wdata   (cp_eng_wdata    ),
         .cmd_wlast   (cp_eng_wlast    ),
         .status      (cp_twod_status  ),
@@ -531,7 +545,7 @@ module gpu_system #(
     assign cp_twod_error[7:4] = 4'h0;
 
     axi_arb #(.NUM_M(3), .ADDR_W(32), .DATA_W(32), .ID_W(4), .LEN_W(8)) u_arb (
-        .clk(clk), .rst(rst),
+        .clk(clk), .rst(fabric_rst),
         .s_arvalid(a_arvalid), .s_arready(a_arready), .s_araddr(a_araddr),
         .s_arlen(a_arlen), .s_arsize(a_arsize), .s_arburst(a_arburst),
         .s_rvalid(a_rvalid), .s_rready(a_rready), .s_rdata(a_rdata),
@@ -559,7 +573,7 @@ module gpu_system #(
     wire [31:0] ddr_haaddr = loc_addr(ram_addr);
 
     axi_ram_dual #(.DEPTH_WORDS(DDR_WORDS/2)) u_ddr (
-        .clk(clk), .rst(rst),
+        .clk(clk), .rst(fabric_rst),
         .a_arvalid(m_arvalid), .a_arready(m_arready), .a_araddr(ddr_araddr),
         .a_arlen(m_arlen), .a_rvalid(m_rvalid), .a_rready(m_rready),
         .a_rdata(m_rdata), .a_rresp(m_rresp), .a_rlast(m_rlast),
@@ -575,21 +589,47 @@ module gpu_system #(
         .b_wdata(d_wdata), .b_wstrb(d_wstrb), .b_wlast(d_wlast),
         .b_bvalid(d_bvalid), .b_bready(d_bready), .b_bresp(d_bresp),
         .stat_a_ar_cnt(ctr_ar), .stat_a_aw_cnt(ctr_aw),
-        .stat_b_ar_cnt(), .stat_b_aw_cnt(),
+        .stat_b_ar_cnt(ctr_b_ar), .stat_b_aw_cnt(ctr_b_aw),
         .host_we(ram_we), .host_addr(ddr_haaddr), .host_wdata(ram_wdata),
         .host_rdata(ram_rdata)
     );
 
-    //  性能计数器: 行请求数 = 仲裁器主口上的 AR/AW 握手
-    wire ev_line = (m_arvalid && m_arready) || (m_awvalid && m_awready);
+    // Count each response once. A includes CP traffic, B is GFX2D only.
+    always_ff @(posedge clk) begin
+        if (fabric_rst) begin
+            ctr_a_rd_bytes <= '0;
+            ctr_a_wr_bytes <= '0;
+            ctr_b_rd_bytes <= '0;
+            ctr_b_wr_bytes <= '0;
+        end else begin
+            if (m_rvalid && m_rready) ctr_a_rd_bytes <= ctr_a_rd_bytes + 32'd4;
+            if (m_wvalid && m_wready) ctr_a_wr_bytes <= ctr_a_wr_bytes + $countones(m_wstrb);
+            if (d_rvalid && d_rready) ctr_b_rd_bytes <= ctr_b_rd_bytes + 32'd8;
+            if (d_wvalid && d_wready) ctr_b_wr_bytes <= ctr_b_wr_bytes + $countones(d_wstrb);
+        end
+    end
+    logic [3:0] sh_extra;
+    assign sh_extra = (u_core0.smem_rsp_valid ? u_core0.smem_conflict : 4'd0)
+                    + (u_core1.smem_rsp_valid ? u_core1.smem_conflict : 4'd0);
+    logic [1:0] mmio_fault, unmapped_fault;
+    logic [3:0] last_err [2];
+    for (genvar i = 0; i < 2; i++) begin : g_fault_counter
+        wire [3:0] code = i == 0 ? cp_sm0_error : cp_sm1_error;
+        always_ff @(posedge clk)
+            last_err[i] <= fabric_rst ? 4'd0 : code;
+        assign mmio_fault[i] = last_err[i] == 0 && code == 6;
+        assign unmapped_fault[i] = last_err[i] == 0 && code == 7;
+    end
+    wire [1:0] ev_line = {1'b0, m_arvalid && m_arready} +
+                           {1'b0, m_awvalid && m_awready};
     mem_perf u_perf (
         .clk             (clk              ), 
-        .rst             (rst              ), 
+        .rst(fabric_rst),
         .clear           (1'b0             ),
         .ev_line         (ev_line          ), 
-        .ev_shared_extra (4'd0             ),
-        .ev_mmio         (1'b0             ), 
-        .ev_unmapped     (1'b0             ),
+        .ev_shared_extra (sh_extra),
+        .ev_mmio         ({1'b0, mmio_fault[0]} + {1'b0, mmio_fault[1]}),
+        .ev_unmapped     ({1'b0, unmapped_fault[0]} + {1'b0, unmapped_fault[1]}),
         .ctr_lines       (ctr_lines        ), 
         .ctr_shared_extra(ctr_shared_extra ),
         .ctr_mmio        (ctr_mmio         ), 

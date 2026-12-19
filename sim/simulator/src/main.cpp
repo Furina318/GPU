@@ -215,6 +215,9 @@ struct SimManifestBackend final : fe::Backend {
     void set_view(const fe::View& v) override {
         if (v.has) gpu.fb_base = v.fb_base;
     }
+    bool submit_gemm(const gpu::cmd::Cmd& cmd, std::string* err) override {
+        return cp.submit(cmd.words, err);
+    }
     bool submit_2d(uint8_t op, const std::vector<uint32_t>& args, uint8_t flags, std::string* err) override {
         return cp.submit_2d(op, args, cmd::SEM_NONE, cmd::SEM_NONE, err, flags);
     }

@@ -1,14 +1,15 @@
 # 测试目录
 
-以 [DUT 注册表](../harness/duts.py) 的 `essential` 为准。`make -C tb list` 显示所有配置，`make -C tb test` 选择默认集，`make -C tb test-all` 覆盖全部配置。默认集有 14 个 DUT、181 项测试，全量有 31 个 DUT、285 项测试。
+以 [DUT 注册表](../harness/duts.py) 的 `essential` 为准。`make -C tb list` 显示所有配置，`make -C tb test` 选择默认集，`make -C tb test-all` 覆盖全部配置。默认集有 14 个 DUT、181 项测试，全量有 34 个 DUT、292 项测试。
 
 | 目录 | 默认 DUT | 全量额外覆盖 |
 |---|---|---|
 | [core](core/) | core、fetch、simt_stack | fetch_imem、simt_stack_ovf |
-| [mem](mem/) | global_mem、lsu、shared_mem、axi_arb、axi_arb_stall | instr_mem、lsu_coalescer、lsu_scheduler、wcb、mem_map、cp_adapter、global_mem_axi、axi_width_up |
+| [mem](mem/) | global_mem、lsu、shared_mem、axi_arb、axi_arb_stall | instr_mem、lsu_coalescer、lsu_scheduler、wcb、mem_map、cp_adapter、global_mem_axi、axi_width_up、axi_arb_four |
 | [cp](cp/) | cp、cmd_cache | crc32_word |
 | [fpu](fpu/) | fpu、fcvt | fpu_decoder、fpu_arbiter、fpu_arbiter_5 |
 | [gfx2d](gfx2d/) | gfx2d、gfx2d_rop64 | gfx2d64、gfx2d_interp、soc_2d |
+| [tensor](tensor/) | — | gemm、soc_gemm |
 
 ## CP 与 SoC 边界回归
 
@@ -25,10 +26,10 @@ make -C tb dut DUT=soc_2d TEST=test_2d_error_clear_isolation
 
 ## TinyGPT 软件回归
 
-`make -C sim/simulator test-tinygpt` 运行 [C++ 逐层和命令环差分](transformer/test_tinygpt.cpp)与[独立 Python 复算](transformer/check_reference.py)。这两项使用固定测试权重，不计入 31 个 RTL DUT。数据格式见 [TinyGPT 软件参考](../../sw/ai/README.md)。
+`make -C sim/simulator test-tinygpt` 运行 [C++ 逐层和命令环差分](transformer/test_tinygpt.cpp)与[独立 Python 复算](transformer/check_reference.py)。这两项使用固定测试权重，不计入 34 个 RTL DUT。数据格式见 [TinyGPT 软件参考](../../sw/ai/README.md)。
 
 ## 新增用例
 
 按主要验证对象放置。核心回归覆盖从 4 个 warp 缩减到 1 个 warp 的连续启动。图形改动补跑 `make -C tb diff-2d`。性能断言优先检查增量或上界，复现实验用的绝对周期与配置一并保存。
 
-目前 [CP 命令分派](cp/test_cp.py) 与 [关闭 GEMM 的 SoC](gfx2d/test_soc_2d.py) 分开验证。后续按 [TinyGPT 计划](../../docs/TINYGPT.md) 增加矩阵计算、DMA、错误注入和逐层差分。先保留独立的 INT32 参考，检查尾块、跨距、两种 B 布局和 C_ACCUM，再加入连续生成。新 DUT 的注册方法见 [测试指南](../README.md#adding-a-dut)。
+保留 [CP 命令分派](cp/test_cp.py) 和 [关闭 GEMM 的 SoC](gfx2d/test_soc_2d.py) 两条路径。[独立 GEMM](tensor/test_gemm.py) 验证随机反压、两种 B 布局、跨距和累加。[集成配置](tensor/test_soc_gemm.py) 检查写回、清错、复位和 SM 可见性。新增 DUT 的注册方法见 [测试指南](../README.md#adding-a-dut)。

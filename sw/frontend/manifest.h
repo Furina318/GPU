@@ -3,6 +3,7 @@
 
 #include "generated/gpu_config.h"
 
+#include "cli.h"
 #include "image_path.h"
 
 #include <cstdint>
@@ -13,7 +14,7 @@
 
 namespace fe {
 
-struct Cmd2D {
+struct EngineCmd {
     uint8_t  op = 0;
     uint8_t  flags = 0;          // CMDS §2.3; bit3 = ASYNC_2D
     std::vector<uint32_t> args;
@@ -39,12 +40,12 @@ struct KernelCall {
     uint32_t    flags = 0;
 };
 
-// 清单里的一个动作, 按文件顺序执行: 铺数据 / 跑内核 / 提交 2D 命令。
+// 清单里的一个动作, 按文件顺序执行: 铺数据 / 跑内核 / 提交引擎命令。
 struct Action {
     enum Kind { kMem, kKernel, kCmd } kind = kCmd;
     MemInit   mem;
     KernelCall kern;
-    Cmd2D     cmd;
+    EngineCmd  cmd;
 };
 
 struct View {
@@ -59,7 +60,7 @@ struct Manifest {
     std::string desc;
     std::string dir;            // 清单所在目录(末尾不带 '/')
     View        view;
-    std::vector<Action>  actions;   // 按文件顺序执行: mem / kernel / 2D cmd
+    std::vector<Action>  actions;   // 按文件顺序执行: mem / kernel / engine cmd
     std::vector<Check>   checks;
 
     size_t cmd_count() const
@@ -245,26 +246,45 @@ inline bool parse_manifest(const std::string& path, Manifest* m, std::string* er
             m->actions.push_back(a);
         } else if (key == "cmd") {
             if (tok.size() < 2) return fail("cmd 缺少操作码");
-            Cmd2D c;
+            EngineCmd c;
             const std::string& op = tok[1];
-            if      (op == "fill")   c.op = gpu::cfg::CMD_2D_FILL;
+            if      (op == "gemm")   c.op = gpu::cfg::CMD_GEMM;
+            else if (op == "fill")   c.op = gpu::cfg::CMD_2D_FILL;
             else if (op == "blit")   c.op = gpu::cfg::CMD_2D_BLIT;
             else if (op == "draw")   c.op = gpu::cfg::CMD_2D_DRAW;
             else if (op == "setreg") c.op = gpu::cfg::CMD_2D_SET_REG;
             else if (op == "flush")  c.op = gpu::cfg::CMD_2D_FLUSH;
-            else if (op.rfind("0x", 0) == 0) c.op = uint8_t(std::strtoul(op.c_str(), nullptr, 0));
-            else return fail("未知的 2D 操作码 " + op + "(fill|blit|draw|setreg|flush)");
+            else if (op.rfind("0x", 0) == 0) {
+                bool ok;
+                const uint64_t v = parse_u64(op, &ok);
+                if (!ok || v > UINT8_MAX) return fail("无效的引擎操作码 " + op);
+                c.op = uint8_t(v);
+            } else return fail("未知的引擎操作码 " + op + "(fill|blit|draw|setreg|flush|gemm)");
             for (size_t i = 2; i < tok.size(); ++i) {
-                if (tok[i] == "async") { c.flags |= 1u << gpu::cfg::CFLAG_ASYNC_2D; continue; }
-                if (tok[i].rfind("flags=", 0) == 0) {
-                    c.flags = uint8_t(std::strtoul(tok[i].c_str() + 6, nullptr, 0));
+                if (tok[i] == "async") {
+                    if (c.op == gpu::cfg::CMD_GEMM) return fail("GEMM 不支持 async");
+                    c.flags |= 1u << gpu::cfg::CFLAG_ASYNC_2D;
                     continue;
                 }
-                const uint32_t v = uint32_t(std::strtoul(tok[i].c_str(), nullptr, 0));
-                c.args.push_back(v);
+                bool ok;
+                if (tok[i].rfind("flags=", 0) == 0) {
+                    const uint64_t v = parse_u64(tok[i].substr(6), &ok);
+                    if (!ok || v > UINT8_MAX) return fail("无效的命令标记 " + tok[i]);
+                    c.flags = uint8_t(v);
+                    continue;
+                }
+                const uint64_t v = parse_u64(tok[i], &ok);
+                // 保留 2D 负坐标的低 32 位。GEMM 的 14 个载荷字均为无符号数。
+                if (!ok || (c.op == gpu::cfg::CMD_GEMM && v > UINT32_MAX))
+                    return fail("无效的命令字 " + tok[i]);
+                c.args.push_back(uint32_t(v));
             }
             size_t want = c.args.size();
             switch (c.op) {
+            case gpu::cfg::CMD_GEMM:
+                if (c.flags & ~3u) return fail("GEMM 不支持异步命令标记");
+                want = 14;  // word2..15
+                break;
             case gpu::cfg::CMD_2D_FILL:
             case gpu::cfg::CMD_2D_DRAW:    want = 4; break;
             case gpu::cfg::CMD_2D_BLIT:    want = 7; break;
@@ -272,7 +292,7 @@ inline bool parse_manifest(const std::string& path, Manifest* m, std::string* er
             case gpu::cfg::CMD_2D_FLUSH:   want = 0; break;
             }
             if (c.args.size() != want)
-                return fail("2D 操作码 0x" + std::to_string(c.op) + " 需要 " + std::to_string(want) +
+                return fail("引擎操作码 " + std::to_string(c.op) + " 需要 " + std::to_string(want) +
                             " 个参数, 实际 " + std::to_string(c.args.size()));
             Action a; a.kind = Action::kCmd; a.cmd = c;
             m->actions.push_back(a);

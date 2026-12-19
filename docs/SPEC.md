@@ -1,6 +1,6 @@
 # SPEC.md —— SimpleGPU 系统规格与模块接口
 
-版本 0.28 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
+版本 0.29 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
 
 > **读者指引**
 >
@@ -16,7 +16,7 @@
 ## 1. 系统组成
 
 一台**固定功能 + 可编程**混合的简单 GPU:一个命令处理器(CP)、两个 SIMT 着色器核(SM)、
-一个预留的矩阵引擎接口（仿真 SoC 暂未接入矩阵计算单元）、一个 2D 引擎（RTL 支持 SET_REG、FILL、BLIT、DRAW、FLUSH）、一个 3D 引擎（当前仅参考模型），共享一套内存子系统与 host 接口（MMIO + 命令环）。
+一个单 MAC INT8 矩阵引擎、一个 2D 引擎（RTL 支持 SET_REG、FILL、BLIT、DRAW、FLUSH）、一个 3D 引擎（当前仅参考模型），共享一套内存子系统与 host 接口（MMIO + 命令环）。
 
 ```
         host(driver)
@@ -51,7 +51,7 @@
 | **CP** | 命令环取指/校验/分发、依赖(信号量)、完成判定、超时与复位 | `CMDS.md` | `sim/simulator/src/cp.cpp` |
 | **SM ×2** | 取指/译码/发射(FGMT)、lane 数据通路、谓词、SIMT 栈、访存合并、共享内存、barrier、错误停机 | `ISA.md` | `sim/simulator/shader/{exec,inst,decode,regfie,trace}.cpp` |
 | **FPU**(在 SM 内) | RV32F 语义的加法/乘法/融合乘加/比较/转换,以及 `fdiv`/`fsqrt`;`fdiv`/`fsqrt` 复用 `fdiv.v`/`fsqrt.v`,逐 lane 串行、期间反压 | `ISA.md` §3.3/§5.2 | `shader/inst.cpp`(`fp_r`/`fp_fma`) |
-| **矩阵引擎** | `C = A×B (+C)`,INT8→INT32,重量化(待定) | `CMDS.md` §6.11 | `sim/simulator/src/cp.cpp`(标量参考版) |
+| **矩阵引擎** | `C = A×B (+C)`,INT8→INT32,重量化(待定) | `CMDS.md` §6.11 | [单 MAC RTL](../hw/rtl/tensor/README.md) 和 `sim/simulator/src/cp.cpp` |
 | **2D 引擎** | 填充/位块传送/三角形光栅化/混合/ROP 写缓冲;RTL 最小版做 FILL/BLIT/DRAW/SET_REG/FLUSH(含目标读+混合) | `GFX.md` §1–§9 | `sim/simulator/2D-engine/gfx2d.cpp` + **独立 Python 参考模型** `sim/simulator/tests/gfx2d_ref.py`;RTL `hw/rtl/gfx2d/` |
 | **3D 引擎**（模型） | 齐次顶点 → 透视除法/视口/背面剔除/深度/透视校正；`0x1A–0x1C` | `GFX.md` §10 | `sim/simulator/3D-engine/gfx3d.cpp` + **独立 Python 参考模型** `sim/simulator/tests/gfx3d_ref.py`；RTL 未实现（§3.6） |
 | **内存子系统** | MMIO 从口、DDR/帧缓冲主口、写合并缓冲 | --- | `sim/simulator/src/memory.cpp` |
@@ -114,7 +114,7 @@
 1. `LOAD_KERNEL` 只在 CP `IDLE` 且队列为空时执行(镜像在取指脚下,不支持原地改)。
 2. LAUNCH 默认阻塞到"涉及的 SM 全部 `SM_DONE=1` 且 `SM_ERROR==0`"才处理下一条命令;带 `cmd_flags[2]=ASYNC_LAUNCH` 时改为非阻塞,完成监视器在 `SM_DONE` 时补信号量/IRQ,`WAIT`/`PARAMS`/下一次 `LAUNCH`/`FENCE` 仍等 kernel 空闲,`LOAD_KERNEL` 可写非活跃 I-SRAM bank(`CMDS.md` §4.3);
    `SM_DONE` 由 CP 在**分发时**清(warp 侧只读),否则第二个 kernel 会看到残留的 `SM_DONE=1` 而立刻"完成"。
-2b. 命令头的 `wait_id` 可以依赖异步 SM 或 2D。CP 在两次轮询之间先处理已完成的生产者，串行更新信号量，再按原地址与门限重新读取。错误优先，失败的生产者不发成功信号。仿真 SoC 的 `HAS_GEMM=0`，收到 GEMM 描述符时直接报 `CMD_ERROR`，不向 2D 分发。
+2b. 命令头的 `wait_id` 可以依赖异步 SM 或 2D。CP 在两次轮询之间先处理已完成的生产者，串行更新信号量，再按原地址与门限重新读取。错误优先，失败的生产者不发成功信号。仿真 SoC 默认开启 GEMM。显式设 `HAS_GEMM=0` 时，收到 GEMM 描述符时直接报 `CMD_ERROR`，不向 2D 分发。
 
 2c. 2D 默认同步等待 `2D_STATUS.DONE`;带 `cmd_flags[3]=ASYNC_2D` 时 CP 分发后立即推进,完成监视器在 `2D_STATUS.DONE` 补信号量/IRQ,错误/超时置 `CP_ERROR` 且不写信号量;下一条 2D/`WAIT`/`FENCE` 等它完成,`LAUNCH`/`PARAMS`/`LOAD_KERNEL` 可继续,`2D_FLUSH` 必须同步(`CMDS.md` §4.4)。
 3. 依赖:`wait_id` 在分发前等 `SEM[id]`;`signal_id` 在完成后 `SEM[id] += 1`;超过 `TIMEOUT_CYCLES` ⇒ `TIMEOUT`。
@@ -155,7 +155,7 @@
 
 ### 3.3 矩阵引擎
 
-**当前实现**　C++ 模拟器以同步标量运算执行 GEMM。独立 CP 可转发描述符，仿真 SoC 则用 `HAS_GEMM=0` 在译码阶段拒绝命令，返回 `CMD_ERROR`。以下接口定义接入后的义务。
+**当前实现**　[单 MAC 引擎](../hw/rtl/tensor/README.md)按行、列、K 的次序计算。C++ 同步标量模型提供对照结果。RTL 仅支持对称量化，要求 word10–12 全零。
 
 | 方向 | 端口 | 宽度/组成 | 说明 |
 |---|---|---|---|
@@ -165,15 +165,15 @@
 
 首版采用有符号 INT8 输入、INT32 输出，支持 `C_ACCUM` 和 `B_TRANSPOSED`。`REQUANT` 未实现，置位返回 `CMD_ERROR`。量化字段见 CMDS.md §6.11。跨引擎可见性依靠完成事件与 `FENCE`。
 
-**接入顺序**　`cp_regs` 输出 `[1]=GEMM`、`[0]=2D`，顶层 2D 已使用 `[0]`。接入 GEMM 时使用 `[1]` 并补测反向清错隔离。按引擎号选择命令头、14 个载荷字与 ready，接回状态和复位。矩阵 DMA 拟作为 A 口第 4 个主设备。最后一笔写响应成功后才可置 DONE，错误不得递增信号量。
+**顶层接线**　按引擎号选择头、载荷和 ready。GEMM 使用 `eng_err_clr[1]`，2D 使用 `[0]`。最后一笔写响应成功后置 DONE。失败时引擎报告错误，CP 进入 `ENGINE_FAULT`，不递增信号量。
 
-**拟议实验**　先用单 MAC 验证写回，之后在同一 64 个 INT8 乘法器预算下比较固定 8×8 GEMM 和可切换 GEMM/GEMV。模型形状、4 MiB 任务内存预算和验收见 [TinyGPT 计划](TINYGPT.md)。不新增 MMIO 窗口。
+**拟议实验**　以单 MAC 为功能基线，固定 64 个 INT8 乘法器的预算，比较固定 8×8 GEMM 和可切换 GEMM/GEMV。模型形状、4 MiB 任务内存预算和验收见 [TinyGPT 计划](TINYGPT.md)。不新增 MMIO 窗口。
 
 ### 3.4 内存子系统
 
 | 方向 | 端口 | 说明 |
 |---|---|---|
-| in | `master_req/rsp`(多主) | CP、SM0 和 SM1 在 A 口仲裁，2D 走独立 B 口 |
+| in | `master_req/rsp`(多主) | CP、SM0、SM1 和 GEMM 在 A 口仲裁，2D 走独立 B 口 |
 | — | 写合并缓冲 | 每 SM 一个(8 项 × 32B 行):`st.g` 先入缓冲、按行按字合并;写引擎空闲时按行写出,`exit`/`bar.sync` 等它排空且写通路回空闲才算可见。正在交给写引擎的那一项不再接受合并 |
 | — | 共享内存 / 指令 SRAM | 共享内存 16KB/SM;指令 SRAM 2×16KB/SM(双 bank)，[镜像装载限制](CMDS.md#64-load_kernel-与内核镜像头) 见命令手册。物理上 SM 私有(文件在 `hw/rtl/mem/`,由 SM 顶层实例化) |
 
@@ -184,7 +184,7 @@
 3. 区域解码(MMIO 窗口 / 常量区 / 镜像区 / 信号量区 / 帧缓冲 / DDR)与"内核访问 MMIO = `MMIO_ACCESS` 错误"
    的判定口径见 `CMDS.md` §7.2/§8.2。
 
-4. 仿真系统的 32 位 AXI 仲裁器连接 CP、SM0、SM1，2D 独占另一条 64 位端口。
+4. 仿真系统的 32 位 AXI 仲裁器连接 CP、SM0、SM1、GEMM，2D 独占另一条 64 位端口。
    读写各允许一笔事务。AR、AW 首次展示 VALID 后分别锁定主设备，直至各自握手。
    反压期间上游保持请求，仲裁器保持地址、ID、LEN、SIZE 和 BURST，READY 只转给对应主设备。
    新到达的 CP 请求在下一次仲裁时优先。读归属保持到 RLAST 握手，写归属保持到 B 握手。
@@ -333,5 +333,6 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 25 | v0.26 | §3.4 明确 AXI 地址保持、响应归属及双端口拓扑。§3.5 更新 2D 回归范围。 |
 | 26 | v0.27 | §2、§3 更新引擎接线、异步依赖、逐字旁路、共享存储延迟与仿真计数口径。 |
 | 27 | v0.28 | 明确当前矩阵引擎连接状态、拟议 DMA 和清错接线，区分仿真地址窗口、运行时配置与模型实验预算。 |
+| 28 | v0.29 | 记录单 MAC 实现、四主 AXI 仲裁、命令分派、写回与故障语义。 |
 
 > 每条改动的理由与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

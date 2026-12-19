@@ -11,7 +11,8 @@ function automatic logic [31:0] loc_addr(input logic [31:0] a);
 endfunction
 
 module gpu_system #(
-    parameter int DDR_WORDS = 1 << 23  
+    parameter int DDR_WORDS = 1 << 23,
+    parameter bit HAS_GEMM = 1'b1
 ) (
     input  wire clk,
     input  wire rst,
@@ -95,7 +96,9 @@ module gpu_system #(
     logic [31:0] cp_sram_load_data;
 
     logic        cp_eng_valid, cp_eng_wvalid, cp_eng_wlast;
-    logic        cp_eng_ready;
+    logic        cp_eng_ready, twod_ready, gemm_ready;
+    logic [2:0]  gemm_status;
+    logic [7:0]  gemm_error;
     logic [1:0]  cp_eng_engine, cp_eng_err_clr;
     logic [7:0]  cp_eng_opcode;
     logic [15:0] cp_eng_len;
@@ -108,7 +111,7 @@ module gpu_system #(
     // share this reset. DDR contents and the host AXI-Lite port survive.
     wire reset_engines;
     wire fabric_rst = rst || reset_engines;
-    cp #(.HAS_GEMM(1'b0)) u_cp (
+    cp #(.HAS_GEMM(HAS_GEMM)) u_cp (
         .reset_engines(reset_engines),
         .clk(clk), 
         .rst(rst),
@@ -184,8 +187,8 @@ module gpu_system #(
         .eng_wlast  (cp_eng_wlast  ), 
 
         .eng_ready   (cp_eng_ready   ),
-        `ZERO_PIN(gemm_status ),
-        `ZERO_PIN(gemm_error  ),
+        .gemm_status (gemm_status    ),
+        .gemm_error  (gemm_error     ),
         .twod_status (cp_twod_status ),
         .twod_error  (cp_twod_error  ),
         .eng_err_clr (cp_eng_err_clr ),
@@ -328,15 +331,15 @@ module gpu_system #(
                              (|d_arsize) | (|d_awsize) | (|d_arburst) | (|d_awburst);
     /* verilator lint_on UNUSEDSIGNAL */
 
-    // 0 = CP, 1 = SM0, 2 = SM1, 3 = 2D
-    logic [2:0]        a_arvalid, a_arready, a_rvalid, a_rready, a_rlast;
-    logic [2:0]        a_awvalid, a_awready, a_wvalid, a_wready, a_wlast;
-    logic [2:0]        a_bvalid, a_bready;
-    logic [2:0][31:0]  a_araddr, a_awaddr, a_rdata, a_wdata;
-    logic [2:0][7:0]   a_arlen, a_awlen;
-    logic [2:0][2:0]   a_arsize, a_awsize;
-    logic [2:0][1:0]   a_arburst, a_awburst, a_rresp, a_bresp;
-    logic [2:0][3:0]   a_wstrb;
+    // 0 = CP, 1 = SM0, 2 = SM1, 3 = GEMM
+    logic [3:0]        a_arvalid, a_arready, a_rvalid, a_rready, a_rlast;
+    logic [3:0]        a_awvalid, a_awready, a_wvalid, a_wready, a_wlast;
+    logic [3:0]        a_bvalid, a_bready;
+    logic [3:0][31:0]  a_araddr, a_awaddr, a_rdata, a_wdata;
+    logic [3:0][7:0]   a_arlen, a_awlen;
+    logic [3:0][2:0]   a_arsize, a_awsize;
+    logic [3:0][1:0]   a_arburst, a_awburst, a_rresp, a_bresp;
+    logic [3:0][3:0]   a_wstrb;
 
     // 2D 专用 64-bit 通道
     logic        d_arvalid, d_arready, d_rvalid, d_rready, d_rlast;
@@ -497,16 +500,44 @@ module gpu_system #(
         .m_bid     (gm1_bid         )
     );
 
-    // 2D 固定功能引擎: CP 命令流 + 独立 AXI4 写 master (主 3)
+    // 头和 payload 共用同一个选择信号，仅将目标引擎的 ready 返回给 CP。
+    wire select_gemm = HAS_GEMM && cp_eng_engine == cp_pkg::ENG_GEMM;
+    wire select_2d = cp_eng_engine == cp_pkg::ENG_2D;
+    assign cp_eng_ready = (select_2d && twod_ready) || (select_gemm && gemm_ready);
+
+    // GEMM 只发单拍、字对齐事务，A 口仲裁器锁定响应归属。
+    assign a_arlen[3] = 0;
+    assign a_awlen[3] = 0;
+    assign a_arsize[3] = 3'd2;
+    assign a_awsize[3] = 3'd2;
+    assign a_arburst[3] = 2'b01;
+    assign a_awburst[3] = 2'b01;
+    assign a_wstrb[3] = 4'hf;
+    assign a_wlast[3] = 1'b1;
+    gemm_engine u_gemm (
+        .clk(clk), .rst(fabric_rst),
+        .cmd_valid(cp_eng_valid && select_gemm), .cmd_ready(gemm_ready),
+        .cmd_wvalid(cp_eng_wvalid && select_gemm),
+        .cmd_wdata(cp_eng_wdata), .cmd_wlast(cp_eng_wlast),
+        .err_clr(cp_eng_err_clr[1]), .status(gemm_status), .error(gemm_error),
+        .m_arvalid(a_arvalid[3]), .m_arready(a_arready[3]), .m_araddr(a_araddr[3]),
+        .m_rvalid(a_rvalid[3]), .m_rready(a_rready[3]), .m_rdata(a_rdata[3]),
+        .m_rresp(a_rresp[3]), .m_rlast(a_rlast[3]),
+        .m_awvalid(a_awvalid[3]), .m_awready(a_awready[3]), .m_awaddr(a_awaddr[3]),
+        .m_wvalid(a_wvalid[3]), .m_wready(a_wready[3]), .m_wdata(a_wdata[3]),
+        .m_bvalid(a_bvalid[3]), .m_bready(a_bready[3]), .m_bresp(a_bresp[3])
+    );
+
+    // 2D 独占 RAM 的 64 位 B 口。
 
     gfx2d #(.DATA_W(64)) u_gfx2d (
         .clk         (clk             ),
         .rst(fabric_rst),
-        .cmd_valid   (cp_eng_valid && cp_eng_engine == cp_pkg::ENG_2D),
-        .cmd_ready   (cp_eng_ready    ),
+        .cmd_valid   (cp_eng_valid && select_2d),
+        .cmd_ready   (twod_ready      ),
         .cmd_opcode  (cp_eng_opcode   ),
         .cmd_len     (cp_eng_len      ),
-        .cmd_wvalid  (cp_eng_wvalid && cp_eng_engine == cp_pkg::ENG_2D),
+        .cmd_wvalid  (cp_eng_wvalid && select_2d),
         .cmd_wdata   (cp_eng_wdata    ),
         .cmd_wlast   (cp_eng_wlast    ),
         .status      (cp_twod_status  ),
@@ -544,7 +575,7 @@ module gpu_system #(
 
     assign cp_twod_error[7:4] = 4'h0;
 
-    axi_arb #(.NUM_M(3), .ADDR_W(32), .DATA_W(32), .ID_W(4), .LEN_W(8)) u_arb (
+    axi_arb #(.NUM_M(4), .ADDR_W(32), .DATA_W(32), .ID_W(4), .LEN_W(8)) u_arb (
         .clk(clk), .rst(fabric_rst),
         .s_arvalid(a_arvalid), .s_arready(a_arready), .s_araddr(a_araddr),
         .s_arlen(a_arlen), .s_arsize(a_arsize), .s_arburst(a_arburst),

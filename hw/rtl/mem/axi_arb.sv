@@ -3,7 +3,7 @@
 // ============================================================================
 //  axi_arb —— 多主 → 1 个 AXI4 主口的仲裁器
 //
-//  主:CP 的 DMA、2 个 SM 的访存、2D 引擎、矩阵引擎。
+//  主:CP 的 DMA、2 个 SM 的访存和矩阵引擎。
 //  读(AR/R)与写(AW/W/B)两个通道各自独立仲裁, 互不阻塞。
 //   · 响应按"当前在飞的主"路由(burst 级仲裁下不需要 id 查表);
 //   · CP(索引 0)最高优先:命令级流量(取指 / LOAD_KERNEL)不能被 SM 的流式
@@ -11,7 +11,7 @@
 // ============================================================================
 
 module axi_arb #(
-    parameter int NUM_M  = 3,               // CP / SM0 / SM1(2D 在 SoC 里接第 4 个;GEMM 暂无 RTL)
+    parameter int NUM_M  = 3,               // 独立配置含 CP / SM0 / SM1，SoC 设为 4 接入 GEMM
     parameter int ADDR_W = 32,
     parameter int DATA_W = 32,
     parameter int ID_W   = 4,

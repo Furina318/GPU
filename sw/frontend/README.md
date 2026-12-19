@@ -103,7 +103,7 @@ check  0x10000000 words=3072 file=hybrid_frame.golden
 | `image` | `image PATH` | 内核镜像;**schema 2**;装镜像并提交 `LOAD_KERNEL` |
 | `param` | `param OFF VALUE` | 常量区偏移(字节,4 对齐)与值;**schema 2**,写在 `image` 之后。偏移必须小于 `PARAMS_MAX_WORDS × 4`，默认最高 1020 B |
 | `launch` | `launch [warps=N] [flags=M]` | 提交 `PARAMS`+`LAUNCH`;**schema 2**;`warps` 默认 4,`flags` 默认取镜像头 |
-| `cmd` | `cmd <op> <原始命令字...> [async]` | 操作码:`fill/blit/draw/setreg/flush`,或 `0xNN` 数字;`async` 置 `ASYNC_2D`(仅 2D,`flush` 不允许) |
+| `cmd` | `cmd <op> <原始命令字...> [async]` | 操作码:`fill/blit/draw/setreg/flush/gemm`,或 `0xNN` 数字;`async` 置 `ASYNC_2D`(仅 2D,`flush` 不允许) |
 | `check` | `check ADDR [words=N] file=PATH` | 读回 `N` 个字与文件逐字比较;省略 `words=` 时按文件长度推断 |
 
 `cmd` 的参数是**原始命令字**(不含 opcode 与长度),几何要自己打包:
@@ -175,8 +175,8 @@ sw/frontend/tests/run_cli_matrix.sh   # 两个都跑,任一失败则退出 1
 
 ## 7. 实现边界
 
-- `schema 1` 验证 2D 命令。`schema 2` 增加 shader 镜像、参数与启动。单内核运行可用 `--image` 和 [内置校验器](../verify/README.md)。
-- [Backend](runner.h) 有 9 个操作。`begin/set_view` 建立批次，`poke/peek` 读写内存，`submit_2d/kernel_image` 提交工作，`run` 执行，`name/cycles` 标识后端及统计。模拟器的周期来自发射模型，RTL 计上升沿。
-- `--cp-script` 是 C++ 模拟器专用入口，见 [标量 GEMM](../../docs/TINYGPT.md#11-先跑一笔标量-gemm)。当前两种清单都没有 GEMM 或模型推理语法。软件默认值与 CLI 覆盖见 [配置指南](../../docs/CONFIG.md)。
+- `schema 1` 验证 2D 和 GEMM 命令。`schema 2` 增加 shader 镜像、参数与启动。单内核运行可用 `--image` 和 [内置校验器](../verify/README.md)。
+- [Backend](runner.h) 有 10 个操作。`begin/set_view` 建立批次，`poke/peek` 读写内存，`submit_2d/submit_gemm/kernel_image` 提交工作，`run` 执行，`name/cycles` 标识后端及统计。模拟器的周期来自发射模型，RTL 计上升沿。
+- `--cp-script` 是 C++ 模拟器专用入口，见 [标量 GEMM](../../docs/TINYGPT.md#11-先跑一笔标量-gemm)。两个后端的清单都支持 `cmd gemm`，后跟 word2–15 共 14 个无符号 32 位整数。驱动补齐前两个字，组成 16 字命令，信号量均为 `0xFFFF`。仅允许同步和完成中断标志，矩阵布局和累加标志填在 word9。见 [QKV 回放](../ai/README.md)。软件默认值与 CLI 覆盖见 [配置指南](../../docs/CONFIG.md)。
 - 清单解析是 fail-closed 的:未知行首、参数个数不对、文件读不到都直接 exit 1,不会"跳过
   继续跑"。

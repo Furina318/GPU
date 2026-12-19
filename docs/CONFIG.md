@@ -1,6 +1,6 @@
 # 硬件与模拟器配置
 
-版本 1.1
+版本 1.2
 
 | 要修改的内容 | 维护位置 | 生效范围 |
 |---|---|---|
@@ -35,7 +35,7 @@ make -C sim/run-sim lint check check-cli
 
 ### 推理实验的配置边界
 
-`CMD_GEMM`、`MMIO_GEMM_STATUS` 和 `MMIO_GEMM_ERROR` 定义的是协议编号。当前 [仿真顶层](../sim/run-sim/rtl/gpu_system.sv) 明确传入 `HAS_GEMM=0`，独立 CP 的参数默认值为 1。只修改参数仍缺少计算、DMA、复位和返回通路。Kconfig 的三个选项只影响功能模拟器。
+`CMD_GEMM`、`MMIO_GEMM_STATUS` 和 `MMIO_GEMM_ERROR` 定义协议编号。[仿真顶层](../sim/run-sim/rtl/gpu_system.sv)和独立 CP 的 `HAS_GEMM` 默认均为 1。`soc_2d` 测试显式置 0，覆盖分派前拒绝命令的路径。Kconfig 的三个选项只影响功能模拟器。
 
 [TinyGPT 的模型区、KV 和工作区](TINYGPT.md#5-rtl-接入与内存预算) 按任务从 DDR 分配。改变 `DDR_BASE` 后应按相对偏移重算地址，并复查 `loc_addr` 与 3D 示例的缓冲区范围。训练超参数、分词器和量化比例随模型导出，避免将单个模型的约束固化到 RTL。
 

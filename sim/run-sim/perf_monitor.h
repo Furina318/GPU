@@ -85,15 +85,15 @@ class Monitor {
     bool quiet;
     uint64_t cycles = 0, sm_busy = 0, gfx_busy = 0, overlap = 0;
     Sm sm[2];
-    Axi a[3], b;
+    Axi a[4], b;
     Snapshot start;
 
     bool matches(const Snapshot& end) const
     {
-        return end.ar - start.ar == uint32_t(a[0].ar + a[1].ar + a[2].ar)
-            && end.aw - start.aw == uint32_t(a[0].aw + a[1].aw + a[2].aw)
-            && end.rd - start.rd == uint32_t(4 * (a[0].r + a[1].r + a[2].r))
-            && end.wr - start.wr == uint32_t(a[0].wr_bytes + a[1].wr_bytes + a[2].wr_bytes)
+        return end.ar - start.ar == uint32_t(a[0].ar + a[1].ar + a[2].ar + a[3].ar)
+            && end.aw - start.aw == uint32_t(a[0].aw + a[1].aw + a[2].aw + a[3].aw)
+            && end.rd - start.rd == uint32_t(4 * (a[0].r + a[1].r + a[2].r + a[3].r))
+            && end.wr - start.wr == uint32_t(a[0].wr_bytes + a[1].wr_bytes + a[2].wr_bytes + a[3].wr_bytes)
             && end.b_ar - start.b_ar == uint32_t(b.ar)
             && end.b_aw - start.b_aw == uint32_t(b.aw)
             && end.b_rd - start.b_rd == uint32_t(8 * b.r)
@@ -136,7 +136,7 @@ public:
                      r.gpu_system__DOT__u_core1__DOT__warp_bar, r.gpu_system__DOT__sm_core_busy & 2,
                      r.gpu_system__DOT__u_core1__DOT__f_req, r.gpu_system__DOT__u_core1__DOT__f_ready,
                      r.gpu_system__DOT__u_core1__DOT__imem_share);
-        for (unsigned i = 0; i < 3; ++i)
+        for (unsigned i = 0; i < 4; ++i)
             a[i].sample(1u << i, r.gpu_system__DOT__a_arvalid, r.gpu_system__DOT__a_arready,
                         r.gpu_system__DOT__a_awvalid, r.gpu_system__DOT__a_awready,
                         r.gpu_system__DOT__a_rvalid, r.gpu_system__DOT__a_rready,
@@ -174,6 +174,7 @@ public:
         a[0].print(out, "A/CP", 4, cycles);
         a[1].print(out, "A/SM0", 4, cycles);
         a[2].print(out, "A/SM1", 4, cycles);
+        a[3].print(out, "A/GEMM", 4, cycles);
         b.print(out, "B/2D", 8, cycles);
         out << "AXI vs RTL: " << (ok ? "OK" : "MISMATCH") << "\n\n";
         if (!ok) std::fprintf(stderr, "警告: 软件 AXI 计数与 RTL 不一致\n");

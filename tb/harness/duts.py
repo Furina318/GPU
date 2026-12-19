@@ -87,7 +87,8 @@ SOC_SOURCES = (
     CP_DIR / "cp_regs.sv", CP_DIR / "cmd_decode.sv",
     CP_DIR / "crc32_word.sv", CP_DIR / "cp.sv",
     *GFX2D_SOURCES,
-    TB_RTL_DIR / "axi_ram_model.sv",
+    RTL_DIR / "tensor/gemm_engine.sv",
+    TB_RTL_DIR / "axi_ram_model.sv", TB_RTL_DIR / "axi_ram_dual.sv",
     SIM_RTL_DIR / "gpu_system.sv",
 )
 
@@ -214,15 +215,25 @@ DUTS: dict[str, Dut] = {
         include_dirs=RTL_INCLUDES,
         test_module="tests.mem.test_global_mem_axi",
     ),
-    # -- 2D fixed-function engine (minimal SET_REG/FILL/FLUSH v0) -----------
-    #: Full SoC smoke: CP commands -> gfx2d -> axi_arb -> DDR.
+    # -- INT8 GEMM, standalone and connected to CP and shared memory -------
+    "gemm": Dut(
+        name="gemm", toplevel="gemm_engine", essential=False,
+        sources=(RTL_DIR / "tensor/gemm_engine.sv",),
+        test_module="tests.tensor.test_gemm",
+    ),
+    "soc_gemm": Dut(
+        name="soc_gemm", toplevel="gpu_system", essential=False,
+        sources=SOC_SOURCES, include_dirs=RTL_INCLUDES,
+        test_module="tests.tensor.test_soc_gemm",
+    ),
+    # -- 2D engine with its own RAM port and GEMM disabled ----------------
     "soc_2d": Dut(
         name="soc_2d",
         essential=False,
         toplevel="gpu_system",
         sources=SOC_SOURCES,
         include_dirs=RTL_INCLUDES,
-        parameters={"DDR_WORDS": 1 << 19},
+        parameters={"DDR_WORDS": 1 << 19, "HAS_GEMM": 0},
         test_module="tests.gfx2d.test_soc_2d",
     ),
     "gfx2d64": Dut(
@@ -316,6 +327,12 @@ DUTS: dict[str, Dut] = {
         test_module="tests.core.test_core",
     ),
     # Direct ports let the testbench independently stall each AXI channel.
+    "axi_arb_four": Dut(
+        name="axi_arb_four", toplevel="axi_arb", essential=False,
+        sources=(MEM_DIR / "axi_arb.sv",), include_dirs=RTL_INCLUDES,
+        parameters={"NUM_M": 4}, build_args={"verilator": ["--assert"]},
+        test_module="tests.mem.test_axi_arb_stall",
+    ),
     "axi_arb_stall": Dut(
         name="axi_arb_stall",
         toplevel="axi_arb",

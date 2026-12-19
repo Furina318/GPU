@@ -226,7 +226,7 @@ model follows RISC-V (every NaN-producing arithmetic op returns the canonical
 
 ## 5. What is covered
 
-The full Verilator suite runs 285 tests across 31 DUT configurations.
+The full Verilator suite runs 292 tests across 34 DUT configurations.
 The default suite runs 181 tests across 14 configurations.
 
 | DUT | tests | coverage |
@@ -347,14 +347,17 @@ deferred/skipped vector counts so a silently shrinking test is visible.
 
 ### GEMM coverage
 
-The [CP test](tests/cp/test_cp.py) checks the descriptor header, payload, completion IRQ and semaphore with a responder. The [SoC test](tests/gfx2d/test_soc_2d.py) expects `CMD_ERROR` with `HAS_GEMM=0`. Neither runs a matrix datapath. Run both before enabling a new engine.
+The [CP test](tests/cp/test_cp.py) checks dispatch with a responder. The [disabled configuration](tests/gfx2d/test_soc_2d.py) expects `CMD_ERROR` with `HAS_GEMM=0`. The [engine test](tests/tensor/test_gemm.py) drives independent AXI stalls. The [SoC tests](tests/tensor/test_soc_gemm.py) cover writeback, recovery and ordering through the real RAM.
 
 ```bash
 make -C tb dut DUT=cp TEST=test_gemm_and_2d_dispatch
 make -C tb dut DUT=soc_2d TEST=test_unsupported_gemm
+make -C tb dut DUT=gemm
+make -C tb dut DUT=soc_gemm
+make -C tb dut DUT=axi_arb_four
 ```
 
-The [integration plan](../docs/TINYGPT.md) starts with independent engine error clears and a single INT8 MAC. Keep the disabled configuration as a separate regression. Register the new DUT only after the RTL and scoreboard exist.
+The three additional configurations run seven tests in `test-all`. See the [engine design](../hw/rtl/tensor/README.md) and [trained QKV replay](../sw/ai/README.md).
 
 ## 6. Conventions for new tests
 

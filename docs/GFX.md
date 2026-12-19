@@ -1,6 +1,6 @@
 # 图形引擎(2D 填充 / 位块传送 / 三角形 + 3D 变换 / 深度 / 透视校正)规格 —— GFX.md
 
-版本 0.22 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ CMDS.md(命令集)· 变更记录见 [附录 B](#附录-b-变更记录)
+版本 0.23 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ CMDS.md(命令集)· 变更记录见 [附录 B](#附录-b-变更记录)
 
 > **读者指引**:本文档是 **2D 引擎(§1–§9)与 3D 引擎(§10)** 的**唯一权威** —— 命令参数编码(§4)、引擎寄存器(§3)、顶点与帧缓冲格式(§2)、光栅化与混合规则(§5/§6)都只在这里定义。
 > 写驱动/内核先读 §2 与 §4;实现引擎先读 §5 与 §6(逐像素可复现的规则);3D 的精度契约见 §10.10,性能设计原则见 §8/§8.1;查"为什么这么定"见 §2.1 与 `docs/HISTORY.md` §2。
@@ -418,7 +418,7 @@ span 只改变访问范围/顺序，不改变 `e_i`、`l_i` 的定义。
 ### 7.2 状态寄存器
 
 `2D_STATUS`(CP MMIO `0x68`):bit0 BUSY(命令执行中)、bit1 DONE(上一条命令已完成)、bit2 ERROR(`2D_ERROR != 0`)。
-`2D_ERROR`（默认 CP MMIO `0x6C`）由 host 写任意值清零，见 CMDS §7。[cp_regs.sv](../hw/rtl/cp/cp_regs.sv) 输出 `eng_err_clr[1:0]={GEMM,2D}`。[仿真顶层](../sim/run-sim/rtl/gpu_system.sv) 将 `[0]` 接到 2D，`[1]` 留给 GEMM。
+`2D_ERROR`（默认 CP MMIO `0x6C`）由 host 写任意值清零，见 CMDS §7。[cp_regs.sv](../hw/rtl/cp/cp_regs.sv) 输出 `eng_err_clr[1:0]={GEMM,2D}`。[仿真顶层](../sim/run-sim/rtl/gpu_system.sv) 将 `[0]` 接到 2D，`[1]` 接到 GEMM。
 
 **清错隔离测试**　[`test_2d_error_clear_isolation`](../tb/tests/gfx2d/test_soc_2d.py) 向空命令环提交两字保留命令 `0x00020015 0xffffffff`，等待 `ENGINE_FAULT`。主机依次执行下表操作。
 
@@ -429,7 +429,7 @@ span 只改变访问范围/顺序，不改变 `e_i`、`l_i` 的定义。
 | 直写 `0x6C = 1`，清 2D 错误 | 8 | 0 | 0 |
 | 直写 `0x40 = 1`，即 `CP_RESET` | 0 | 0 | 0 |
 
-清除引擎错误后 CP 仍在错误态。保存现场后执行 `CP_RESET`，复位后可重新提交 `2D_FLUSH`。GEMM 接入后还需注入 GEMM 故障，确认直写 `0x6C` 不影响 GEMM。
+清除引擎错误后 CP 仍在错误态。保存现场后执行 `CP_RESET`，复位后可重新提交 `2D_FLUSH`。[反向隔离测试](../tb/tests/tensor/test_soc_gemm.py)覆盖 GEMM 故障期间直写 `0x6C`，确认 GEMM 错误保留。
 
 ### 7.3 错误枚举(`2D_ERROR`)
 
@@ -490,7 +490,7 @@ BLIT 整行路径每次消费 32 B 源行时即可请求下一块。当前转换
 | 系统 | 驱动 → CP → 2D → 读回帧缓冲 | `shader→2D` 用例(`gouraud` → `2D_DRAW`)与**清单用例 `sw/tests/gfx2d_ops/`**: `SET_REG`+`FILL`+`BLIT`(COLKEY/FLIP)+scissor+`FLUSH`,两个后端逐字一致;`sw/tests/hybrid_frame/` 在同一条命令流里混排 2D 与 shader 内核 |
 | 边界 | 格式与舍入 | ARGB8888/RGB565、颜色键、翻转、裁剪框、`SRC_OVER` 混合、五类引擎错误都各有断言 |
 
-**RTL 最小版(v1)**:`2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH` 已实现，32 位和 64 位配置各有 52 个 cocotb 用例（ARGB8888 整字、RGB565 半字 strobe、ARGB↔RGB565、翻转、颜色键、非紧凑 stride、scissor、FILL/BLIT 任意宽度/非对齐行快路径、目标读 + `BLEND_MODE` 0/1/2、DRAW 常量/渐变三角形、重叠拒绝、错误码、空 FLUSH）；FILL/BLIT/DRAW 支持 AXI4 源读与目标读。RTL 已作为独立 64-bit AXI master 接入 `sim/run-sim`（CP/SM 仍为 32-bit 3 主 arbiter，双口共享 DDR）；CP→2D 的真实 FILL/BLIT/DRAW 端到端 smoke 已覆盖（`soc_2d`，3 个用例），当前验证是 DUT 直连 + CP→2D smoke + `sw/tests/gfx2d_ops/` 清单用例 + 全系统构建/内核回归。
+**RTL 最小版(v1)**:`2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH` 已实现，32 位和 64 位配置各有 52 个 cocotb 用例（ARGB8888 整字、RGB565 半字 strobe、ARGB↔RGB565、翻转、颜色键、非紧凑 stride、scissor、FILL/BLIT 任意宽度/非对齐行快路径、目标读 + `BLEND_MODE` 0/1/2、DRAW 常量/渐变三角形、重叠拒绝、错误码、空 FLUSH）；FILL/BLIT/DRAW 支持 AXI4 源读与目标读。RTL 已作为独立 64-bit AXI master 接入 `sim/run-sim`（CP、两个 SM 和 GEMM 共用 32 位仲裁器，双口共享 DDR）；CP→2D 的真实 FILL/BLIT/DRAW 端到端 smoke 已覆盖（`soc_2d`，3 个用例），当前验证是 DUT 直连 + CP→2D smoke + `sw/tests/gfx2d_ops/` 清单用例 + 全系统构建/内核回归。
 
 **未实现(v2)**:纹理路径(`TEX_*` 寄存器可写但引擎不用)、带 uv 的顶点格式、`0x15–0x17` 三条保留命令
 (收到即报 `BAD_PARAM`,**不假装成功**)。CP 对 `0x10–0x17` 只做 CMDS §2.4 的长度校验(GFX.md §4 的固定长度),
@@ -879,7 +879,7 @@ setup(每三角形一次): invA = 1 / A
 | P2 | 纹理与 uv | 2D 的 `TEX_*` 与 3D 都需要新顶点格式/纹理单元 |
 | P2 | 层次 Z / tile buffer | 高 overdraw 场景；需要 tile 元数据 |
 | P2 | 反向 Z / 深度函数 / 正面朝向 / MSAA | 寄存器空间 `0x44–0xFF`；MSAA 另需 resolve |
-| P2 | 加宽 AXI / 多 outstanding | 高分辨率/高帧率目标；`axi_arb` 当前 3 主口(CP/SM0/SM1) + 2D 独立 64-bit 通道，3D 落地后可复用一个 32-bit 主口 |
+| P2 | 加宽 AXI / 多 outstanding | 高分辨率/高帧率目标；`axi_arb` 当前 4 主口(CP/SM0/SM1/GEMM) + 2D 独立 64-bit 通道，3D 落地后可复用一个 32-bit 主口 |
 | P2 | CP 流水线 / 多引擎并发 | CMDS §13-5；3D_DRAW 会挡住 2D HUD |
 
 ### 10.10 精度契约(3D，FP32 确定性)
@@ -958,4 +958,5 @@ v1 的 3D 插值**不使用 double 中间量**。参考模型 `tests/gfx3d_ref.p
 | 20 | v0.20 | ROP 响应计数/在飞写:删除等待 B 的 `S_RESP`,用 `outstanding[1:0]` 允许 2 笔 B 在飞;全零 strobe 行直接丢弃不分配 entry;64B pair 不跨 4KB;`gfx2d` 43/43、`gfx2d64` 43/43、`soc_2d` 3/3;FILL 1424→1297、64×36 3184→2897、BLIT 1507→1500、DRAW 579→555;hybrid 9422→9100、gfx2d_ops 7616→7168;全量 27 DUT/235、essential 155 |
 | 21 | v0.21 | §4 增加地址回绕检查。§5.6 说明有向增量、颜色梯度及 FP32 舍入校正。§6.4 增加锁行、转发和写响应顺序。§9 增加 RTL 与 C++ 差分回归。 |
 | 22 | v0.22 | 记录 2D 清错隔离与复位回归，明确模型实验复用 DDR 时的隔离边界。 |
+| 23 | v0.23 | 补充 GEMM 与 2D 清错隔离及双口 RAM 的连接关系。 |
 > 每条改动的理由(含被否决的方案,如定点顶点格式)见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

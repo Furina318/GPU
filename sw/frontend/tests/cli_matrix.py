@@ -153,6 +153,10 @@ def cases(backend):
 
     # ---- 清单 ----
     add("manifest", ["--manifest", MANIFEST], out="通过")
+    add("manifest-gemm", ["--manifest", "{work}/gemm.kmeta"], out="通过")
+    add("manifest-gemm-short", ["--manifest", "{work}/gemm-short.kmeta"], rc=1, err="14")
+    add("manifest-gemm-overflow", ["--manifest", "{work}/gemm-overflow.kmeta"], rc=1, err="0x100000000")
+    add("manifest-gemm-async", ["--manifest", "{work}/gemm-async.kmeta"], rc=1, err="async")
     add("manifest-abs-path", ["--manifest", str(ROOT / MANIFEST)])
     add("manifest-missing", ["--manifest", "no_such.kmeta"], rc=1, err="读不到清单")
     add("manifest-json", ["--manifest", MANIFEST, "--json", "{work}/out.json", "--quiet"],
@@ -251,6 +255,19 @@ def build_special(ctx, C):
     for c in C:
         if c["name"] == "manifest-golden-bad":
             c["args"] = ["--manifest", str(pkg / "bad.kmeta"), "--quiet"]
+
+    # 转置 B，两个有符号点积，独立给出期望结果。无需训练依赖。
+    (work / "gemm-a.bin").write_bytes(struct.pack("<4b", -128, 3, 2, 0))
+    (work / "gemm-b.bin").write_bytes(struct.pack("<8b", -1, 5, -2, 1, 0, 127, 0, 0))
+    (work / "gemm-c.bin").write_bytes(struct.pack("<2i", 139, 126))
+    (work / "gemm.kmeta").write_text(
+        "schema 1\nname gemm\nmem 0x80000000 file=gemm-a.bin\nmem 0x80000010 file=gemm-b.bin\n"
+        "cmd gemm 0x80000000 0x80000010 0x80000020 0x20001 3 0 0 0x200 0 0 0 0 0 0\n"
+        "check 0x80000020 words=2 file=gemm-c.bin\n")
+    (work / "gemm-short.kmeta").write_text("schema 1\ncmd gemm 0 0 0\n")
+    desc = (work / "gemm.kmeta").read_text()
+    (work / "gemm-overflow.kmeta").write_text(desc.replace("cmd gemm 0x80000000", "cmd gemm 0x100000000"))
+    (work / "gemm-async.kmeta").write_text(desc.replace("cmd gemm ", "cmd gemm async "))
 
     # 两个镜像共用上传地址。先用 clear 写出全 1.0 的 B，再用 matmul 算前 8 行。
     # K 块按 24、16、8、0 累加时先抵消大数，结果是 0.25。升序则会舍入为 0。

@@ -210,7 +210,7 @@ make gfx2d DEMO_ARGS="--frames 120 --ppm-dir /tmp/out"
 - **CP 边界(独立复核发现的问题逐条回归)**: `GEMM_STATUS` 可读且 INT8 GEMM 算对、`SM*_ERROR` 可写(清错后能重新 LAUNCH)、
   §4.1 前置条件顺序、`kernel_pc=0x04` 的分发、两个 SM 装不同镜像被拒、`CMD_QUEUE_SIZE=0` 不崩、`PARAMS` 越界不中止、
   `signal_id` 保留区、内核碰 MMIO 报 `MMIO_ACCESS`
-- **CLI 选项矩阵**（基线 `1dcd87b` 共 66 项） `make check-cli` 用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项
+- **CLI 选项矩阵**（含 GEMM 清单、长度、溢出与异步标记测试，共 70 项） `make check-cli` 用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项
   在真实二进制上跑一遍(退出码 + 产物 + 错误文本),与 RTL 前端共用同一份用例;
 - **独立模型**: `tests/stack_model_check.py` 按 ISA §2.3.3 从零实现一遍路径推进规则(不用模拟器的代码),
   把"执行过的 PC 序列"与模拟器 `--trace` 逐条比对 —— 这是防止"参考模型与实现一起错"的那一层

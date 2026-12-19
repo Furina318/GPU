@@ -14,33 +14,35 @@ def pack(values, width):
 async def test_independent_address_stalls(dut):
     rng = random.Random(0xA41)
     cocotb.start_soon(Clock(dut.clk, 10, "ns").start())
+    ports = len(dut.s_arvalid)
+    mask = (1 << ports) - 1
     dut.rst.value = 1
-    dut.s_bready.value = dut.s_rready.value = 7
+    dut.s_bready.value = dut.s_rready.value = mask
     dut.m_bvalid.value = dut.m_rvalid.value = dut.s_wvalid.value = 0
     dut.m_wready.value = dut.m_rlast.value = 1
     dut.m_rdata.value = 0xABCDEF01
     dut.m_rresp.value = dut.m_bresp.value = 2
-    dut.s_wstrb.value = 0xFFF
-    dut.s_wdata.value = pack([10, 11, 12], 32)
-    fields = {"addr": (32, [0x1000, 0x2000, 0x3000]), "len": (8, [0, 1, 2]),
-              "size": (3, [2, 1, 0]), "burst": (2, [1, 0, 1])}
+    dut.s_wstrb.value = (1 << (4*ports)) - 1
+    dut.s_wdata.value = pack([10, 11, 12, 13][:ports], 32)
+    fields = {"addr": (32, [0x1000, 0x2000, 0x3000, 0x4000]), "len": (8, [0, 1, 2, 3]),
+              "size": (3, [2, 1, 0, 2]), "burst": (2, [1, 0, 1, 1])}
     for ch in ("ar", "aw"):
         for field, (width, values) in fields.items():
-            getattr(dut, f"s_{ch}{field}").value = pack(values, width)
+            getattr(dut, f"s_{ch}{field}").value = pack(values[:ports], width)
     await FallingEdge(dut.clk)
     await FallingEdge(dut.clk)
     dut.rst.value = 0
 
     for trial in range(12):
-        first = 1 + trial % 2
+        first = 1 + trial % (ports-1)
         pending = {"ar": 1 << first, "aw": 1 << first}
         delays = {"ar": 2 + rng.randrange(4), "aw": 6 + rng.randrange(4)}
         if trial % 2:
             delays["ar"], delays["aw"] = delays["aw"], delays["ar"]
-        for owner in (first, 0, 3 - first):
+        for owner in [first, 0] + [i for i in range(1, ports) if i != first]:
             for cycle in range(30):
                 if owner == first and cycle == 1:
-                    pending["ar"] = pending["aw"] = 7  # CP arrives during stall
+                    pending["ar"] = pending["aw"] = mask  # CP arrives during stall
                 for ch in pending:
                     getattr(dut, f"s_{ch}valid").value = pending[ch]
                     ready = cycle >= delays[ch] if owner == first else rng.randrange(2)
@@ -65,10 +67,10 @@ async def test_independent_address_stalls(dut):
                 raise AssertionError("address grant timed out")
             dut.m_arready.value = dut.m_awready.value = 0
             dut.s_arvalid.value, dut.s_awvalid.value = pending["ar"], pending["aw"]
-            dut.s_wvalid.value = 7
+            dut.s_wvalid.value = mask
             dut.m_rvalid.value = 1
             for beat in range(owner + 1):
-                dut.s_wlast.value = 7 if beat == owner else 0
+                dut.s_wlast.value = mask if beat == owner else 0
                 dut.m_rlast.value = int(beat == owner)
                 await Timer(1, "ns")
                 assert int(dut.s_wready.value) == int(dut.s_rvalid.value) == 1 << owner

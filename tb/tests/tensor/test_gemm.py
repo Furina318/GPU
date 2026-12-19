@@ -1,0 +1,109 @@
+"""One-MAC engine with byte-addressable RAM and independently stalled AXI channels."""
+import random
+import struct
+
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import FallingEdge, Timer
+
+
+@cocotb.test()
+async def test_layout_stride_and_stalls(dut):
+    rng = random.Random(42)
+    cocotb.start_soon(Clock(dut.clk, 10, "ns").start())
+    for name in ("cmd_valid", "cmd_wvalid", "cmd_wlast", "err_clr", "m_arready",
+                 "m_rvalid", "m_awready", "m_wready", "m_bvalid", "m_rresp", "m_bresp"):
+        getattr(dut, name).value = 0
+    dut.m_rlast.value = 1
+    dut.rst.value = 1
+    await FallingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+    dut.rst.value = 0
+    a, b, c = 0x100, 0x200, 0x300
+    m, n, k = 3, 5, 7
+    for flags in range(4):
+        transpose = bool(flags & 2)
+        lda, ldb, ldc = 9, (11 if transpose else 7), 6
+        memory = bytearray([0xa5]*1024)
+        x = [[rng.randint(-128, 127) for _ in range(k)] for _ in range(m)]
+        w = [[rng.randint(-128, 127) for _ in range(k)] for _ in range(n)]
+        x[0][0] = w[0][0] = -128
+        for i in range(m):
+            for j in range(k):
+                memory[a+i*lda+j] = x[i][j] & 255
+        for i in range(n):
+            for j in range(k):
+                memory[b+(i*ldb+j if transpose else j*ldb+i)] = w[i][j] & 255
+        expected = memory.copy()
+        for i in range(m):
+            for j in range(n):
+                offset = c + 4*(i*ldc+j)
+                old = struct.unpack_from("<I", memory, offset)[0] if flags & 1 else 0
+                dot = sum(u*v for u, v in zip(x[i], w[j]))
+                struct.pack_into("<I", expected, offset, (old+dot) & 0xffffffff)
+
+        assert dut.cmd_ready.value
+        dut.cmd_valid.value = 1
+        await FallingEdge(dut.clk)
+        dut.cmd_valid.value = 0
+        assert int(dut.status.value) == 1
+        payload = [a, b, c, n << 16 | m, k, ldb << 16 | lda, ldc, flags << 8] + [0]*6
+        for index, word in enumerate(payload):
+            for _ in range(rng.randrange(3)):
+                dut.cmd_wvalid.value = 0
+                await FallingEdge(dut.clk)
+            dut.cmd_wdata.value = word
+            dut.cmd_wvalid.value = 1
+            dut.cmd_wlast.value = index == 13
+            assert dut.cmd_ready.value
+            await FallingEdge(dut.clk)
+        dut.cmd_wvalid.value = dut.cmd_wlast.value = 0
+
+        rd = aw = data = None
+        writes = b_delay = 0
+        stalled = {}
+        for _ in range(8000):
+            assert int(dut.status.value) == 1 and not dut.cmd_ready.value
+            for signal in ("m_arready", "m_awready", "m_wready"):
+                getattr(dut, signal).value = rng.randrange(2)
+            dut.m_rvalid.value = int(rd is not None and rng.randrange(2))
+            if rd is not None:
+                dut.m_rdata.value = struct.unpack_from("<I", memory, rd)[0]
+            responding = aw is not None and data is not None
+            dut.m_bvalid.value = int(responding and b_delay == 0)
+            if responding and b_delay:
+                b_delay -= 1
+            await Timer(1, "ns")
+            for ch, payload_name in (("ar", "araddr"), ("aw", "awaddr"), ("w", "wdata")):
+                valid = int(getattr(dut, f"m_{ch}valid").value)
+                ready = int(getattr(dut, f"m_{ch}ready").value)
+                value = int(getattr(dut, f"m_{payload_name}").value)
+                if ch in stalled:
+                    assert valid and stalled[ch] == value
+                if valid and not ready:
+                    stalled[ch] = value
+                elif valid:
+                    stalled.pop(ch, None)
+                    if ch == "ar":
+                        assert rd is None and value % 4 == 0
+                        rd = value
+                    elif ch == "aw":
+                        assert aw is None and value % 4 == 0
+                        aw = value
+                    else:
+                        assert data is None
+                        data = value
+            if dut.m_rvalid.value and dut.m_rready.value:
+                rd = None
+            if not responding and aw is not None and data is not None:
+                b_delay = 23 if writes == m*n-1 else rng.randrange(5)
+            if dut.m_bvalid.value and dut.m_bready.value:
+                struct.pack_into("<I", memory, aw, data)
+                aw = data = None
+                writes += 1
+            await FallingEdge(dut.clk)
+            if writes == m*n:
+                break
+        assert writes == m*n and int(dut.status.value) == 2 and not dut.error.value
+        assert memory == expected, flags
+        dut.m_bvalid.value = 0

@@ -1,4 +1,44 @@
-# TinyGPT 软件参考与回归
+# TinyGPT 训练、推理与回归
+
+## TinyStories 实验
+
+从仓库根目录执行。前两步需要联网。训练依赖单独安装到 `sw/ai/build/venv`，不改变系统 Python。模型和数据都在 `sw/ai/build/`，清理构建目录前请保留需要的检查点。以下命令用于 Linux x86-64、小端主机，实测 Python 3.10。
+
+```bash
+make -C sw/ai setup
+make -C sw/ai fetch
+make -C sw/ai prepare
+make -C sw/ai train
+make -C sw/ai export
+make -C sw/ai check-qkv
+```
+
+已有本次实验结果时，可以直接运行最后两步。另一次实验用不同的 `RUN` 目录，避免覆盖已有记录。快速冒烟可用 `make -C sw/ai train RUN=build/smoke TRAIN_ARGS="--steps 5 --batch 4"`，再用相同的 `RUN=build/smoke` 导出或对拍。
+
+### 数据与分词
+
+[下载脚本](fetch_stories.py)固定 [TinyStories 数据版本](https://huggingface.co/datasets/roneneldan/TinyStories/tree/f54c09fd23315a6f9c86f9dc80f725de7d8f9c64)，读取原始训练文件的前 48 MiB 和验证文件的前 1 MiB，截到最后一个完整的 `<|endoftext|>`。这一前缀子集不代表完整语料分布。地址、大小和校验和保存在 `build/data/source.json`。
+
+[预处理](prepare.py)按故事边界切分，去掉首尾空白，对内容做 SHA-256 去重，剔除与训练集相同的验证故事。ByteLevel BPE 只拟合训练故事，保留全部字节，词表 1,024 项，EOS 为 0。逐篇验证解码还原，再追加一个 EOS。数据目录包含以下文件。
+
+| 文件 | 内容 |
+|---|---|
+| `train.tsv`、`valid.tsv` | 原文件故事序号、内容哈希、token 起点和含 EOS 的长度 |
+| `train.u16`、`valid.u16` | 小端无符号 16 位 ID 流。此次分别为 55,662 篇、16,038,275 个 ID 和 1,320 篇、328,764 个 ID |
+| `tokenizer.json`、`vocab.json`、`merges.txt` | 分词器、词表和合并规则 |
+| `dataset.json` | 来源、校验和、特殊 ID、3 段验证前缀的原文和 16 个确切 ID |
+
+### 训练与评估
+
+[训练脚本](train.py)将连续 129 个 ID 按 128 步长切窗，前 128 个为输入，后 128 个为标签。先检查未来输入不会影响历史输出，再过拟合两个窗口 30 步。丢弃测试模型，重设种子 42。主模型每步随机取 64 个窗口，使用 AdamW、梯度裁剪 1.0、60 步预热和余弦衰减。默认 1,221 步，共 10,002,432 个训练 token。
+
+验证固定使用前 128 个窗口的 16,384 个标签。训练集词频基线做加一平滑。第 1 步、每 100 步和最后一步评估，最低验证交叉熵对应的模型保存为 `build/run/best.pt`。同目录的 `config.json` 和 `loss.jsonl` 记录参数、运行环境、学习率、损失和墙钟耗时。检查点仅包含模型及验证信息，不含优化器状态。
+
+[导出脚本](export.py)重新加载最佳权重，复核验证交叉熵。在相同验证位置比较 PyTorch FP32 和 W8A8 的困惑度及 Top-1 一致率，结果写进 `metrics.json`。另从最后一个选点标签所在故事之后开始，按相同方式评估其余故事。若还有完整窗口，结果保存在 `held_out`，并记录该部分在 `valid.u16` 中的起始 token。量化评估用 CPU FP32 乘整数值，最大累加绝对值不超过 `512 × 127²`，在 FP32 整数精确表示范围内。C++ 模拟器执行真正的 INT32 点积。
+
+`prompt0` 至 `prompt2` 各保存一组真实权重、输入、生成 ID、逐层张量、命令和校验和。逐步用同一前缀比较 PyTorch 和 C++ 的 FP32 logits，主机 W8A8 与模拟器各自生成 16 个新 ID。每一组的 `prefill.kmeta` 和 `decode.kmeta` 都引用首层实际 QKV 输入和期望输出。`check-qkv` 默认回放 `prompt0`，也可指定 `CASE=prompt1` 或 `CASE=prompt2`，结果在 `build/run/checks/`。
+
+## 无需训练的固定权重回归
 
 在仓库根目录运行。沿用[模拟器构建环境](../../sim/simulator/README.md)，需要小端主机、C++17、Python 3.10 以上和标准库。无需下载语料或安装训练框架。
 
@@ -14,7 +54,7 @@ cat sim/simulator/build/tinygpt/v1/tokens.tsv
 | debug | 1 × 32，2 头，16 | `Once` | 2 | 10 | 126,976 |
 | v1 | 4 × 128，4 头，128 | `Once upon a time` | 16 | 272 | 26,476,544 |
 
-这些用例验证数值和命令路径。当前没有训练过的检查点或 BPE 分词器，无法据此判断语言质量或达到 [A级验收](../../PLAN.md)。SoC RTL 仍关闭 GEMM。
+这两组未训练权重专用于快速回归。验证集质量和真实投影请使用上面的 TinyStories 流程。
 
 ## 验证了什么
 

@@ -439,7 +439,7 @@ ldb != 0 → ldb >= (transB ? k : n)
 ldc != 0 → ldc >= n
 ```
 
-`cmd_decode.sv` 的 `w10` 与 `w12` 已在声明处截取高位。非零零点、word11 比例、低 8 位 shift 均可通过结构检查。C++ 在 INT8 点积前减去零点。对称量化首版拟统一导出 word10–12 为零，详见 [GEMM 编码](../../../docs/CMDS.md#611-gemm矩阵引擎opcode-0x18)。引擎接入后，运行期错误经 `gemm_error` 回读，`ST_WAIT_ENG` 看到 ERROR 后报 `CPERR_ENGINE_FAULT`。
+`cmd_decode.sv` 的 `w10` 与 `w12` 已在声明处截取高位。非零零点、word11 比例、低 8 位 shift 均可通过结构检查。C++ 在 INT8 点积前减去零点。对称量化首版统一导出 word10–12 为零，详见 [GEMM 编码](../../../docs/CMDS.md#611-gemm矩阵引擎opcode-0x18)。RTL 引擎拒绝非零零点、比例或移位。运行期错误经 `gemm_error` 回读，`ST_WAIT_ENG` 看到 ERROR 后报 `CPERR_ENGINE_FAULT`。
 
 ### 7.4 `ST_DECODE` 里额外的两道
 
@@ -755,12 +755,12 @@ eng_ready  ▔▔▔▔▔╲▔▔╲▔▔╲▔▔╲▔▔               CP 
 
 ### 15.3 顶层接线
 
-[仿真顶层](../../../sim/run-sim/rtl/gpu_system.sv) 设置 `HAS_GEMM=0`。在 `ST_DECODE` 识别出合法 GEMM 后，CP 直接报 `CMD_ERROR`，不会进入 `ST_ENG_SEND`。独立 CP 默认开启 GEMM 接口，[分派测试](../../../tb/tests/cp/test_cp.py) 用替代引擎接收头和 14 个载荷字并提供完成事件。
+[仿真顶层](../../../sim/run-sim/rtl/gpu_system.sv)默认启用 `HAS_GEMM=1`。设置为 0 时，CP 在 `ST_DECODE` 拒绝 GEMM 并报 `CMD_ERROR`，不会进入 `ST_ENG_SEND`。独立 [CP 测试](../../../tb/tests/cp/test_cp.py)仍用替代引擎检查命令头和 14 个载荷字。
 
 - 2D 支持 SET_REG、FILL、BLIT、DRAW、FLUSH。保留命令 `0x15–0x17` 由引擎报告 `BAD_PARAM`。CP 的 `fb_base_o` 连接 2D 的 `fb_base`。
-- `cp_regs.sv` 输出 `eng_err_clr[1:0]={GEMM,2D}`。顶层的 `u_gfx2d.err_clr` 连接 `[0]`。直写 `0x64` 保留 2D 错误，直写 `0x6C` 清除 2D 错误。CP 仍需 `CP_RESET` 退出停机。见 [清错隔离测试](../../../docs/GFX.md#72-状态寄存器)。
+- `cp_regs.sv` 输出 `eng_err_clr[1:0]={GEMM,2D}`。`u_gfx2d.err_clr` 连接 `[0]`，`u_gemm.err_clr` 连接 `[1]`。直写 `0x64` 保留 2D 错误，直写 `0x6C` 清除 2D 错误。CP 仍需 `CP_RESET` 退出停机。见 [清错隔离测试](../../../docs/GFX.md#72-状态寄存器)。
 - 两个 SM 各自返回完成、错误和故障 PC。启动 5–8 个 warp 时 SM1 只启用剩余槽位。
-- [后续接入](../../../docs/TINYGPT.md#5-rtl-接入与内存预算) 需要按 `eng_engine` 路由命令及 ready，接回 GEMM 状态、DMA、错误与复位，最后一笔写响应成功前不得提交信号量。
+- [GEMM](../tensor/README.md) 与 2D 按 `eng_engine` 路由命令和 ready。最后一笔写响应成功后才能提交信号量。读写故障或不支持的量化参数触发 `ENGINE_FAULT`。
 
 ### 15.4 与旧版 cp.md 的勘误
 
@@ -843,7 +843,7 @@ CP 卡住时按这个顺序看：
 | 命令未执行 | `CMD_HEAD`、`CMD_TAIL` 和 `DOORBELL` | 指针相等表示队列空，仍可能有异步任务。指针不等时先查是否已敲门，再查依赖和错误 |
 | `LAUNCH` 报 `STALE_SM_ERROR` | `SM0/1_ERROR` | 检查相关 SM 的错误输入和复位路径。SoC 恢复步骤见 §13.3 |
 | `LOAD_KERNEL` 报 `CMD` | 镜像头 8 字 + CRC | 特别是 `w2 == size`、`w5 == size-entry`、CRC 只覆盖 `entry_off` 起 |
-| GEMM 报 `CMD_ERROR` | `HAS_GEMM` | 仿真顶层关闭了 GEMM 接口，见 §15.3 |
+| GEMM 报 `CMD_ERROR` | `HAS_GEMM` | 检查描述符及顶层参数，见 §7.3、§15.3 |
 | 引擎停顿 | `cp_state` | `ST_ENG_SEND` 查 ready，`ST_WAIT_ENG` 查 BUSY、DONE、ERROR |
 
 ---

@@ -505,7 +505,7 @@ static void usage(const char* prog)
     fe::print_help(stdout, prog, fe::kRtl, " [IMAGE|NAME] [--manifest FILE] [--scene gfx2d]");
 }
 
-// 清单模式(rtl 侧): 控制流在 sw/frontend/runner.h, 这里只把 5 个原语接到 RTL 端口上
+// 清单模式(rtl 侧): 控制流在 sw/frontend/runner.h, 这里只把原语接到 RTL 端口上
 struct RtlManifestBackend final : fe::Backend {
     RtlPort&        port;
     gpu::api::Gpu&  gpu;
@@ -528,6 +528,14 @@ struct RtlManifestBackend final : fe::Backend {
     uint32_t peek(uint32_t a) override { return port.peek(a); }
     void set_view(const fe::View& v) override {
         if (v.has) port.mmio_write(gpu::driver::kRegFbBase, v.fb_base);
+    }
+    bool submit_gemm(const gpu::cmd::Cmd& cmd, std::string* err) override {
+        if (!reserve_lines(1, err)) return false;
+        // 单 MAC 的 16 行 QKV 超过 CP 默认超时，使用清单的等待预算。
+        if (budget > gpu::cfg::CP_TIMEOUT_CYCLES)
+            port.mmio_write(gpu::cfg::MMIO_TIMEOUT_CYCLES, budget > UINT32_MAX ? UINT32_MAX : uint32_t(budget));
+        if (!gpu.push(cmd)) { *err = gpu.error(); return false; }
+        return true;
     }
     bool submit_2d(uint8_t op, const std::vector<uint32_t>& args, uint8_t flags, std::string* err) override {
         if (!reserve_lines(1, err)) return false;

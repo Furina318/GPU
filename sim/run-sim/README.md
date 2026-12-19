@@ -20,6 +20,7 @@ CP 从命令队列取命令、把内核镜像搬进指令 SRAM、启动 SM;两�
         │                     │    gfx2d     │── AXI4 64-bit ─────┼──► B
         │                     │FILL/BLIT/DRAW │                    │
         │                     └──────────────┘                    │
+        ├────────────────────►  gemm_engine ─── AXI4 主口 3 ────────┤
         │ launch / sm_done                                        │
         ▼                                                         │
    ┌──────────────┐   ┌──────────────┐                           │
@@ -38,7 +39,7 @@ CP 从命令队列取命令、把内核镜像搬进指令 SRAM、启动 SM;两�
                                                                  ▼
                                                         ┌─────────────────┐
                                                         │    axi_arb      │
-                                                        │ 3 主 → 1 个 AXI4│
+                                                        │ 4 主 → 1 个 AXI4│
                                                         └────────┬────────┘
                                                                  ▼ A
                                                         ┌─────────────────┐
@@ -200,7 +201,7 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 | 参数 | 含义 |
 |---|---|
 | `--image NAME` | 内核名(`clear`/`gouraud`/`matmul`/`abs`/`anim`,自动找 `sim/simulator/build/<NAME>.bin`)或镜像路径(默认 `clear`) |
-| `--manifest FILE` | 跑 `.kmeta` 清单用例(纯命令测试:2D/3D 引擎、错误路径),不读内核镜像 |
+| `--manifest FILE` | 运行 `.kmeta` 清单，支持 2D、GEMM 与 shader 混合命令 |
 | `--json FILE` | 清单模式输出机器可读报告(`commands/cycles/checks/failed/ok/exit_code`);非清单模式给 `--json` 是用法错误 |
 | `--update-golden` | 清单模式把读回结果写回 `check` 行的黄金文件(重新生成基线) |
 | `--kernel NAME` | `clear` / `gouraud` / `matmul` / `abs` / `anim` 的预设输入与校验;省略时按镜像名推断,推断不出来就只跑不校验 |
@@ -239,17 +240,17 @@ sim/run-sim/build/run_sim --image clear --warps 8 --no-perf
 监视器通过 [Verilator 配置](perf.vlt) 保留少量只读信号。在低电平求值稳定后、上升沿之前采样一次。采样不访问 MMIO，不额外推进时钟，无需导出波形。修改 RTL 层级、信号名或总线宽度时，同步检查 `perf.vlt` 和 `perf_monitor.h`。
 
 - **计时窗口**　`total` 包含复位和准备阶段。内核和场景的 `work` 与终端帧区间一致，含命令提交和轮询，跨多帧累计。清单从执行第一项准备工作开始，包含输入、镜像和命令，JSON 中的周期对应 `total`。看 `exit` 区分成功和部分执行。加载失败时单独记录 `load`，校验失败也会保留表格。
-- **引擎**　`sm_any` 是至少一个 SM 存在未退休 warp 的拍数，`gfx2d` 取 2D 状态的 BUSY 位。两者同时活动记入 `overlap`，均未活动记入 `neither`。后者可能包含 CP、驱动和写回工作。
+- **引擎**　`sm_any` 是至少一个 SM 存在未退休 warp 的拍数，`gfx2d` 取 2D 状态的 BUSY 位。两者同时活动记入 `overlap`，均未活动记入 `neither`。后者可能包含 GEMM、CP、驱动和写回工作，不能直接当作空闲周期。
 - **SM**　`active%` 分母为 `work`。`warp_cy`、`bar_cy`、`fp_wait` 分别累计未退休、处于屏障、请求 FPU 未获准的 warp 拍数，可超过墙钟拍数。`fp_issue` 统计 FPU 接受的标量请求，`fp%` 分母是本 SM 的活动拍数。`lsu_cy` 是共享、全局或冲刷调度器忙的拍数，可能与计算重叠。`fetch_gr` 统计获得取指授权的 warp 数。`shared_extra` 和命令缓存命中、缺失取自顶层计数器的窗口差值。
-- **AXI**　A 口按 CP、SM0、SM1 分列，B 口为 2D。`AR/AW` 计地址握手，`AR_wait/AW_wait` 计上游 valid 为高而 ready 为低的拍数。`R%/W%` 是读、写数据握手拍数各占 `work` 的比例。读字节按拍宽计算，写字节按有效字节选通统计，`strobe%` 表示写数据拍的字节利用率。无分母时显示 0。软件合计与 RTL 两口的事务数和字节数按低 32 位核对，结果见 `AXI vs RTL`。
+- **AXI**　A 口按 CP、SM0、SM1、GEMM 分列，B 口为 2D。`AR/AW` 计地址握手，`AR_wait/AW_wait` 计上游 valid 为高而 ready 为低的拍数。`R%/W%` 是读、写数据握手拍数各占 `work` 的比例。读字节按拍宽计算，写字节按有效字节选通统计，`strobe%` 表示写数据拍的字节利用率。无分母时显示 0。软件合计与 RTL 两口的事务数和字节数按低 32 位核对，结果见 `AXI vs RTL`。
 
 运行 `make -C sim/run-sim bench` 可复测 15 组负载，明细日志和汇总 CSV 会保存在新的 `build/perf/bench-*/` 目录。用 `BASELINE=/path/to/summary.csv` 可与上次的 work 周期比较。实测对照和瓶颈分析见[性能分析](PERF.md)。
 
-### 接入矩阵引擎前的回归
+### 矩阵引擎回归
 
-`gpu_system.sv` 使用 `HAS_GEMM=0`，关闭路径由 `make -C tb dut DUT=soc_2d TEST=test_unsupported_gemm` 验证。`--image matmul` 只运行 SM 上的 FP32 内核。当前命令行没有 TinyGPT 推理入口。
+`gpu_system.sv` 默认启用[单 MAC 引擎](../../hw/rtl/tensor/README.md)。`make -C tb dut DUT=soc_gemm` 验证写回、故障恢复与跨引擎数据可见性。`soc_2d` 显式设 `HAS_GEMM=0`，保留 `test_unsupported_gemm`。`--image matmul` 仍只运行 SM 上的 FP32 内核。
 
-后续按 [矩阵引擎接入计划](../../docs/TINYGPT.md#5-rtl-接入与内存预算) 补齐清错、命令路由和 DMA。32 位 A 口目前只有 CP、SM0、SM1 三个主设备。新增主设备后需区分各自流量，保留原 2D 的 B 口统计，并按层、步和命令序号关联投影。现有日志的字段与口径见 [PERF.md](PERF.md)。
+按 [TinyStories 训练与导出步骤](../../sw/ai/README.md)生成清单，运行 `make -C sw/ai check-qkv` 对拍首层 QKV。`cmd gemm` 接收 word2–15。运行时将大于 CP 默认值的 `--max-cycles` 同步到超时寄存器。性能表的 `A/GEMM` 记录矩阵 DMA，`A/CP` 记录命令流。`B/2D` 保持独立。清单只回放单次投影。
 
 ## 跑一个内核时到底发生了什么
 
@@ -282,7 +283,7 @@ sim/run-sim/build/run_sim --image clear --warps 8 --no-perf
 | `anim.S` | 64×64 像素 | 6,327 | 13 / 523 |
 | `matmul.S` | 32×32 矩阵的 1,024 个元素 | 39,465 | 265 / 136 |
 
-A 口统计 CP 与两个 SM 的所有事务，包含单字读写。B 口统计 2D 事务。读字节按成功握手的数据拍宽度累计，写字节按 WSTRB 中的有效位数累计。日志中的“帧区间”覆盖所有被测帧，“总计”还包含装载阶段。复位会清零计数器。
+A 口统计 CP、两个 SM 与 GEMM 的所有事务，包含单字读写。B 口统计 2D 事务。读字节按成功握手的数据拍宽度累计，写字节按 WSTRB 中的有效位数累计。日志中的“帧区间”覆盖所有被测帧，“总计”还包含装载阶段。复位会清零计数器。
 
 `gouraud`、`matmul` 的计算结果与 `std::fma` 单次舍入结果按位比较。`make check` 还会运行两份清单和 3 帧 2D 场景。两份清单各校验 3,072 个帧缓冲字。详细数据及主机、内核分项对照见[性能分析](PERF.md)。
 
@@ -327,7 +328,7 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 3 --json r.json"
 
 ## 选项回归(CLI 矩阵)
 
-`make check-cli` 在 `1dcd87b` 上运行 73 项，用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项都在**真实 RTL 二进制**上跑
+`make check-cli` 运行 77 项（含 GEMM 清单、长度、溢出与异步标记测试），用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项都在**真实 RTL 二进制**上跑
 一遍:退出码、输出文本、产物(PPM/dump/JSON/波形)逐项断言;清单用例的相对路径、坏黄金图、
 超时映射(`--max-cycles` 不够 ⇒ exit 1 且报 TIMEOUT)、`--json` 无清单等错误路径也在其中。
 同一份脚本用 `--backend simu` 跑参考模型,两边的用例集合只差后端专属项。
@@ -356,6 +357,6 @@ sim/run-sim/
 
 ## 引擎支持范围
 
-2D 引擎通过独立的 64 位 AXI 端口执行 `SET_REG`、`FILL`、`BLIT`、`DRAW` 和 `FLUSH`。专用矩阵引擎与 3D 引擎尚未接入。顶层配置 `HAS_GEMM=0`，CP 收到 GEMM 命令时返回 `CMD_ERROR`，不向 2D 发送载荷。内置 `matmul` 由 SM 运行。
+2D 引擎通过独立的 64 位 AXI 端口执行 `SET_REG`、`FILL`、`BLIT`、`DRAW` 和 `FLUSH`。矩阵引擎与 CP、两个 SM 共用 32 位 A 口。3D 引擎仍仅有软件模型。内置 `matmul` 由 SM 运行。
 
 `CP_RESET` 同步复位引擎和本地 RAM 的读写状态机，保留已经落盘的内容。请在复位前读取错误寄存器与故障 PC，复位后重新加载镜像。详见 [CMDS §7.3](../../docs/CMDS.md)。

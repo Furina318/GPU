@@ -1,6 +1,6 @@
 # 命令集编码、内存映射、驱动接口手册 (CMDS.md)
 
-版本 0.12 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ GFX.md(2D/3D 图形引擎语义)· 变更记录见 [附录 B](#附录-b-变更记录)
+版本 0.13 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ GFX.md(2D/3D 图形引擎语义)· 变更记录见 [附录 B](#附录-b-变更记录)
 
 **目录**
 
@@ -423,7 +423,7 @@ word4..4+N-1: 参数(32b 字,按序写入 0x0200_0000 + dst_off)
 
 ### 6.11 GEMM(矩阵引擎,opcode 0x18)
 
-**后端范围**　C++ 模型执行标量 GEMM。独立 CP 在 `HAS_GEMM=1` 时转发命令头及 word2–15，共 14 个载荷字。当前仿真 SoC 明确设置 `HAS_GEMM=0`，合法 GEMM 也会在分派前报 `CMD_ERROR`。SM 的 `matmul.S` 使用 FP32 指令，与本命令走不同路径。阵列规模不属于命令编码。可复现示例见 [标量 GEMM](TINYGPT.md#11-先跑一笔标量-gemm)。
+**后端范围**　C++ 模型执行标量 GEMM。仿真 SoC 默认启用[单 MAC 引擎](../hw/rtl/tensor/README.md)。CP 转发命令头及 word2–15，共 14 个载荷字。设置 `HAS_GEMM=0` 时，CP 在分派前返回 `CMD_ERROR`。SM 的 `matmul.S` 仍走 FP32 指令路径。
 
 命令本体就是 **16 字(64B)的内联描述符**(也正好落在"驱动把每条命令填充到 64B 边界"的约定上,SPEC §2;CP 不需要额外指针解引用):
 
@@ -461,9 +461,9 @@ word15: 保留                      ; 必须为 0
 
 **跨距与量化**　A 以 M 行 K 列存储。B 默认 K 行 N 列，转置布局按 N 行 K 列。C 为 M 行 N 列。非零 lda、ldb、ldc 至少为每行的元素数，0 代表紧凑。C 的步长单位是 INT32 元素，换算成字节需乘 4。
 
-[RTL 译码](../hw/rtl/cp/cmd_decode.sv) 与 [C++ 模型](../sim/simulator/src/cp.cpp) 都检查 word10 的高 16 位、word12 的高 24 位和 word13–15 为零。word10 低 16 位保存两个零点，C++ 各按无符号字节取出，先减零点再相乘。置 `REQUANT` 时两端均报 `CMD_ERROR`。未置位时 C++ 不使用 word11 与 word12 的 shift。通过结构检查不代表已有硬件执行这些字段。
+[RTL 译码](../hw/rtl/cp/cmd_decode.sv) 与 [C++ 模型](../sim/simulator/src/cp.cpp) 都检查 word10 的高 16 位、word12 的高 24 位和 word13–15 为零。word10 低 16 位保存两个零点，C++ 各按无符号字节取出，先减零点再相乘。置 `REQUANT` 时两端均报 `CMD_ERROR`。未置位时 C++ 不使用 word11 与 word12 的 shift。RTL 单 MAC 要求 word10–12 全零。通过结构检查的非零零点、比例或移位由引擎拒绝，`GEMM_ERROR=1`，CP 报 `ENGINE_FAULT`。读写错误分别为 2 和 3。
 
-**TinyGPT 首版导出约定**　`dtype=0`，权重按输出通道排布，置 `B_TRANSPOSED`，word9 为 `0x00000200`。若累加部分和则为 `0x00000300`。自动分块，word10–15 清零，行比例和偏置在命令外处理。未来对称量化引擎需明确对非零字段的处理并补负例。详情见 [数值约定](TINYGPT.md#4-投影和数值约定)。
+**TinyGPT 首版导出约定**　`dtype=0`，权重按输出通道排布，置 `B_TRANSPOSED`，word9 为 `0x00000200`。若累加部分和则为 `0x00000300`。自动分块，word10–15 清零，行比例和偏置在命令外处理。负例见 [SoC 测试](../tb/tests/tensor/test_soc_gemm.py)。详情见 [数值约定](TINYGPT.md#4-投影和数值约定)。
 ---
 
 ### 6.12 3D 命令(0x1A–0x1C)
@@ -554,7 +554,7 @@ word15: 保留                      ; 必须为 0
   (ISA §3.4 要求常量区在基址最低处,内核从基址 +0 开始读参数)。
 - **常量区的并发约束**: 因为内核用立即数硬编码了基址,`0x0200_0000` 同一时刻只能承载**一个**内核的参数块。顺序执行的 LAUNCH 靠 `PARAMS` 或驱动写保证正确;若将来要并发多个 shader kernel,需要 ISA 侧提供"参数块基址"(例如 LAUNCH 时写入一个基址寄存器),列入 §13。
 
-**清错接线**　默认映射来自 [共享配置](CONFIG.md)。[cp_regs.sv](../hw/rtl/cp/cp_regs.sv) 为 host 直写 `GEMM_ERROR` 和 `2D_ERROR` 分别产生 `eng_err_clr[1]` 和 `[0]`。[SoC](../sim/run-sim/rtl/gpu_system.sv) 仅将 `[0]` 接到 2D。见 [错误注入结果](GFX.md#72-状态寄存器)。清除引擎错误后按下节复位 CP。
+**清错接线**　默认映射来自 [共享配置](CONFIG.md)。[cp_regs.sv](../hw/rtl/cp/cp_regs.sv) 为 host 直写 `GEMM_ERROR` 和 `2D_ERROR` 分别产生 `eng_err_clr[1]` 和 `[0]`。[SoC](../sim/run-sim/rtl/gpu_system.sv) 将 `[0]` 接到 2D、`[1]` 接到 GEMM。见 [错误注入结果](GFX.md#72-状态寄存器)。清除引擎错误后按下节复位 CP。
 
 ### 7.3 复位与恢复(`CP_RESET`,偏移 0x40)
 
@@ -773,5 +773,6 @@ IDLE ──收到门铃且队列非空──► 取命令 ──► 校验 ─�
 | 9 | v0.10 | 新增 3D 引擎:`0x19–0x1F` 拆为 `0x1A–0x1C`(3D_SET_REG/CLEAR/DRAW,长度 4/6/8)+ 两段保留;MMIO 增 `3D_STATUS 0x70`/`3D_ERROR 0x74`;中断位 5 定名 `IRQ_3D_DONE`;§8.1 的 `ENGINE_FAULT` 覆盖 3D。语义与编码权威在 GFX.md §10 |
 | 10 | v0.11 | §4.2 明确 SM1 有效槽数。§7.3、§8.2 规定先读现场再复位，以及 SM 总线错误码 9 和延迟写的 PC。 |
 | 11 | v0.12 | 区分通用 GEMM 描述符与对称量化导出约定，补充后端支持范围、清错位序、镜像边界、异步完成语义和地址配置。 |
+| 12 | v0.13 | §6.11 与 §7 明确单 MAC 的对称量化范围、三类引擎错误与独立清错位。 |
 
 > 每条改动的理由、被否决的方案与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

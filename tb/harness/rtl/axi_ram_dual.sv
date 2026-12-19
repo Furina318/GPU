@@ -1,5 +1,5 @@
 `include "defines.vh"
-// Simulation-only dual-port AXI RAM: port A 32-bit (CP/SM), port B 64-bit (2D).
+// Simulation-only dual-port AXI RAM: port A 32-bit (CP/SM/GEMM), port B 64-bit (2D).
 // Both ports share one 64-bit word array; writes are merged in one always_ff.
 /* verilator lint_off UNUSEDSIGNAL */
 module axi_ram_dual #(
@@ -91,7 +91,8 @@ module axi_ram_dual #(
     wire         a_rd_half = a_rd_byte[2];
     assign a_rvalid = a_rd_act;
     assign a_rdata  = a_rd_half ? mem[a_rd_idx][63:32] : mem[a_rd_idx][31:0];
-    assign a_rresp  = 2'b00;
+    // Out-of-range A accesses return DECERR instead of wrapping into low RAM.
+    assign a_rresp = (a_rd_byte >> WORD_W) >= DEPTH_WORDS ? 2'b11 : 2'b00;
     assign a_rlast  = (a_rd_beat == a_rd_len);
 
     always_ff @(posedge clk) begin
@@ -147,11 +148,15 @@ module axi_ram_dual #(
     wire         a_wr_half = a_wr_byte[2];
     wire  [IDX_W-1:0] b_wr_idx = b_wr_addr[IDX_W+WORD_W-1:WORD_W] + IDX_W'(b_wr_beat);
 
-    assign a_bvalid = a_b_pend; assign a_bresp = 2'b00;
+    logic a_wr_error;
+    wire a_wr_oob = (a_wr_byte >> WORD_W) >= DEPTH_WORDS;
+    assign a_bvalid = a_b_pend;
+    assign a_bresp = a_wr_error ? 2'b11 : 2'b00;
     assign b_bvalid = b_b_pend; assign b_bresp = 2'b00;
 
     always_ff @(posedge clk) begin
         if (rst) begin
+            a_wr_error <= 0;
             a_wr_act <= 0; a_wr_addr <= '0; a_wr_len <= '0; a_wr_beat <= '0;
             a_b_pend <= 0; b_wr_act <= 0; b_wr_addr <= '0; b_wr_len <= '0;
             b_wr_beat <= 0; b_b_pend <= 0;
@@ -159,13 +164,15 @@ module axi_ram_dual #(
         end else begin
             if (!a_wr_act) begin
                 if (a_awvalid && a_awready) begin
+                    a_wr_error <= 0;
                     a_wr_act <= 1'b1; a_wr_addr <= a_awaddr;
                     a_wr_len <= a_awlen; a_wr_beat <= '0;
                     stat_a_aw_cnt <= stat_a_aw_cnt + 32'd1;
                 end
             end else if (a_wvalid) begin
+                if (a_wr_oob) a_wr_error <= 1;
                 for (ai = 0; ai < 4; ai = ai + 1)
-                    if (a_wstrb[ai])
+                    if (a_wstrb[ai] && !a_wr_oob)
                         mem[a_wr_idx][a_wr_half*32 + 8*ai +: 8] <= a_wdata[8*ai +: 8];
                 if (a_wlast || (a_wr_beat == a_wr_len)) begin
                     a_wr_act <= 1'b0; a_b_pend <= 1'b1;

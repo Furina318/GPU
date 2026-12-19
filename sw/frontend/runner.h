@@ -1,7 +1,7 @@
 // sw/frontend/runner.h —— 清单执行器(两个前端共用的同一段控制流)
 //
-// 流程固定: 建视图 → 铺输入 → 逐条 2D 命令 → 跑 → 读回比较 → 汇总/JSON。
-// 后端只实现 Backend 的 5 个原语(simu: Machine+CommandProcessor; rtl: Gpu+RtlPort),
+// 流程固定: 建视图 → 铺输入 → 逐条引擎命令 → 跑 → 读回比较 → 汇总/JSON。
+// 后端只实现 Backend 的接口(simu: Machine+CommandProcessor; rtl: Gpu+RtlPort),
 // 所以同一份 .kmeta 在两个后端上走的代码路径完全一致。
 #pragma once
 
@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "driver/cmd_builder.h"
 #include "frontend/cli.h"
 #include "frontend/manifest.h"
 
@@ -37,6 +38,7 @@ struct Backend {
     virtual void poke(uint32_t addr, uint32_t word) = 0;
     virtual uint32_t peek(uint32_t addr) = 0;
     virtual void set_view(const View& v) = 0;      // 设 fb_base / 画布尺寸
+    virtual bool submit_gemm(const gpu::cmd::Cmd& cmd, std::string* err) = 0;
     virtual bool submit_2d(uint8_t op, const std::vector<uint32_t>& args, uint8_t flags, std::string* err) = 0;
     // schema 2: 装镜像 + 写常量区 + 提交 LAUNCH(后端各自实现, 语义一致)
     virtual bool kernel_image(const KernelCall& k, const std::string& resolved_path, std::string* err) = 0;
@@ -153,7 +155,18 @@ inline int run_manifest(const Manifest& m, Backend& be, const RunOptions& opt,
         } else {
             pending = true;
             std::string err;
-            if (!be.submit_2d(a.cmd.op, a.cmd.args, a.cmd.flags, &err)) {
+            if (a.cmd.op == gpu::cfg::CMD_GEMM) {
+                if (a.cmd.args.size() != 14) {
+                    res->error = "GEMM 需要 word2..15";
+                    return res->exit_code = kUsage;
+                }
+                uint32_t desc[16] = {uint32_t(a.cmd.flags) << 8};
+                for (size_t i = 0; i < 14; ++i) desc[i+2] = a.cmd.args[i];
+                if (!be.submit_gemm(gpu::cmd::gemm(desc), &err)) {
+                    res->error = "提交 GEMM 失败: " + err;
+                    return res->exit_code = kUsage;
+                }
+            } else if (!be.submit_2d(a.cmd.op, a.cmd.args, a.cmd.flags, &err)) {
                 res->error = "提交 2D 命令 " + hex32(a.cmd.op) + " 失败: " + err;
                 res->exit_code = kUsage;
                 return res->exit_code;

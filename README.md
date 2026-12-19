@@ -4,7 +4,7 @@
 
 **从这里开始读**:想写内核 → [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D/3D 图形 → [图形引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
 
-下一阶段按 [TinyGPT 推理实施与验收](docs/TINYGPT.md) 推进。先在主机训练约 94 万参数的模型，接通 RTL 的第一笔 INT8 GEMM，再做 16 token 预填充与连续生成。当前可复现 [C++ 标量 GEMM](docs/TINYGPT.md#11-先跑一笔标量-gemm) 和 [SIMT、2D 性能基线](sim/run-sim/PERF.md)。
+按 [TinyGPT 推理计划](PLAN.md) 推进。用 `make -C sim/simulator test-tinygpt` 可复现[固定测试权重的 16 token 预填充与 16 token 生成](sw/ai/README.md)，由主机和 C++ 模拟器执行。TinyStories 训练与 RTL 矩阵引擎仍待完成。另见 [SIMT、2D 性能基线](sim/run-sim/PERF.md)。
 
 ## 1. 系统一览
 

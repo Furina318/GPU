@@ -1,6 +1,6 @@
 # TinyGPT 推理实施与验收
 
-版本 0.1 · 以 `1dcd87b` 为起点，已纳入 [清错与满容量装载修复](../tb/tests/README.md#cp-与-soc-边界回归)。下文给出拟实现的模型、硬件和实验。已有能力限于第 1 节列出的路径，训练和端到端推理尚未实现。
+版本 0.2 · 以 `1dcd87b` 为起点，已纳入 [清错与满容量装载修复](../tb/tests/README.md#cp-与-soc-边界回归)。目前用固定测试权重验证了软件推理路径，训练与 RTL 联合推理尚未实现。
 
 第一项交付是在主机用 TinyStories 英文语料从零训练 TinyGPT，再由 SimpleGPU 参与生成。先做 **16 个输入 token → 16 个新 token**，保留 SIMT 与 2D 回归。只有主线通过后才考虑 GPT-2 Small 的单层兼容性或 stories15M 两者之一。训练、反向传播和优化器都留在主机。
 
@@ -8,7 +8,7 @@
 
 | 路径 | 当前可验证的事实 | 还缺什么 |
 |---|---|---|
-| [模拟器 CP](../sim/simulator/src/cp.cpp) | 同步标量 INT8 GEMM 支持两种 B 布局、跨距和累加，能读回 INT32 | 模型导出、量化参考、真实权重驱动的连续推理 |
+| [主机与模拟器 CP](../sw/ai/README.md) | 固定测试权重的 FP32、W8A8 和 C++ CP 回归，含 272 条 GEMM、逐层输出与首层 QKV 样例 | TinyStories 训练、分词、真实检查点和验证集质量指标 |
 | [独立 CP 测试](../tb/tests/cp/test_cp.py) | `test_gemm_and_2d_dispatch` 检查命令头、14 字载荷、信号量和 IRQ | 测试替代引擎提供响应，未计算矩阵 |
 | [仿真 SoC](../sim/run-sim/rtl/gpu_system.sv) | `HAS_GEMM=0`，合法 GEMM 返回 `CMD_ERROR`，由 [test_unsupported_gemm](../tb/tests/gfx2d/test_soc_2d.py) 覆盖 | 引擎、命令路由、DMA、写回与故障恢复 |
 | [SM 矩阵乘](../sw/kernels/matmul.S) | 4 warp 完成 32×32×32 FP32 算例 | 精度、形状与 TinyGPT 不同，仅作回归 |
@@ -34,6 +34,10 @@ CP
 ```
 
 看每行第二列的十六进制字。`0x10000020` 应为 `0x0000000f`（3 × 5 = 15），`0x10004000` 应为 `0x00000002`（DONE=1、BUSY=ERROR=0）。这是 [C++ 回归](../sim/simulator/tests/run_tests.py) 中的最小算例。RTL 接通后用同一组地址和数据对拍。
+
+### 1.2 固定测试权重的连续生成
+
+执行 `make -C sim/simulator test-tinygpt`。每条投影完成后读回 INT32 结果，主机还原并执行后续算子。主配置的 16 步包含 1 次 Prefill 和 15 次 Decode。首层 QKV 的两套[导出文件](../sw/ai/README.md)可供 RTL 对拍。固定种子生成的权重仅用于功能测试，A级验收还需要训练与验证集证据。
 
 ## 2. 执行顺序与交付
 

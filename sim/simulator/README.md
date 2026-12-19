@@ -21,6 +21,7 @@ make debug KERNEL=matmul          # 直接进交互式调试器
 make check                        # 跑全部内核 + 2D 清单用例
 make check-cli                    # 逐个选项跑真实二进制(CLI 矩阵,见 sw/frontend/README.md §6)
 make test                         # 回归测试(正例 + ISA/CMDS 错误路径 + 运行模式 + 动画)
+make test-tinygpt                 # 单跑固定权重的 FP32、W8A8 与 CP 生成回归，已包含在 test 中
 make anim DEMO_ARGS="--ascii"     # 动画 demo(sw/demo/anim.cpp, 见 sw/demo/README.md)
 ```
 

@@ -23,6 +23,10 @@ make -C tb dut DUT=soc_2d TEST=test_2d_error_clear_isolation
 
 独立 CP 检查 16,380、16,384 和 16,388 B 三种长度。独立 SM 先验证末字 `exit` 能正常退出，再换成 `nop` 检查越界异常和 `FAULT_PC`。SoC 测试让两个 SM 的 8 个 warp 在满容量镜像尾部各写一个字，并在最后一个指令地址退出。清错测试用保留的 2D 命令触发故障，验证 GEMM 清错、2D 清错和 CP 复位的作用范围。
 
+## TinyGPT 软件回归
+
+`make -C sim/simulator test-tinygpt` 运行 [C++ 逐层和命令环差分](transformer/test_tinygpt.cpp)与[独立 Python 复算](transformer/check_reference.py)。这两项使用固定测试权重，不计入 31 个 RTL DUT。数据格式见 [TinyGPT 软件参考](../../sw/ai/README.md)。
+
 ## 新增用例
 
 按主要验证对象放置。核心回归覆盖从 4 个 warp 缩减到 1 个 warp 的连续启动。图形改动补跑 `make -C tb diff-2d`。性能断言优先检查增量或上界，复现实验用的绝对周期与配置一并保存。

@@ -53,6 +53,7 @@ help:
 	@echo "make check                                              跑全部内核 + 2D 清单用例"
 	@echo "make check-cli                                          逐个选项跑真实二进制(CLI 矩阵)"
 	@echo "make test                                               回归测试(正例 + 错误路径 + 运行模式)"
+	@echo "make test-tinygpt                                       TinyGPT FP32 与 INT8 命令环回归(固定测试权重)"
 	@echo "make anim/cube/pyramid/blocks/split/gfx2d [DEMO_ARGS=...]     运行对应 demo"
 	@echo "make demo                                               只编译 demo(不运行)"
 	@echo "make images                                             只汇编出镜像"
@@ -119,12 +120,26 @@ check-cli: $(BUILD)/simulator $(IMAGES)
 	@python3 ../../sw/frontend/tests/cli_matrix.py --bin $(BUILD)/simulator --backend simu
 
 ## make test → 回归测试: 文档一致性 + ISA 表三方对照 + ISA §2.6 错误路径 + 运行模式 + 动画 demo
-test: $(BUILD)/simulator $(BUILD)/anim $(IMAGES)
+test: $(BUILD)/simulator $(BUILD)/anim $(IMAGES) test-tinygpt
 	$(MAKE) check-config
 	python3 tests/doc_consistency_check.py
 	python3 tests/isa_ref_check.py
 	python3 tests/stack_model_check.py
 	python3 tests/run_tests.py
+
+.PHONY: test-tinygpt
+test-tinygpt: $(BUILD)/test_tinygpt
+	python3 ../../sw/ai/fixtures.py $< $(BUILD)/tinygpt
+	python3 ../../tb/tests/transformer/check_reference.py $(BUILD)/tinygpt
+
+$(BUILD)/test_tinygpt: $(OBJDIR)/test_tinygpt.o $(OBJDIR)/tinygpt.o $(BUILD)/libsimu.a
+	$(CXX) $^ -o $@ $(LDLIBS)
+
+$(OBJDIR)/test_tinygpt.o: ../../tb/tests/transformer/test_tinygpt.cpp $(GPU_HEADER) $(CONFIG_HEADER) | $(OBJDIR)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
+
+$(OBJDIR)/tinygpt.o: ../../sw/ai/tinygpt.cpp | $(OBJDIR)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
 images: $(IMAGES)
 

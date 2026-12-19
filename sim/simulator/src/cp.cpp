@@ -316,19 +316,17 @@ int CommandProcessor::process(bool run_kernels, std::string* err) {
         ci.wait_id   = uint16_t(w1);
 
         if (ci.len < 2) { set_err(CpErr::CMD_ERROR, "命令长度 < 2 个字"); break; }
-        if (head_ + ci.len * 4u > queue_base_ + queue_size_) {
+        const uint32_t after = head_ + ci.len * 4u;
+        const uint32_t end = queue_base_ + queue_size_;
+        if (after > end) {
             set_err(CpErr::CMD_ERROR, "命令跨越队列末尾(驱动应当用 NOP 填充, §2.1)");
             break;
         }
-        {   // CP 只处理 [HEAD, TAIL) 区间(§2.1): 命令本体不得越过 TAIL
-            const uint32_t after = head_ + ci.len * 4u;
-            const bool past_tail = tail_ >= head_ ? (after > tail_) : (after > queue_base_ + queue_size_ - 1 + 1);
-            if (past_tail && !(tail_ < head_ && after - queue_size_ <= tail_)) {
-                char e[112];
-                std::snprintf(e, sizeof(e), "命令(0x%08x 起 %u 字)越过 CMD_TAIL=0x%08x(§2.1)", head_, ci.len, tail_);
-                set_err(CpErr::CMD_ERROR, e);
-                break;
-            }
+        if (tail_ >= head_ && after > tail_) {
+            char e[112];
+            std::snprintf(e, sizeof(e), "命令(0x%08x 起 %u 字)越过 CMD_TAIL=0x%08x(§2.1)", head_, ci.len, tail_);
+            set_err(CpErr::CMD_ERROR, e);
+            break;
         }
         uint8_t allowed_flags = cmd::kFlagSync | cmd::kFlagIrqOnDone;
         if (ci.opcode == CMD_LAUNCH) allowed_flags |= cmd::kFlagAsyncLaunch;          // ASYNC_LAUNCH
@@ -346,7 +344,7 @@ int CommandProcessor::process(bool run_kernels, std::string* err) {
 
         ++n;
         // §2.1 的 "队列为空": 正在执行的这条命令之后队列就空了(它自己不算待处理工作)
-        exec_is_last_ = ((head_ + ci.len * 4u - queue_base_) % queue_size_) + queue_base_ == tail_;
+        exec_is_last_ = after == tail_ || (after == end && queue_base_ == tail_);
 
         if (ci.opcode != CMD_LAUNCH && ci.opcode != CMD_GEMM && !check_wait(ci.wait_id, ci)) {
             history_.push_back(ci); break;         // LAUNCH/GEMM 的依赖检查在各自前置条件之后做
@@ -356,7 +354,11 @@ int CommandProcessor::process(bool run_kernels, std::string* err) {
         // §9 的状态机: HEAD 在执行判定结束(UPDATE 相)之后推进。失败时 CP 进错误态,
         // 后续 process() 直接返回 ⇒ 失败的命令不会被重复执行。
         head_ += ci.len * 4u;
-        if (head_ >= queue_base_ + queue_size_) head_ -= queue_size_;
+        if (head_ >= queue_base_ + queue_size_) {
+            // 线性批次可发布环末地址。消费到该位置时同步折回 HEAD 和 TAIL。
+            if (tail_ == head_) tail_ = queue_base_;
+            head_ -= queue_size_;
+        }
         if (ok && (ci.flags & cmd::kFlagIrqOnDone)) set_irq(IRQ_CMD_DONE);
         ++cmds_done_;
         if (ci.signal_id != SEM_NONE && ok && ci.opcode != CMD_LAUNCH && ci.opcode != CMD_GEMM)
@@ -693,14 +695,15 @@ bool CommandProcessor::exec_gemm(const uint32_t* w, CmdInfo& ci) {
     gemm_error_ = 0;
     for (uint32_t m = 0; m < M; ++m) {
         for (uint32_t n = 0; n < N; ++n) {
-            int32_t acc = accum ? int32_t(machine_.mem.ld_global(C + (m * sc + n) * 4u)) : 0;
+            // C_ACCUM 允许任意旧值。无符号加法与阵列一样保留低 32 位。
+            uint32_t acc = accum ? machine_.mem.ld_global(C + (m * sc + n) * 4u) : 0;
             for (uint32_t k = 0; k < K; ++k) {
                 const int32_t a = ld_int8(machine_.mem, A, m * sa + k);
                 const int32_t bv = bT ? ld_int8(machine_.mem, B, n * sb + k)
                                       : ld_int8(machine_.mem, B, k * sb + n);
-                acc += (a - int32_t(zp_a)) * (bv - int32_t(zp_b));
+                acc += uint32_t((a - int32_t(zp_a)) * (bv - int32_t(zp_b)));
             }
-            machine_.mem.st_global(C + (m * sc + n) * 4u, uint32_t(acc));
+            machine_.mem.st_global(C + (m * sc + n) * 4u, acc);
         }
     }
     gemm_busy_ = false;

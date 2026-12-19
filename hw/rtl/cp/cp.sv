@@ -267,7 +267,10 @@ module cp import cp_pkg::*; #(
     wire [31:0] next_head_raw = head + {16'h0, len_q} * 32'd4;
     wire [31:0] next_head     = (next_head_raw >= queue_base + queue_size)
                                 ? (next_head_raw - queue_size) : next_head_raw;
-    wire        is_last_cmd   = (next_head_raw == tail);
+    // 恰好填到环末时，线性批次可发布末地址，Ring 也可将 TAIL 折回基址。
+    // 二者都必须停在此处，不能继续执行环首尚未发布的旧命令。
+    wire        tail_at_end   = (tail == queue_base + queue_size);
+    wire        is_last_cmd   = (next_head_raw == tail) || (next_head == tail);
 
     // 只挑本条命令涉及的 SM / 引擎来看,别的组的错误与本次命令无关
     wire [3:0] sm_err_sel = (sm_sel_q[0] ? sm0_error : 4'h0) |
@@ -413,8 +416,8 @@ module cp import cp_pkg::*; #(
         
         .head_we        (head_we       ), 
         .head_wdata     (head_wdata    ),
-        .tail_we        (1'b0          ), 
-        .tail_wdata     (32'h0         ),
+        .tail_we        (head_we && tail_at_end && next_head_raw == tail),
+        .tail_wdata     (queue_base    ),
         .cp_err_we      (cp_err_we     ), 
         .cp_err_wdata   (cp_err_we_data),
         .irq_set        (irq_set       ), 

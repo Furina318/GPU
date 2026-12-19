@@ -1,0 +1,27 @@
+# Run in the repository root. Standalone 7-series mapping, no board or clock.
+read_verilog -sv hw/rtl/tensor/gemm_engine.sv
+hierarchy -check -top gemm_engine
+proc
+opt
+memory -nomap
+opt
+check -assert
+stat -width
+select -assert-count 64 t:$mul
+select -assert-count 16 t:$mem_v2
+
+# Use ordinary ABC (6-input LUTs) to support the WASM build of Yosys.
+design -reset
+read_verilog -sv hw/rtl/tensor/gemm_engine.sv
+synth_xilinx -family xc7 -top gemm_engine -noiopad -noclkbuf -run :map_luts
+opt_expr -mux_undef -noclkinv
+abc -lut 6
+clean
+xilinx_srl -fixed -minlen 3
+techmap -map +/xilinx/lut_map.v -map +/xilinx/cells_map.v -D LUT_WIDTH=6
+xilinx_dffopt
+opt_lut_ins -tech xilinx
+clean
+hierarchy -check -top gemm_engine
+check -assert
+stat -tech xilinx

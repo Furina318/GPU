@@ -13,7 +13,7 @@ make -C sw/ai export
 make -C sw/ai check-qkv
 ```
 
-已有本次实验结果时，可以直接运行最后两步。另一次实验用不同的 `RUN` 目录，避免覆盖已有记录。快速冒烟可用 `make -C sw/ai train RUN=build/smoke TRAIN_ARGS="--steps 5 --batch 4"`，再用相同的 `RUN=build/smoke` 导出或对拍。
+已有相同数据、环境和检查点时，可以直接运行最后两步。另一次实验用不同的 `RUN` 目录，避免覆盖已有记录。快速冒烟可用 `make -C sw/ai train RUN=build/smoke TRAIN_ARGS="--steps 5 --batch 4"`，再用相同的 `RUN=build/smoke` 导出或对拍。
 
 ### 数据与分词
 
@@ -37,6 +37,32 @@ make -C sw/ai check-qkv
 [导出脚本](export.py)重新加载最佳权重，复核验证交叉熵。在相同验证位置比较 PyTorch FP32 和 W8A8 的困惑度及 Top-1 一致率，结果写进 `metrics.json`。另从最后一个选点标签所在故事之后开始，按相同方式评估其余故事。若还有完整窗口，结果保存在 `held_out`，并记录该部分在 `valid.u16` 中的起始 token。量化评估用 CPU FP32 乘整数值，最大累加绝对值不超过 `512 × 127²`，在 FP32 整数精确表示范围内。C++ 模拟器执行真正的 INT32 点积。
 
 `prompt0` 至 `prompt2` 各保存一组真实权重、输入、生成 ID、逐层张量、命令和校验和。逐步用同一前缀比较 PyTorch 和 C++ 的 FP32 logits，主机 W8A8 与模拟器各自生成 16 个新 ID。每一组的 `prefill.kmeta` 和 `decode.kmeta` 都引用首层实际 QKV 输入和期望输出。`check-qkv` 默认回放 `prompt0`，也可指定 `CASE=prompt1` 或 `CASE=prompt2`，结果在 `build/run/checks/`。
+
+## RTL 联合生成
+
+从仓库根目录执行。调试用例只需要 Verilator、模拟器构建工具和 Python 标准库。三组真实请求要先完成上面的 `export`。已有旧版导出文件时也要重新导出，以生成请求和完整的 INT32 对照数据。
+
+```bash
+make -C sw/ai check-rtl-debug
+for name in prompt0 prompt1 prompt2; do
+    make -C sw/ai check-rtl CASE="$name" || exit 1
+done
+python3 sw/ai/check_rtl.py sw/ai/build/run/prompt0
+```
+
+[在线入口](../../sim/run-sim/rtl_tinygpt.hpp)等价于对模型目录执行 `run_sim --tinygpt DIR --perf-log DIR/rtl/perf.log`。推理只读取 `weights.f32` 与 `request.txt`。后者是配置名和十进制输入 ID，`debug` 后接 4 个，`v1` 后接 16 个。输入词嵌入与 LM head 共用同一份权重。[后端布局](gemm_layout.hpp)先上传全部 INT8 权重，每次线性投影再上传本次激活、提交一条同步命令并读回 INT32。读回值与当前输入的主机点积逐一核对后，继续参与下一层或下一步。注意力、KV、位置和词嵌入、归一化、量化与还原、偏置、残差、GELU 和贪心采样留在主机。
+
+[比较脚本](check_rtl.py)在仿真结束后检查参考文件校验和、命令、计数、原始 INT32、逐层输出、KV、logits 与 ID。上面最后一行可以单独复查已有结果。每次仿真覆盖该请求的 `rtl/` 张量和表格，性能日志追加，比较脚本读取最后一段。主模型完整仿真较慢，优先用调试用例定位接口问题。
+
+| `DIR/rtl/` 下的文件 | 内容 |
+|---|---|
+| `commands.tsv`、`results.i32` | 每条命令的 16 字、周期、主机传输字节、GEMM 读写字节和阵列计数。整数结果按命令顺序连续保存，每条为 M×N 个小端 INT32 |
+| `steps.tsv` | 从 0 开始的步号、生成 ID、投影总周期及主机前向、仿真回调、整数核对的微秒数 |
+| `run.tsv`、`summary.json` | 权重装载周期和耗时、命令数和有效 KV 长度。通过检查后汇总整次请求，`by_step` 保存每步周期、读写量和利用率 |
+| `layerL.f32`、`kv.f32`、`logits.f32` | 与导出目录同名 W8A8 张量逐字节比较 |
+| `perf.log` | 整个请求的上升沿、分主口流量、RAM 计数复核与阵列利用率 |
+
+`host_us` 计前向与采样，扣除投影回调。`sim_us` 包括上传本次激活、驱动提交、等待与读回，`check_us` 计额外的主机点积及比较。权重装载 `load_us` 单列。以上均为仿真主机墙钟时间。测试台写入每字消耗一拍，读回用 `peek`，不推进 RTL 时钟。板级主机传输和回退成本还需实测。
 
 ## 无需训练的固定权重回归
 
@@ -69,6 +95,7 @@ cat sim/simulator/build/tinygpt/v1/tokens.tsv
 | 文件 | 含义 |
 |---|---|
 | `manifest.json`、`weights.f32` | 版本、种子、输入、执行命令、文件 SHA-256，以及每个 FP32 张量的字节偏移、形状与大小。主配置共 940,800 个参数 |
+| `request.txt`、`simu.results.i32` | 模型配置名与输入 ID，另存模拟器按命令顺序生成的全部原始整数结果 |
 | `tokens.tsv`、`commands.tsv` | 从 0 开始的步号、各后端新 ID，以及每条 CP 命令的序号、权重名和 16 个无符号十进制字。词表投影使用 `embedding` |
 | `{fp32,w8a8,simu}.layerL.f32` | 第 L 层所有有效位置的输出，按位置、宽度排列。v1 有 31 行，debug 有 5 行 |
 | `{fp32,w8a8,simu}.kv.f32`、`*.logits.f32` | 请求结束时完整缓存，顺序为层、K/V、头、位置、头维。logits 每个生成步骤 1024 项 |

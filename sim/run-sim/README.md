@@ -201,6 +201,7 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 | 参数 | 含义 |
 |---|---|
 | `--image NAME` | 内核名(`clear`/`gouraud`/`matmul`/`abs`/`anim`,自动找 `sim/simulator/build/<NAME>.bin`)或镜像路径(默认 `clear`) |
+| `--tinygpt DIR` | 用请求 ID 和模型权重在线生成，逐次检查 INT32，输出写入 `DIR/rtl/` |
 | `--manifest FILE` | 运行 `.kmeta` 清单，支持 2D、GEMM 与 shader 混合命令 |
 | `--json FILE` | 清单模式输出机器可读报告(`commands/cycles/checks/failed/ok/exit_code`);非清单模式给 `--json` 是用法错误 |
 | `--update-golden` | 清单模式把读回结果写回 `check` 行的黄金文件(重新生成基线) |
@@ -248,9 +249,13 @@ sim/run-sim/build/run_sim --image clear --warps 8 --no-perf
 
 ### 矩阵引擎回归
 
-`gpu_system.sv` 默认启用[单 MAC 引擎](../../hw/rtl/tensor/README.md)。`make -C tb dut DUT=soc_gemm` 验证写回、故障恢复与跨引擎数据可见性。`soc_2d` 显式设 `HAS_GEMM=0`，保留 `test_unsupported_gemm`。`--image matmul` 仍只运行 SM 上的 FP32 内核。
+`gpu_system.sv` 默认启用[8×8 INT8 引擎](../../hw/rtl/tensor/README.md)。`make -C tb dut DUT=soc_gemm` 验证写回、故障恢复与跨引擎数据可见性。`soc_2d` 显式设 `HAS_GEMM=0`，保留 `test_unsupported_gemm`。`--image matmul` 仍只运行 SM 上的 FP32 内核。
 
 按 [TinyStories 训练与导出步骤](../../sw/ai/README.md)生成清单，运行 `make -C sw/ai check-qkv` 对拍首层 QKV。`cmd gemm` 接收 word2–15。运行时将大于 CP 默认值的 `--max-cycles` 同步到超时寄存器。性能表的 `A/GEMM` 记录矩阵 DMA，`A/CP` 记录命令流。`B/2D` 保持独立。清单只回放单次投影。
+
+`make -C sw/ai check-rtl-debug` 可直接跑固定权重的 4+2 生成。`make -C sw/ai check-rtl CASE=prompt0` 运行导出后的训练样本，调用 `--tinygpt DIR`。同一 CP 和 RAM 贯穿全部投影，`--max-cycles` 是每次提交的等待上限。主机用 INT32 读回值推进模型，回退算子和计时口径见[联合推理](../../sw/ai/README.md)。
+
+`gemm` 统计 BUSY 拍数、执行乘加的拍数 `mac_cycles` 和有效 `macs`。`lane_pct` 分母是 `64 × mac_cycles`，`busy_pct_used` 分母是 `64 × busy`，后者包含装载和写回等待。`make -C sim/run-sim bench-gemm` 单独扫描阵列，输出 `build/gemm-sweep.csv`。详见[阵列测试与成本](../../hw/rtl/tensor/README.md)。
 
 ## 跑一个内核时到底发生了什么
 
@@ -328,7 +333,7 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 3 --json r.json"
 
 ## 选项回归(CLI 矩阵)
 
-`make check-cli` 运行 77 项（含 GEMM 清单、长度、溢出与异步标记测试），用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项都在**真实 RTL 二进制**上跑
+`make check-cli` 运行 81 项（含 GEMM 清单、长度、溢出与异步标记测试），用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项都在**真实 RTL 二进制**上跑
 一遍:退出码、输出文本、产物(PPM/dump/JSON/波形)逐项断言;清单用例的相对路径、坏黄金图、
 超时映射(`--max-cycles` 不够 ⇒ exit 1 且报 TIMEOUT)、`--json` 无清单等错误路径也在其中。
 同一份脚本用 `--backend simu` 跑参考模型,两边的用例集合只差后端专属项。

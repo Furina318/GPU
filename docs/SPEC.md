@@ -1,6 +1,6 @@
 # SPEC.md —— SimpleGPU 系统规格与模块接口
 
-版本 0.29 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
+版本 0.30 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
 
 > **读者指引**
 >
@@ -16,7 +16,7 @@
 ## 1. 系统组成
 
 一台**固定功能 + 可编程**混合的简单 GPU:一个命令处理器(CP)、两个 SIMT 着色器核(SM)、
-一个单 MAC INT8 矩阵引擎、一个 2D 引擎（RTL 支持 SET_REG、FILL、BLIT、DRAW、FLUSH）、一个 3D 引擎（当前仅参考模型），共享一套内存子系统与 host 接口（MMIO + 命令环）。
+一个 8×8 INT8 矩阵引擎、一个 2D 引擎（RTL 支持 SET_REG、FILL、BLIT、DRAW、FLUSH）、一个 3D 引擎（当前仅参考模型），共享一套内存子系统与 host 接口（MMIO + 命令环）。
 
 ```
         host(driver)
@@ -51,7 +51,7 @@
 | **CP** | 命令环取指/校验/分发、依赖(信号量)、完成判定、超时与复位 | `CMDS.md` | `sim/simulator/src/cp.cpp` |
 | **SM ×2** | 取指/译码/发射(FGMT)、lane 数据通路、谓词、SIMT 栈、访存合并、共享内存、barrier、错误停机 | `ISA.md` | `sim/simulator/shader/{exec,inst,decode,regfie,trace}.cpp` |
 | **FPU**(在 SM 内) | RV32F 语义的加法/乘法/融合乘加/比较/转换,以及 `fdiv`/`fsqrt`;`fdiv`/`fsqrt` 复用 `fdiv.v`/`fsqrt.v`,逐 lane 串行、期间反压 | `ISA.md` §3.3/§5.2 | `shader/inst.cpp`(`fp_r`/`fp_fma`) |
-| **矩阵引擎** | `C = A×B (+C)`,INT8→INT32,重量化(待定) | `CMDS.md` §6.11 | [单 MAC RTL](../hw/rtl/tensor/README.md) 和 `sim/simulator/src/cp.cpp` |
+| **矩阵引擎** | `C = A×B (+C)`,INT8→INT32,重量化(待定) | `CMDS.md` §6.11 | [8×8 RTL](../hw/rtl/tensor/README.md) 和 `sim/simulator/src/cp.cpp` |
 | **2D 引擎** | 填充/位块传送/三角形光栅化/混合/ROP 写缓冲;RTL 最小版做 FILL/BLIT/DRAW/SET_REG/FLUSH(含目标读+混合) | `GFX.md` §1–§9 | `sim/simulator/2D-engine/gfx2d.cpp` + **独立 Python 参考模型** `sim/simulator/tests/gfx2d_ref.py`;RTL `hw/rtl/gfx2d/` |
 | **3D 引擎**（模型） | 齐次顶点 → 透视除法/视口/背面剔除/深度/透视校正；`0x1A–0x1C` | `GFX.md` §10 | `sim/simulator/3D-engine/gfx3d.cpp` + **独立 Python 参考模型** `sim/simulator/tests/gfx3d_ref.py`；RTL 未实现（§3.6） |
 | **内存子系统** | MMIO 从口、DDR/帧缓冲主口、写合并缓冲 | --- | `sim/simulator/src/memory.cpp` |
@@ -155,7 +155,7 @@
 
 ### 3.3 矩阵引擎
 
-**当前实现**　[单 MAC 引擎](../hw/rtl/tensor/README.md)按行、列、K 的次序计算。C++ 同步标量模型提供对照结果。RTL 仅支持对称量化，要求 word10–12 全零。
+**当前实现**　[8×8 外积阵列](../hw/rtl/tensor/README.md)使用 64 个 INT8 乘法器、两组各 4 KiB 的分银行缓冲和 64 个 INT32 累加器。按 M、N 分块，K 分段。全 K 能装入时，A 跨 N 块复用。读突发最多 128 拍，在 4 KiB 边界拆分。屏蔽尾行和尾列，C 仅在完成全部 K 段后写回。C++ 同步标量模型提供对照结果。RTL 仅支持对称量化，要求 word10–12 全零。
 
 | 方向 | 端口 | 宽度/组成 | 说明 |
 |---|---|---|---|
@@ -167,7 +167,7 @@
 
 **顶层接线**　按引擎号选择头、载荷和 ready。GEMM 使用 `eng_err_clr[1]`，2D 使用 `[0]`。最后一笔写响应成功后置 DONE。失败时引擎报告错误，CP 进入 `ENGINE_FAULT`，不递增信号量。
 
-**拟议实验**　以单 MAC 为功能基线，固定 64 个 INT8 乘法器的预算，比较固定 8×8 GEMM 和可切换 GEMM/GEMV。模型形状、4 MiB 任务内存预算和验收见 [TinyGPT 计划](TINYGPT.md)。不新增 MMIO 窗口。
+**推理路径**　[联合推理](TINYGPT.md)通过 CP 提交每层四个投影和词表投影。主机负责其他算子与 KV。下一步用同样的 64 个乘法器比较固定阵列与可切换 GEMM/GEMV。沿用现有 MMIO。
 
 ### 3.4 内存子系统
 
@@ -334,5 +334,6 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 26 | v0.27 | §2、§3 更新引擎接线、异步依赖、逐字旁路、共享存储延迟与仿真计数口径。 |
 | 27 | v0.28 | 明确当前矩阵引擎连接状态、拟议 DMA 和清错接线，区分仿真地址窗口、运行时配置与模型实验预算。 |
 | 28 | v0.29 | 记录单 MAC 实现、四主 AXI 仲裁、命令分派、写回与故障语义。 |
+| 29 | v0.30 | 记录固定 8×8 阵列、片上复用、突发边界与 TinyGPT 联合推理分工。 |
 
 > 每条改动的理由与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

@@ -505,8 +505,7 @@ module gpu_system #(
     wire select_2d = cp_eng_engine == cp_pkg::ENG_2D;
     assign cp_eng_ready = (select_2d && twod_ready) || (select_gemm && gemm_ready);
 
-    // GEMM 只发单拍、字对齐事务，A 口仲裁器锁定响应归属。
-    assign a_arlen[3] = 0;
+    // GEMM 按行突发读取，逐字写回，A 口仲裁器锁定响应归属。
     assign a_awlen[3] = 0;
     assign a_arsize[3] = 3'd2;
     assign a_awsize[3] = 3'd2;
@@ -520,7 +519,7 @@ module gpu_system #(
         .cmd_wvalid(cp_eng_wvalid && select_gemm),
         .cmd_wdata(cp_eng_wdata), .cmd_wlast(cp_eng_wlast),
         .err_clr(cp_eng_err_clr[1]), .status(gemm_status), .error(gemm_error),
-        .m_arvalid(a_arvalid[3]), .m_arready(a_arready[3]), .m_araddr(a_araddr[3]),
+        .m_arvalid(a_arvalid[3]), .m_arready(a_arready[3]), .m_araddr(a_araddr[3]), .m_arlen(a_arlen[3]),
         .m_rvalid(a_rvalid[3]), .m_rready(a_rready[3]), .m_rdata(a_rdata[3]),
         .m_rresp(a_rresp[3]), .m_rlast(a_rlast[3]),
         .m_awvalid(a_awvalid[3]), .m_awready(a_awready[3]), .m_awaddr(a_awaddr[3]),

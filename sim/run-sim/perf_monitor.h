@@ -102,6 +102,8 @@ class Monitor {
 
 public:
     uint64_t frames = 0;
+    uint64_t gemm_busy = 0, mac_cycles = 0, macs = 0;
+    const Axi& gemm_bus() const { return a[3]; }
 
     Monitor(const Vgpu_system& t, std::string file, std::string kind, std::string workload,
             bool silent)
@@ -124,6 +126,11 @@ public:
         const bool any_sm = r.gpu_system__DOT__u_core0__DOT__warp_run ||
                             r.gpu_system__DOT__u_core1__DOT__warp_run;
         const bool gfx = r.gpu_system__DOT__cp_twod_status & 1;
+        gemm_busy += r.gpu_system__DOT__gemm_status & 1;
+        if (r.gpu_system__DOT__u_gemm__DOT__mac_valid) {
+            ++mac_cycles;
+            macs += r.gpu_system__DOT__u_gemm__DOT__tm * r.gpu_system__DOT__u_gemm__DOT__tn;
+        }
         sm_busy += any_sm;
         gfx_busy += gfx;
         overlap += any_sm && gfx;
@@ -167,8 +174,12 @@ public:
         out << "\nwork: sm_any=" << sm_busy << " gfx2d=" << gfx_busy << " overlap=" << overlap
             << " neither=" << cycles - (sm_busy + gfx_busy - overlap)
             << " shared_extra=" << end.conflicts - start.conflicts
-            << " cmd_hit=" << end.hits - start.hits << " cmd_miss=" << end.misses - start.misses
-            << "\n\nSM     active  active%    warp_cy    bar_cy    lsu_cy  fp_issue      fp%    fp_wait   fetch_gr\n";
+            << " cmd_hit=" << end.hits - start.hits << " cmd_miss=" << end.misses - start.misses;
+        if (gemm_busy)
+            out << "\ngemm: busy=" << gemm_busy << " mac_cycles=" << mac_cycles
+                << " macs=" << macs << " lane_pct=" << pct(macs, 64*mac_cycles)
+                << " busy_pct_used=" << pct(macs, 64*gemm_busy);
+        out << "\n\nSM     active  active%    warp_cy    bar_cy    lsu_cy  fp_issue      fp%    fp_wait   fetch_gr\n";
         for (unsigned i = 0; i < 2; ++i) sm[i].print(out, i, cycles);
         out << "\nAXI           AR       AW     read_B    write_B   AR_wait   AW_wait       R%       W%   strobe%\n";
         a[0].print(out, "A/CP", 4, cycles);

@@ -111,6 +111,8 @@ static void run(const Model& model, std::vector<int> prompt, int steps, const st
     Cache fp(cfg), host(cfg), cp(cfg);
     std::vector<int> prefix, fp_input = prompt, host_input = prompt, cp_input = prompt;
     std::ofstream trace(dir+"commands.tsv"), tokens(dir+"tokens.tsv");
+    std::ofstream sums(dir+"simu.results.i32", std::ios::binary);
+    sums.exceptions(std::ios::badbit | std::ios::failbit);
     trace.exceptions(std::ios::badbit | std::ios::failbit);
     tokens.exceptions(std::ios::badbit | std::ios::failbit);
     trace << "step\tcommand\tweight";
@@ -143,6 +145,7 @@ static void run(const Model& model, std::vector<int> prompt, int steps, const st
             if (diff.first != got.end() || diff.second != expected.end())
                 throw std::runtime_error(label+" "+w.name+" INT32 mismatch at "+
                                          std::to_string(diff.first-got.begin()));
+            sums.write(reinterpret_cast<const char*>(got.data()), got.size()*sizeof(got[0]));
             trace << step << '\t' << sim.processor().gemm_cmds() << '\t' << w.name;
             for (auto word : sim.last.words) trace << '\t' << word;
             trace << '\n';
@@ -177,6 +180,7 @@ static void run(const Model& model, std::vector<int> prompt, int steps, const st
         cp_input = {got.greedy()};
     }
     trace.close();
+    sums.close();
     tokens.close();
     fp_log.write(dir+"fp32", fp);
     host_log.write(dir+"w8a8", host);
@@ -202,6 +206,13 @@ int main(int argc, char** argv) try {
     for (int i = 3; i < argc; ++i) prompt.push_back(std::stoi(argv[i]));
     require(prompt.size() == (small ? 4u : 16u), "wrong prompt length");
     run(model, prompt, small ? 2 : 16, dir);
+    // 简单文本请求使全系统测试台不依赖 Python 或 JSON 解析器。
+    std::ofstream request(dir+"request.txt");
+    request.exceptions(std::ios::failbit | std::ios::badbit);
+    request << name;
+    for (int id : prompt) request << ' ' << id;
+    request << '\n';
+    request.close();
     return 0;
 } catch (const std::exception& ex) {
     std::cerr << "TinyGPT: " << ex.what() << '\n';

@@ -15,8 +15,10 @@
 - [x] 修复 [2D 清错位序](docs/GFX.md#72-状态寄存器) 和 [16 KiB 镜像装载](hw/rtl/cp/cp.md#93-流式装载)。新增 [4 项正式回归](tb/tests/README.md#cp-与-soc-边界回归)，覆盖清错隔离、装载长度边界、双 SM 末字退出和真实越界的故障 PC。
 - [x] 用[固定测试权重](sw/ai/README.md)跑通 FP32 全前缀和增量 KV、W8A8 主机参考和 C++ 模拟器 CP。调试模型完成 4+2，主配置完成 16+16，272 条 GEMM 的 INT32 输出逐项相同。已导出首层 QKV 的预填充和单步解码样例。
 - [x] 完成 [TinyStories 子集](sw/ai/README.md) 1,024 项 ByteLevel BPE 与 10,002,432 token 的主机训练。固定验证窗口的 FP32 困惑度为 10.6988，W8A8 为 10.7035。3 段前缀均通过 A 级软件验收。
-- [x] 接入 [RTL 单 MAC](hw/rtl/tensor/README.md) 与第四个 AXI 主口，完成双向清错隔离、写回、故障恢复与跨引擎回归。全量 34 个 DUT 共 292 项通过。
-- [ ] 从首层 QKV 回放扩展到五种投影，测量权重复用与分块的收益，再让 RTL 的输出驱动下一层。B、C 级仍待完成。
+- [x] `b57e773` 接入 RTL 单 MAC 与第四个 AXI 主口，完成双向清错隔离、写回、故障恢复与跨引擎回归。
+- [x] [固定 8×8 阵列](hw/rtl/tensor/README.md)完成行复用、突发传输、尾块、分 K 和计数。覆盖五种投影的 45 组形状，完成首轮独立综合。与单 MAC 基线相比，真实首层 QKV 清单周期分别缩短至原来的 1/45.03 和 1/6.38。
+- [x] 完成 [B 级联合推理](docs/TINYGPT.md#14-在线联合推理)。3 组 16+16 生成共 816 条命令，477,696 个整数结果、逐层输出、KV、logits 和 48 个新 token 均与量化参考一致。每次请求的投影共 6,584,496 拍，另计权重装载与主机计算。修复 CP 环末回卷，全量 34 个 DUT 配置共 294 项通过。
+- [ ] 固定 64 个乘法器和 8 KiB 输入缓冲，对比 GEMV 与当前 GEMM，优先测 M=1 的权重流量、计算和总周期。再按 §4.2 迁移 SM 算子与 KV，推进 C 级。
 
 ## 1. 选型与交付边界
 
@@ -69,13 +71,13 @@
 
 ## 3. 先打通 CP 到矩阵引擎
 
-`567e516` 已处理原计划中的 AXI 反压、ROP 同行重写及三角形精度和绕序问题，`4b16441` 又更新了 SM、CP 和周期统计。保留[既有回归](tb/README.md)，全系统按上升沿计周期。当前 [C++ 模拟器](sim/simulator/src/cp.cpp) 已能执行标量 INT8 GEMM，[RTL 顶层](sim/run-sim/rtl/gpu_system.sv) 默认启用单 MAC。显式设置 `HAS_GEMM=0` 可复测拒绝路径。
+`567e516` 已处理原计划中的 AXI 反压、ROP 同行重写及三角形精度和绕序问题，`4b16441` 又更新了 SM、CP 和周期统计。保留[既有回归](tb/README.md)，全系统按上升沿计周期。当前 [C++ 模拟器](sim/simulator/src/cp.cpp) 已能执行标量 INT8 GEMM，[RTL 顶层](sim/run-sim/rtl/gpu_system.sv) 默认启用固定 8×8 阵列。显式设置 `HAS_GEMM=0` 可复测拒绝路径。
 
-### 3.1 已验证的单 MAC 数据通路
+### 3.1 已验证的矩阵数据通路
 
 1. **统一描述符。** 复用 [GEMM 0x18](docs/CMDS.md#611-gemm矩阵引擎opcode-0x18) 和 [cmd::gemm](sw/driver/cmd_builder.h)。固定 16 字、基址 16 B 对齐，M/N/K 各为 1 到 4096，步长以元素计。v1 用有符号 INT8 输入、INT32 输出，禁用 REQUANT，导出时 word10–12 置零。[RTL 译码](hw/rtl/cp/cmd_decode.sv) 中的 `w10`、`w12` 分别只取 `[31:16]`、`[31:8]`。两端均检查这些高位及 word13–15，低位零点和 shift 目前能通过结构检查。C++ 实际参与零点减法。通过 CP 结构检查后，RTL 引擎对非零 word10–12 报 `ENGINE_FAULT`，错误码为 1。
 2. **保持清错隔离。** [cp_regs.sv](hw/rtl/cp/cp_regs.sv) 输出 `{GEMM, 2D}`，顶层将 `[0]` 接到 2D。[清错复测](docs/GFX.md#72-状态寄存器) 已加入 SoC 回归。GEMM 使用 `[1]`。注入 GEMM 故障已确认写 `0x6C` 保持故障，写 `0x64` 只清 GEMM。
-3. **接通最小引擎。** 新增 [gemm_engine.sv](hw/rtl/tensor/gemm_engine.sv)，保留关闭引擎时的 [CMD_ERROR 测试](tb/tests/gfx2d/test_soc_2d.py)。启用时按 `cp_eng_engine` 路由命令头和随后 14 个载荷字，只返回所选引擎的 ready。新命令清旧 DONE，接回 BUSY、DONE、ERROR、错误码与复位。单 MAC 逐字读取、按字节选数，最后一个 B 响应成功后置 DONE。
+3. **接通最小引擎。** 新增 [gemm_engine.sv](hw/rtl/tensor/gemm_engine.sv)，保留关闭引擎时的 [CMD_ERROR 测试](tb/tests/gfx2d/test_soc_2d.py)。启用时按 `cp_eng_engine` 路由命令头和随后 14 个载荷字，只返回所选引擎的 ready。新命令清旧 DONE，接回 BUSY、DONE、ERROR、错误码与复位。8×8 版本沿用单 MAC 的完成条件，最后一个写响应成功后置 DONE。
 4. **完成首笔写回。** 复用 [C++ 1×1×1 用例](sim/simulator/tests/run_tests.py) 的 A=3、B=5，RTL 验证 C=15、状态为 `0x2`、完成 IRQ、指定信号量仅加一且 2D 未接收命令。延迟最后一个 B 响应时不得提早完成。注入读写错误时报告 ENGINE_FAULT，信号量不变，复位后可再次成功。
 5. **扩大覆盖。** 在 [tb/tests/tensor/](tb/tests/tensor/) 覆盖有符号极值、非 8 倍数尾块、两种 B 布局、非紧凑跨距、C_ACCUM、反压、连续命令和中途复位。加入 SM → GEMM → SM 的完成与 FENCE 可见性测试。将新 DUT 注册到 [测试框架](tb/harness/duts.py)。
 
@@ -91,7 +93,9 @@
 
 模型共 940,800 个参数。4 层线性权重与共享词嵌入共 `4 × 12 × 128² + 1024 × 128 = 917,504` 个 INT8 值。另有 16,384 个位置参数、4,608 个偏置、2,304 个归一化参数和 5,632 个量化比例，均用 FP32。导出工具需列出每个张量的实际字节数、步长、地址和生命周期。加载前检查越界与重叠，测试首尾哨兵、帧缓冲不变及映射后无别名。
 
-单 MAC 作为第 4 个主设备接入 [32 位 AXI 仲裁器](hw/rtl/mem/axi_arb.sv)，与 CP、SM0、SM1 共用 A 口，保留 2D 的 64 位 B 口。[四主随机反压测试](tb/tests/mem/test_axi_arb_stall.py)检查响应归属。单 MAC 每次乘加实际读取 8 B，尚未复用同一字中的相邻字节。单步 Decode 若所有投影权重各读一次且无跨步驻留，光读 917,504 B 就至少要 **229,376 拍**，理想 100 MHz 下约 2.29 ms。实际还要读激活和 KV、写结果并等待仲裁。该估算用于选择实验，不作为实测性能。
+矩阵引擎作为第 4 个主设备接入 [32 位 AXI 仲裁器](hw/rtl/mem/axi_arb.sv)，与 CP、SM0、SM1 共用 A 口，保留 2D 的 64 位 B 口。[四主随机反压测试](tb/tests/mem/test_axi_arb_stall.py)检查响应归属。B 级只上传 917,504 B INT8 权重，激活和结果分别从 `0x8028_0000` 和 `0x802C_0000` 开始，KV 在主机。表中 KV 预算供 C 级使用。
+
+阵列把同一字中的 4 个字节顺序用于乘加。在 K≤512 的对齐转置布局下，每个 M 块只加载一次 A，B 对最多 8 行复用。Decode 时权重各读一次，32 位口仅传输权重就至少要 **229,376 拍**。还要考虑读激活、写结果、计算和仲裁。首层 QKV 的实测流量与阶段耗时见 [TinyGPT 验收](docs/TINYGPT.md)。
 
 ## 4. 从量化参考到完整前向
 
@@ -99,11 +103,11 @@
 
 - [x] 权重按输出通道量化，激活按 token 行动态量化。零点为 0，`s=max(abs(x))/127`，全零行取 `s=1`。用 FP32 算比例，`q=clip(round_even(x/s), -127, 127)`，单独测半整数、负数、零行及饱和边界。
 - [x] [C++ 模拟器后端](sw/ai/sim_gemm.hpp)按小端序每 32 位字打包 4 个有符号字节。矩阵引擎只计算 INT32 点积。还原顺序固定为 `(float(C[m,n]) × sA[m]) × sW[n] + bias[n]`。共享嵌入查表使用相同行比例还原。
-- [ ] 分 K 时同一行沿用整行比例，首块覆盖、后续 C_ACCUM，最后一次才加偏置。
+- [x] RTL 在同一条命令内沿 K 分段，保留完整 INT32 部分和，整行比例不变，到最后才还原并加偏置。CLI 另测多条命令首块覆盖、后续 `C_ACCUM`，含溢出回绕。
 - [x] [主机量化参考](sw/ai/tinygpt.cpp)与 C++ 模拟器可切换。模拟器通过[驱动](sw/driver/README.md)的命令环提交投影，启动时加载一次 INT8 权重，逐条取回结果并记录层号、步号、命令序号和描述符。
 - [x] [全系统测试台](sim/run-sim/tb_main.cpp) 和 C++ 模拟器均支持 `cmd gemm` 清单。RTL 性能日志分列 CP、SM、GEMM 与 2D 流量。
 - [x] 导出真实首层 QKV 的权重、激活、比例、描述符、INT32 输出与还原张量。用 `make -C sw/ai check-qkv` 在两个后端回放 M=1 和 M=16，见[实验记录](docs/TINYGPT.md#13-tinystories-训练和首层-qkv)。
-- [ ] 实现从单层到全模型的在线 RTL 推理入口，按投影记录主机回退与传输成本。
+- [x] [联合生成入口](sim/run-sim/rtl_tinygpt.hpp)按投影记录命令、周期、传输字节和原始 INT32，按步记录主机回退、仿真和对拍耗时。
 
 ### 4.2 迁移到 SM
 
@@ -152,7 +156,12 @@
 
 ```bash
 make -C sim/simulator check-config demo test check-cli
-make -C sim/run-sim lint check check-cli bench
+make -C sim/run-sim lint check check-cli bench bench-gemm
+make -C sw/ai check-rtl-debug
+# 已按 sw/ai/README.md 导出训练权重时
+for name in prompt0 prompt1 prompt2; do
+    make -C sw/ai check-rtl CASE="$name" || exit 1
+done
 make -C tb test-all
 make -C tb diff-2d
 ```

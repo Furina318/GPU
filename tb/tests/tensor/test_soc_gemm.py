@@ -54,11 +54,31 @@ async def test_writeback_and_accumulate(dut):
 
 
 @cocotb.test()
+async def test_gemm_ring_wrap(dut):
+    """Retire each line before advancing TAIL, as in joint TinyGPT generation."""
+    await init(dut)
+    count = E.QUEUE_SIZE // 64
+    for index in range(count + 1):
+        addr = E.QUEUE_BASE + (index % count) * 64
+        tail = E.QUEUE_BASE + ((index+1) % count) * 64
+        # On the next lap overwrite the first descriptor with a different op.
+        for i, word in enumerate(gemm(flags=int(index != 0))):
+            await ram_write(dut, addr + 4*i, word)
+        await write(dut, E.MMIO_CMD_TAIL, tail)
+        await write(dut, E.MMIO_DOORBELL, 1)
+        await wait_idle(dut)
+        assert await read(dut, E.MMIO_CMD_HEAD) == tail
+        assert await ram_read(dut, SEM) == index+1
+        assert await ram_read(dut, C) == (index+1)*15
+
+
+@cocotb.test()
 async def test_fault_isolation_and_retry(dut):
     await init(dut)
     # Local RAM covers 16 MiB above DDR_BASE. The next word returns DECERR.
     outside = E.DDR_BASE + 0x01000000
     for desc, error in [(gemm(a=outside), 2), (gemm(b=outside), 2),
+                        (gemm(a=outside-16, flags=2, extra=(6, 32)), 2),
                         (gemm(c=outside), 3), (gemm(extra=(10, 1)), 1),
                         (gemm(extra=(11, 1)), 1), (gemm(extra=(12, 1)), 1)]:
         await submit_commands(dut, desc)

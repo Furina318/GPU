@@ -198,7 +198,7 @@ make gfx2d DEMO_ARGS="--frames 120 --ppm-dir /tmp/out"
 
 ## 8. 测试
 
-`make test` 先运行 `check-config`，再跑 `tests/doc_consistency_check.py` + `tests/isa_ref_check.py` + `tests/stack_model_check.py` + `tests/run_tests.py`(**125 项**, 其中第 ⑪/⑭ 节是 2D/3D 引擎与参考模型的逐像素对拍):
+`make test` 先运行 `check-config`，再跑 `tests/doc_consistency_check.py` + `tests/isa_ref_check.py` + `tests/stack_model_check.py` + `tests/run_tests.py`(**127 项**, 其中第 ⑪/⑭ 节是 2D/3D 引擎与参考模型的逐像素对拍):
 
 - **文档一致性**: `tests/isa_ref_check.py` —— ISA.md §5 的指令表 ↔ 汇编器 ↔ 译码器三方对照 + 位域往返
 - **正例**: clear/gouraud/matmul/abs/anim 结果校验 + 与独立参考模型逐元素比对(abs 是 §7.4 的逐 lane 条件内核,实测 4 次压栈/8 次收敛);
@@ -207,10 +207,10 @@ make gfx2d DEMO_ARGS="--frames 120 --ppm-dir /tmp/out"
   `LAUNCH_REJECT` / CRC 不符 / `SIMT_OVF` 的不可达性论证
 - **运行模式**: `--direct` 与命令流结果一致、调试器脚本、日志文件内容、CP 命令自检
 - **CP 边界**: 命令环回绕时的 `NOP` 填充(§2.1)、尾部仅剩 4 字节时的可诊断报错
-- **CP 边界(独立复核发现的问题逐条回归)**: `GEMM_STATUS` 可读且 INT8 GEMM 算对、`SM*_ERROR` 可写(清错后能重新 LAUNCH)、
+- **CP 边界(独立复核发现的问题逐条回归)**　消费到环末时两种尾指针均正确折回、 `GEMM_STATUS` 可读且 INT8 GEMM 算对、`SM*_ERROR` 可写(清错后能重新 LAUNCH)、
   §4.1 前置条件顺序、`kernel_pc=0x04` 的分发、两个 SM 装不同镜像被拒、`CMD_QUEUE_SIZE=0` 不崩、`PARAMS` 越界不中止、
   `signal_id` 保留区、内核碰 MMIO 报 `MMIO_ACCESS`
-- **CLI 选项矩阵**（含 GEMM 清单、长度、溢出与异步标记测试，共 70 项） `make check-cli` 用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项
+- **CLI 选项矩阵**（含 GEMM 清单、长度、溢出与异步标记测试，共 72 项） `make check-cli` 用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项
   在真实二进制上跑一遍(退出码 + 产物 + 错误文本),与 RTL 前端共用同一份用例;
 - **独立模型**: `tests/stack_model_check.py` 按 ISA §2.3.3 从零实现一遍路径推进规则(不用模拟器的代码),
   把"执行过的 PC 序列"与模拟器 `--trace` 逐条比对 —— 这是防止"参考模型与实现一起错"的那一层

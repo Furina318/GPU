@@ -1,5 +1,5 @@
-// CP 已校验长度、对齐、维度、步长和 flags。此处接收 word2..15，
-// 一次只保留一个 AXI 事务。行列基址用加法递推，唯一的乘法是有符号 8x8。
+// 8×8 外积阵列。CP 已检查 word2..15 的结构，DMA 同时最多一个在途事务。
+// 每个 A/B bank 存一条最多 512 B 的向量。K 分段不改变 INT32 累加顺序。
 module gemm_engine (
     input  wire clk, rst,
     input  wire cmd_valid,
@@ -14,6 +14,7 @@ module gemm_engine (
     output wire m_arvalid,
     input  wire m_arready,
     output wire [31:0] m_araddr,
+    output wire [7:0] m_arlen,
     output wire m_rready,
     input  wire m_rvalid,
     input  wire [31:0] m_rdata,
@@ -31,39 +32,110 @@ module gemm_engine (
     input  wire [1:0] m_bresp
 );
 
-    typedef enum logic [3:0] {
-        IDLE, PAYLOAD, INIT, READ_ADDR, READ_DATA, WRITE, RESPONSE
+    typedef enum logic [4:0] {
+        IDLE, PAYLOAD, INIT, TILE, SEGMENT, LINE, AR, R, PACK_B,
+        ISSUE, DRAIN, C_AR, C_R, WRITE, RESPONSE
     } state_t;
-    typedef enum logic [1:0] {OLD_C, A, B} operand_t;
     state_t state;
-    operand_t operand;
     localparam logic [7:0] BAD_DESC = 1, READ_ERROR = 2, WRITE_ERROR = 3;
 
     logic [3:0] word_idx;
-    logic [15:0] rows, cols, depth, row_idx, col_idx, k_idx;
-    logic [15:0] lda, ldb, ldc;
-    logic [31:0] a_row, b_base, b_col, c_row;
-    logic [31:0] a_ptr, b_ptr, c_ptr, sum;
+    logic [15:0] rows_left, cols, cols_left, depth, k_left, lda, ldb, ldc;
+    logic [31:0] a_tile, b_base, b_tile, c_base, c_tile, a_seg, b_seg;
     logic transposed, accumulate, bad_desc, done, aw_sent, w_sent;
-    logic signed [7:0] a_byte;
+    wire [3:0] tm = rows_left >= 8 ? 4'd8 : rows_left[3:0];
+    wire [3:0] tn = cols_left >= 8 ? 4'd8 : cols_left[3:0];
+    // 行首不齐时预留 1 字，保证包含偏移的每行仍放得下 128 个字。
+    wire aligned = lda[1:0] == 0 && (!transposed || ldb[1:0] == 0);
+    wire [9:0] capacity = aligned ? 10'd512 : 10'd508;
+    wire [9:0] tk = k_left > {6'b0, capacity} ? capacity : k_left[9:0];
+    wire reuse_a = depth <= {6'b0, capacity} && cols_left != cols;
 
-    wire [31:0] next_a_row = a_row + {16'b0, lda};
-    wire [31:0] next_b_col = b_col + (transposed ? {16'b0, ldb} : 32'd1);
+    // 一次读一行。跨 4 KiB 的行拆分成两个 AXI INCR，ARLEN 最大 127。
+    logic load_b, read_failed;
+    logic [31:0] src, rd_addr;
+    logic [9:0] line_idx;
+    logic [7:0] words_left, beats_left;
+    logic [6:0] word_pos;
+    wire pack_normal = load_b && !transposed;
+    wire [9:0] line_size = pack_normal ? {6'b0, tn} : tk;
+    wire [7:0] line_words = 8'((line_size + {8'b0, src[1:0]} + 10'd3) >> 2);
+    wire [10:0] page_words = 11'd1024 - {1'b0, rd_addr[11:2]};
+    wire [7:0] burst = {3'b0, words_left} > page_words ? page_words[7:0] : words_left;
+    wire [31:0] next_src = src + {16'b0, load_b ? ldb : lda};
+    wire rd_fire = state == R && m_rvalid;
+
+    // 默认 B[K,N] 的每一行取最多 8 字节，去掉起始偏移后分发至 8 个 bank。
+    logic [95:0] packed_row;
+    wire [63:0] normal_row = packed_row[{2'b0, src[1:0], 3'b0} +: 64];
+    always_ff @(posedge clk) begin
+        if (rd_fire && pack_normal)
+            packed_row[{word_pos[1:0], 5'b0} +: 32] <= m_rdata;
+    end
+
+    // 同步读存储。先取字，下一拍选择 INT8，64 个 PE 各持有一个输出。
+    logic [8:0] k_issue;
+    wire [7:0] a_lane [0:7], b_lane [0:7];
+    for (genvar i = 0; i < 8; i++) begin : banks
+        logic [31:0] a_mem [0:127], b_mem [0:127];
+        logic [1:0] a_offset, b_offset, a_sel, b_sel;
+        logic [31:0] a_word, b_word;
+        wire [8:0] ai = k_issue + {7'b0, a_offset};
+        wire [8:0] bi = k_issue + {7'b0, b_offset};
+        always_ff @(posedge clk) begin
+            if (rd_fire && line_idx == i && !load_b) begin
+                a_mem[word_pos] <= m_rdata;
+                a_offset <= src[1:0];
+            end
+            if (rd_fire && line_idx == i && load_b && transposed) begin
+                b_mem[word_pos] <= m_rdata;
+                b_offset <= src[1:0];
+            end else if (state == PACK_B) begin
+                b_mem[line_idx[8:2]][{line_idx[1:0], 3'b0} +: 8] <= normal_row[i*8 +: 8];
+                b_offset <= 0;
+            end
+            if (state == ISSUE) begin
+                a_word <= a_mem[ai[8:2]];
+                b_word <= b_mem[bi[8:2]];
+                a_sel <= ai[1:0];
+                b_sel <= bi[1:0];
+            end
+        end
+        assign a_lane[i] = a_word[{a_sel, 3'b0} +: 8];
+        assign b_lane[i] = b_word[{b_sel, 3'b0} +: 8];
+    end
+
+    logic mac_valid;
+    logic [31:0] sums [0:63];
+    always_ff @(posedge clk) mac_valid <= !rst && state == ISSUE;
+    for (genvar i = 0; i < 8; i++) begin : pe_row
+        for (genvar j = 0; j < 8; j++) begin : pe_col
+            wire signed [15:0] prod = $signed(a_lane[i]) * $signed(b_lane[j]);
+            always_ff @(posedge clk) begin
+                if (state == TILE) sums[i*8+j] <= 0;
+                else if (mac_valid && i < tm && j < tn)
+                    sums[i*8+j] <= sums[i*8+j] + {{16{prod[15]}}, prod};
+            end
+        end
+    end
+
+    logic [2:0] wi, wj;
+    logic [31:0] c_row, c_ptr, old_c;
     wire [31:0] next_c_row = c_row + {14'b0, ldc, 2'b0};
-    wire [31:0] rd_ptr = (operand == A) ? a_ptr : (operand == B) ? b_ptr : c_ptr;
-    wire signed [7:0] lane = m_rdata[{rd_ptr[1:0], 3'b0} +: 8];
-    wire signed [15:0] product = a_byte * lane;
-
-    assign cmd_ready = (state == IDLE) || (state == PAYLOAD);
+    wire [31:0] next_c_tile = c_base + {11'b0, ldc, 5'b0};
+    wire last_n = cols_left <= 8;
+    wire last_m = rows_left <= 8;
+    wire last_k = k_left == {6'b0, tk};
+    assign cmd_ready = state == IDLE || state == PAYLOAD;
     assign status = {|error, done, state != IDLE};
-    assign m_arvalid = state == READ_ADDR;
-    assign m_araddr = {rd_ptr[31:2], 2'b0};
-    assign m_rready = state == READ_DATA;
-    // 地址和数据可分别反压，已握手的通道不可重复发送。
-    assign m_awvalid = (state == WRITE) && !aw_sent;
+    assign m_arvalid = state == AR || state == C_AR;
+    assign m_araddr = state == C_AR ? c_ptr : rd_addr;
+    assign m_arlen = state == C_AR ? 0 : burst - 8'd1;
+    assign m_rready = state == R || state == C_R;
+    assign m_awvalid = state == WRITE && !aw_sent;
     assign m_awaddr = c_ptr;
-    assign m_wvalid = (state == WRITE) && !w_sent;
-    assign m_wdata = sum;
+    assign m_wvalid = state == WRITE && !w_sent;
+    assign m_wdata = sums[{wi,wj}] + old_c;
     assign m_bready = state == RESPONSE;
 
     always_ff @(posedge clk) begin
@@ -85,15 +157,14 @@ module gemm_engine (
                 end
                 PAYLOAD: if (cmd_wvalid) begin
                     case (word_idx)
-                        2: a_row <= cmd_wdata;
+                        2: a_tile <= cmd_wdata;
                         3: b_base <= cmd_wdata;
-                        4: c_row <= cmd_wdata;
-                        5: {cols, rows} <= cmd_wdata;
+                        4: c_base <= cmd_wdata;
+                        5: {cols, rows_left} <= cmd_wdata;
                         6: depth <= cmd_wdata[15:0];
                         7: {ldb, lda} <= cmd_wdata;
                         8: ldc <= cmd_wdata[15:0];
                         9: {transposed, accumulate} <= cmd_wdata[9:8];
-                        // v1 只接收对称量化，未实现的零点/比例/移位不能静默忽略。
                         default: if (cmd_wdata != 0) bad_desc <= 1;
                     endcase
                     word_idx <= word_idx + 1'b1;
@@ -102,55 +173,99 @@ module gemm_engine (
                         error <= BAD_DESC;
                     end else if (cmd_wlast) state <= INIT;
                 end
-                INIT: begin
-                    if (bad_desc) begin
-                        error <= BAD_DESC;
+                INIT: if (bad_desc) begin
+                    error <= BAD_DESC;
+                    state <= IDLE;
+                end else begin
+                    if (lda == 0) lda <= depth;
+                    if (ldb == 0) ldb <= transposed ? depth : cols;
+                    if (ldc == 0) ldc <= cols;
+                    cols_left <= cols;
+                    b_tile <= b_base;
+                    c_tile <= c_base;
+                    state <= TILE;
+                end
+                TILE: begin
+                    k_left <= depth;
+                    a_seg <= a_tile;
+                    b_seg <= b_tile;
+                    state <= SEGMENT;
+                end
+                SEGMENT: begin
+                    load_b <= reuse_a;
+                    src <= reuse_a ? b_seg : a_seg;
+                    line_idx <= 0;
+                    k_issue <= 0;
+                    state <= LINE;
+                end
+                LINE: begin
+                    rd_addr <= {src[31:2], 2'b0};
+                    words_left <= line_words;
+                    word_pos <= 0;
+                    read_failed <= 0;
+                    state <= AR;
+                end
+                AR: if (m_arready) begin
+                    beats_left <= burst;
+                    state <= R;
+                end
+                R: if (m_rvalid) begin
+                    rd_addr <= rd_addr + 4;
+                    word_pos <= word_pos + 1'b1;
+                    words_left <= words_left - 1'b1;
+                    beats_left <= beats_left - 1'b1;
+                    // 非末拍错误也要继续接收，释放仲裁器持有的读通道。
+                    if (m_rresp != 0) read_failed <= 1;
+                    if (m_rlast != (beats_left == 1) ||
+                        (m_rlast && (read_failed || m_rresp != 0))) begin
+                        error <= READ_ERROR;
                         state <= IDLE;
-                    end else begin
-                        if (lda == 0) lda <= depth;
-                        if (ldb == 0) ldb <= transposed ? depth : cols;
-                        if (ldc == 0) ldc <= cols;
-                        a_ptr <= a_row;
-                        b_col <= b_base;
-                        b_ptr <= b_base;
-                        c_ptr <= c_row;
-                        row_idx <= 0;
-                        col_idx <= 0;
-                        k_idx <= 0;
-                        sum <= 0;
-                        operand <= accumulate ? OLD_C : A;
-                        state <= READ_ADDR;
+                    end else if (m_rlast) begin
+                        if (words_left != 1) state <= AR;
+                        else if (pack_normal) state <= PACK_B;
+                        else if (line_idx + 10'd1 < {6'b0, load_b ? tn : tm}) begin
+                            src <= next_src;
+                            line_idx <= line_idx + 1'b1;
+                            state <= LINE;
+                        end else if (!load_b) begin
+                            load_b <= 1;
+                            line_idx <= 0;
+                            src <= b_seg;
+                            state <= LINE;
+                        end else state <= ISSUE;
                     end
                 end
-                READ_ADDR: if (m_arready) state <= READ_DATA;
-                READ_DATA: if (m_rvalid) begin
+                PACK_B: begin
+                    src <= next_src;
+                    line_idx <= line_idx + 1'b1;
+                    state <= line_idx + 10'd1 == tk ? ISSUE : LINE;
+                end
+                ISSUE: begin
+                    k_issue <= k_issue + 1'b1;
+                    if ({1'b0, k_issue} + 10'd1 == tk) state <= DRAIN;
+                end
+                DRAIN: if (!last_k) begin
+                    k_left <= k_left - {6'b0, tk};
+                    a_seg <= a_seg + {22'b0, tk};
+                    b_seg <= transposed ? b_seg + {22'b0, tk} : src;
+                    state <= SEGMENT;
+                end else begin
+                    c_ptr <= c_tile;
+                    c_row <= c_tile;
+                    wi <= 0;
+                    wj <= 0;
+                    old_c <= 0;
+                    state <= accumulate ? C_AR : WRITE;
+                end
+                C_AR: if (m_arready) state <= C_R;
+                C_R: if (m_rvalid) begin
                     if (m_rresp != 0 || !m_rlast) begin
                         error <= READ_ERROR;
                         state <= IDLE;
-                    end else case (operand)
-                        OLD_C: begin
-                            sum <= m_rdata;
-                            operand <= A;
-                            state <= READ_ADDR;
-                        end
-                        A: begin
-                            a_byte <= lane;
-                            operand <= B;
-                            state <= READ_ADDR;
-                        end
-                        B: begin
-                            sum <= sum + {{16{product[15]}}, product};
-                            if (k_idx + 16'd1 == depth) state <= WRITE;
-                            else begin
-                                k_idx <= k_idx + 1'b1;
-                                a_ptr <= a_ptr + 1'b1;
-                                b_ptr <= b_ptr + (transposed ? 32'd1 : {16'b0, ldb});
-                                operand <= A;
-                                state <= READ_ADDR;
-                            end
-                        end
-                        default: state <= IDLE;
-                    endcase
+                    end else begin
+                        old_c <= m_rdata;
+                        state <= WRITE;
+                    end
                 end
                 WRITE: begin
                     if (m_awready) aw_sent <= 1;
@@ -164,30 +279,32 @@ module gemm_engine (
                     if (m_bresp != 0) begin
                         error <= WRITE_ERROR;
                         state <= IDLE;
-                    end else if (col_idx + 16'd1 == cols && row_idx + 16'd1 == rows) begin
+                    end else if ({1'b0, wj} + 4'd1 < tn) begin
+                        wj <= wj + 1'b1;
+                        c_ptr <= c_ptr + 4;
+                        state <= accumulate ? C_AR : WRITE;
+                    end else if ({1'b0, wi} + 4'd1 < tm) begin
+                        wi <= wi + 1'b1;
+                        wj <= 0;
+                        c_row <= next_c_row;
+                        c_ptr <= next_c_row;
+                        state <= accumulate ? C_AR : WRITE;
+                    end else if (!last_n) begin
+                        cols_left <= cols_left - 8;
+                        c_tile <= c_tile + 32;
+                        b_tile <= b_tile + (transposed ? {13'b0, ldb, 3'b0} : 32'd8);
+                        state <= TILE;
+                    end else if (!last_m) begin
+                        rows_left <= rows_left - 8;
+                        cols_left <= cols;
+                        a_tile <= a_tile + {13'b0, lda, 3'b0};
+                        b_tile <= b_base;
+                        c_base <= next_c_tile;
+                        c_tile <= next_c_tile;
+                        state <= TILE;
+                    end else begin
                         done <= 1;
                         state <= IDLE;
-                    end else begin
-                        k_idx <= 0;
-                        sum <= 0;
-                        operand <= accumulate ? OLD_C : A;
-                        state <= READ_ADDR;
-                        if (col_idx + 16'd1 == cols) begin
-                            row_idx <= row_idx + 1'b1;
-                            col_idx <= 0;
-                            a_row <= next_a_row;
-                            a_ptr <= next_a_row;
-                            b_col <= b_base;
-                            b_ptr <= b_base;
-                            c_row <= next_c_row;
-                            c_ptr <= next_c_row;
-                        end else begin
-                            col_idx <= col_idx + 1'b1;
-                            a_ptr <= a_row;
-                            b_col <= next_b_col;
-                            b_ptr <= next_b_col;
-                            c_ptr <= c_ptr + 32'd4;
-                        end
                     end
                 end
                 default: state <= IDLE;

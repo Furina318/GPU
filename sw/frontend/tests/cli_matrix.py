@@ -154,6 +154,8 @@ def cases(backend):
     # ---- 清单 ----
     add("manifest", ["--manifest", MANIFEST], out="通过")
     add("manifest-gemm", ["--manifest", "{work}/gemm.kmeta"], out="通过")
+    add("manifest-gemm-split", ["--manifest", "{work}/gemm-split.kmeta"], out="通过")
+    add("manifest-gemm-wrap", ["--manifest", "{work}/gemm-wrap.kmeta"], out="通过")
     add("manifest-gemm-short", ["--manifest", "{work}/gemm-short.kmeta"], rc=1, err="14")
     add("manifest-gemm-overflow", ["--manifest", "{work}/gemm-overflow.kmeta"], rc=1, err="0x100000000")
     add("manifest-gemm-async", ["--manifest", "{work}/gemm-async.kmeta"], rc=1, err="async")
@@ -166,6 +168,8 @@ def cases(backend):
     add("manifest-clear-matmul", ["--manifest", "{work}/clear-matmul.kmeta"], out="通过")
 
     if is_rtl:
+        add("tinygpt-missing", ["--tinygpt", "{work}/no-model"], rc=1, err="request.txt")
+        add("tinygpt-conflict", ["--tinygpt", "{work}", "--image", "clear"], rc=1, err="--tinygpt")
         add("fps-view", ["--image", "clear", "--view", "--frames", "1", "--fps", "0"])
         add("ppm-dir", ["--image", "clear", "--frames", "2", "--ppm-dir", "{work}/ppm"],
             check=lambda c, p: len(list((c.work / "ppm").glob("frame_*.ppm"))) == 2)
@@ -268,6 +272,24 @@ def build_special(ctx, C):
     desc = (work / "gemm.kmeta").read_text()
     (work / "gemm-overflow.kmeta").write_text(desc.replace("cmd gemm 0x80000000", "cmd gemm 0x100000000"))
     (work / "gemm-async.kmeta").write_text(desc.replace("cmd gemm ", "cmd gemm async "))
+
+    # 两条 K=16 命令共用整行量化值和跨度，首块覆盖，次块累加。
+    a_rows = [list(range(-16, 16)), [127, -128]*16]
+    b_rows = [[2]*16 + [-1]*16, list(range(32)), [-4, 3]*16]
+    (work / "split-a.bin").write_bytes(struct.pack("<64b", *sum(a_rows, [])))
+    (work / "split-b.bin").write_bytes(struct.pack("<96b", *sum(b_rows, [])))
+    dots = [sum(x*y for x, y in zip(a, b)) for a in a_rows for b in b_rows]
+    (work / "split-c.bin").write_bytes(struct.pack("<6i", *dots))
+    (work / "gemm-split.kmeta").write_text(
+        "schema 1\nname split_k\nmem 0x80000000 file=split-a.bin\nmem 0x80000040 file=split-b.bin\n"
+        "cmd gemm 0x80000000 0x80000040 0x800000a0 0x30002 16 0x200020 0 0x200 0 0 0 0 0 0\n"
+        "cmd gemm 0x80000010 0x80000050 0x800000a0 0x30002 16 0x200020 0 0x300 0 0 0 0 0 0\n"
+        "check 0x800000a0 words=6 file=split-c.bin\n")
+    (work / "old-c.bin").write_bytes(struct.pack("<2i", 2**31-1, -127))
+    (work / "wrap-c.bin").write_bytes(struct.pack("<2I", 2**31+138, 0xffffffff))
+    (work / "gemm-wrap.kmeta").write_text(
+        desc.replace("cmd gemm ", "mem 0x80000020 file=old-c.bin\ncmd gemm ")
+            .replace(" 0x200 ", " 0x300 ").replace("file=gemm-c.bin", "file=wrap-c.bin"))
 
     # 两个镜像共用上传地址。先用 clear 写出全 1.0 的 B，再用 matmul 算前 8 行。
     # K 块按 24、16、8、0 累加时先抵消大数，结果是 0.25。升序则会舍入为 0。

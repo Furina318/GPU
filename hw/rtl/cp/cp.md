@@ -166,6 +166,8 @@
 queue_base + queue_size` 时发生，即**恰好等于末尾才允许回绕**：驱动要用 NOP 把
 队列末尾填平，不能指望 CP 自动折返。
 
+判断本条是否为最后一条时，`is_last_cmd` 同时比较 `next_head_raw == tail` 和 `next_head == tail`。若刚好填到末尾，驱动可以把 TAIL 折回基址，线性批次也可以直接发布 `base + size`。后一种情况下 CP 在推进 HEAD 的同一拍把 TAIL 写回基址。若驱动已发布下一圈的命令，TAIL 指向基址以后的有效边界，CP 继续执行到该边界。
+
 ### 2.5 HEAD 什么时候动
 
 正常取指时，`head_we = (cp_state == ST_UPD_FIN) & (sig_rd_sent | ~sig_ok_q)`。同步命令需要写信号量时，先完成一次读改写，再推进 HEAD。异步命令把信号量更新留到完成事件，HEAD 可提前推进。队列空时仍可能有工作在执行。
@@ -737,8 +739,8 @@ eng_ready  ▔▔▔▔▔╲▔▔╲▔▔╲▔▔╲▔▔               CP 
 
 1. **行缓冲必须按地址匹配，异步 2D 可保留。** 有人觉得"跨命令复用会更省"，那是错的：host 可以
    搬回 `HEAD` 重写已消费区域，缓存会读到旧字节。
-2. **`next_head_raw`（未回绕值）同时用于三个判断。** 改成用回绕后的 `next_head`
-   去比 `tail` 会把"命令正好结束在环末尾"判错。
+2. **跨界检查用线性地址，队尾判断兼顾回卷。** 仅比较未回卷地址会在 TAIL 已回到基址时重读旧命令。
+   只比较回卷地址则会漏掉线性批次的末地址。详见 §2.4。
 3. **`ST_MEM` 里 `mop` / `op_is_rd` 用的是本拍旧值。** 因为 `mop <= OP_NONE`
    是非阻塞赋值。往这个块里加逻辑时不要以为 `mop` 已经变了。
 4. **空队列敲门会被消费掉。** `doorbell_pend` 是电平位而不是计数器：host 在 CP
@@ -776,7 +778,7 @@ eng_ready  ▔▔▔▔▔╲▔▔╲▔▔╲▔▔╲▔▔               CP 
 
 ## 16. 验证
 
-### 16.1 用例清单（`tb/tests/cp/test_cp.py`，26 个）
+### 16.1 用例清单（`tb/tests/cp/test_cp.py`，27 个）
 
 | 用例 | 覆盖 |
 |------|------|
@@ -785,6 +787,7 @@ eng_ready  ▔▔▔▔▔╲▔▔╲▔▔╲▔▔╲▔▔               CP 
 | `test_signal_wait_readreg_irq_fence` | SIGNAL / WAIT / READ_REG / IRQ / FENCE |
 | `test_params_writes_constant_region` | PARAMS 落常量区、长参数（>16 字） |
 | `test_queue_boundary_errors` | 长度 <2、跨环末尾、越过 TAIL |
+| `test_tail_wrap_at_last_line` | 末行 NOP 之后，TAIL 分别在环首、环末地址和下一圈的已发布区末端 |
 | `test_queue_cfg_rules` | `QUEUE_BASE/SIZE` 的值与时机两道门 |
 | `test_wait_timeout_and_wait_id` | WAIT 超时、`wait_id` 放行 |
 | `test_load_kernel_and_launch` | 装镜像 → 分发 → 完成 |
@@ -815,7 +818,7 @@ eng_ready  ▔▔▔▔▔╲▔▔╲▔▔╲▔▔╲▔▔               CP 
 # 1) 静态检查(整颗 SoC, -Wall)
 make -C sim/run-sim lint
 
-# 2) CP 的 cocotb 用例(26 个)
+# 2) CP 的 cocotb 用例(27 个)
 make -C tb dut DUT=cp                 # 或 make -C tb test 跑默认 DUT
 make -C tb dut DUT=cp TEST=test_gemm_and_2d_dispatch   # 只跑名字匹配的用例
 make -C tb waves DUT=cp               # 带波形

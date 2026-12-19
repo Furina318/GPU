@@ -1,6 +1,6 @@
 # 测试目录
 
-以 [DUT 注册表](../harness/duts.py) 的 `essential` 为准。`make -C tb list` 显示所有配置，`make -C tb test` 选择默认集，`make -C tb test-all` 覆盖全部配置。默认集有 14 个 DUT、181 项测试，全量有 34 个 DUT、292 项测试。
+以 [DUT 注册表](../harness/duts.py) 的 `essential` 为准。`make -C tb list` 显示所有配置，`make -C tb test` 选择默认集，`make -C tb test-all` 覆盖全部配置。默认集有 14 个 DUT、182 项测试，全量有 34 个 DUT、294 项测试。
 
 | 目录 | 默认 DUT | 全量额外覆盖 |
 |---|---|---|
@@ -32,4 +32,4 @@ make -C tb dut DUT=soc_2d TEST=test_2d_error_clear_isolation
 
 按主要验证对象放置。核心回归覆盖从 4 个 warp 缩减到 1 个 warp 的连续启动。图形改动补跑 `make -C tb diff-2d`。性能断言优先检查增量或上界，复现实验用的绝对周期与配置一并保存。
 
-保留 [CP 命令分派](cp/test_cp.py) 和 [关闭 GEMM 的 SoC](gfx2d/test_soc_2d.py) 两条路径。[独立 GEMM](tensor/test_gemm.py) 验证随机反压、两种 B 布局、跨距和累加。[集成配置](tensor/test_soc_gemm.py) 检查写回、清错、复位和 SM 可见性。新增 DUT 的注册方法见 [测试指南](../README.md#adding-a-dut)。
+保留 [CP 命令分派](cp/test_cp.py) 和 [关闭 GEMM 的 SoC](gfx2d/test_soc_2d.py) 两条路径。[独立 GEMM](tensor/test_gemm.py) 验证随机反压、两种 B 布局、非整块、K 分段、跨 4 KiB、跨距和累加。[集成配置](tensor/test_soc_gemm.py) 检查写回、清错、复位、连续 65 次提交回卷和 SM 可见性。`make -C sim/run-sim bench-gemm` 另测 45 组形状。`make -C sw/ai check-rtl-debug` 以固定权重测试 SoC 联合生成。新增 DUT 的注册方法见 [测试指南](../README.md#adding-a-dut)。

@@ -4,7 +4,8 @@ VERILATOR := verilator
 CXX       ?= g++
 CXXFLAGS  ?= -O3 -std=c++17
 DEFS      :=
-VERILATOR_FLAGS := -O3 -Wno-fatal --threads 2 --build-jobs 4 --x-assign fast --x-initial fast
+THREADS ?= 2
+VERILATOR_FLAGS := -O3 -Wno-fatal --threads $(THREADS) --build-jobs 4 --x-assign fast --x-initial fast
 
 # 波形支持: TRACE=fst(默认, --fst 可用) / TRACE=vcd(用 --vcd) / TRACE=off(不编)
 TRACE ?= fst
@@ -88,7 +89,7 @@ all: $(BIN)
 
 include $(ROOT)/sw/gpu_config.mk
 
-$(BIN): $(GPU_HEADER) $(GPU_DEFINES) rtl/gpu_system.sv tb_main.cpp perf_monitor.h perf.vlt $(SRCS) $(wildcard $(ROOT)/sw/frontend/*.h) \
+$(BIN): $(GPU_HEADER) $(GPU_DEFINES) rtl/gpu_system.sv tb_main.cpp $(ROOT)/sw/ai/tinygpt.cpp $(wildcard $(ROOT)/sw/ai/*.hpp) $(wildcard *.hpp) perf_monitor.h perf.vlt $(SRCS) $(wildcard $(ROOT)/sw/frontend/*.h) \
         $(wildcard $(ROOT)/sw/kernels/*.h) $(wildcard $(ROOT)/sw/verify/*.h) \
         $(wildcard $(ROOT)/sw/driver/*.h) $(wildcard $(ROOT)/sw/api/*.h) \
         $(wildcard $(ROOT)/sw/demo/*.h)
@@ -96,7 +97,7 @@ $(BIN): $(GPU_HEADER) $(GPU_DEFINES) rtl/gpu_system.sv tb_main.cpp perf_monitor.
 	$(VERILATOR) --cc --exe --build $(VERILATOR_FLAGS) \
 	    --top-module gpu_system $(RTL_INC) \
 	    --Mdir $(OBJ_DIR) -o $(abspath $(BIN)) \
-	    perf.vlt $(SRCS) tb_main.cpp \
+	    perf.vlt $(SRCS) tb_main.cpp $(ROOT)/sw/ai/tinygpt.cpp \
 	    -CFLAGS "$(CXXFLAGS) $(DEFS) -I$(ROOT)/sw" -LDFLAGS "$(LDFLAGS)"
 
 lint: $(GPU_HEADER)
@@ -170,6 +171,17 @@ check-cli: $(BIN) images
 
 bench: $(BIN) images
 	@python3 bench.py $(if $(BASELINE),--baseline "$(BASELINE)")
+
+.PHONY: bench-gemm
+bench-gemm: $(BUILD)/gemm_obj/Vgemm_engine
+	$< > $(BUILD)/gemm-sweep.csv.tmp
+	mv $(BUILD)/gemm-sweep.csv.tmp $(BUILD)/gemm-sweep.csv
+	@echo "GEMM sweep: $(BUILD)/gemm-sweep.csv"
+
+$(BUILD)/gemm_obj/Vgemm_engine: $(ROOT)/hw/rtl/tensor/gemm_engine.sv $(ROOT)/tb/tests/tensor/bench_gemm.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build --top-module gemm_engine --Mdir $(BUILD)/gemm_obj \
+	    --build-jobs 2 -Wall -CFLAGS "-O3 -std=c++17" $^
 
 clean:
 	rm -rf $(BUILD)

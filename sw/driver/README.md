@@ -148,7 +148,7 @@ wait_sem(sem_addr, value) · flush_and_wait(max_cycles) · dump(FILE*) · error(
 
 `gpu::cmd::gemm(desc, sig, wait)` 接受 16 个字。构造器保留 word0 的命令标志，写入长度和 opcode，并用 sig、wait 覆盖 word1。矩阵标志位在 word9，不能填到命令标志里。对 `A[M,K] × W[N,K]ᵀ`，word5 为 `(N << 16) | M`，word6 低半字为 K，word9 为 `0x200`。A、B、C 基址按 16 B 对齐。跨距用元素数表示。
 
-首次联调可复现 [C++ 单 MAC](../../docs/TINYGPT.md#11-先跑一笔标量-gemm)。仿真 SoC 默认启用 [INT8 单 MAC](../../hw/rtl/tensor/README.md)。272 条描述符单独就需 17,408 B，超过默认 4 KiB 环。应按依赖分批发布并回收空间，不能把整个请求一次塞入队列。
+首次联调可复现 [C++ 标量 GEMM](../../docs/TINYGPT.md#11-先跑一笔标量-gemm)。仿真 SoC 默认启用 [8×8 INT8 阵列](../../hw/rtl/tensor/README.md)。272 条描述符单独就需 17,408 B，超过默认 4 KiB 环。[联合推理](../../sim/run-sim/rtl_tinygpt.hpp)每次提交一条，等 CP 退休后读取结果。第 64 条恰好结束在环末，Ring 将 TAIL 写回基址，CP 退休时 HEAD 跟随折回。每个请求自然回卷 4 次，无需手动重置指针。
 
 ## 4. 怎么扩展
 

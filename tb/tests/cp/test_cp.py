@@ -149,6 +149,29 @@ async def test_signal_wait_readreg_irq_fence(dut):
 
 
 @cocotb.test()
+async def test_tail_wrap_at_last_line(dut):
+    """第 64 个描述符恰好填到环尾。折回环首时只处理已发布的命令。"""
+    tb = CpTb(dut)
+    await tb.bring_up()
+    base = E.QUEUE_BASE
+    last = base + E.QUEUE_SIZE - 64
+    sem = E.SEM_BASE + 5*4
+    # 首行放一条带可见副作用的旧命令。只发布最后一行时不可重放它。
+    for i, word in enumerate(E.make_cmd(E.CMD_SIGNAL, [sem, 0x55])):
+        tb.mem.poke(base + 4*i, word)
+    for i, word in enumerate(E.make_cmd(E.CMD_NOP, [], length=16)):
+        tb.mem.poke(last + 4*i, word)
+    for tail in (base, base + E.QUEUE_SIZE, base + 16):
+        tb.mem.poke(sem, 0)
+        await E.axil_write(dut, E.MMIO_CMD_HEAD, last)
+        await E.axil_write(dut, E.MMIO_CMD_TAIL, tail)
+        await tb.q.run()
+        assert await E.axil_read(dut, E.MMIO_CP_ERROR) == E.CPERR_NONE
+        assert await E.axil_read(dut, E.MMIO_CMD_HEAD) == (base+16 if tail == base+16 else base)
+        assert tb.mem.peek(sem) == (0x55 if tail == base+16 else 0)
+
+
+@cocotb.test()
 async def test_rewind_republish_reads_new_bytes(dut):
     """`CMD_HEAD` 搬回环首重放同一段区域时,CP 必须读到**新**字节而不是缓存里的旧命令。
 

@@ -270,6 +270,19 @@ def main():
     rc, out = run([clear_bin, "--cp-script", sc, "--no-check"])
     check("CMD_QUEUE_SIZE=0: CMD_ERROR 且不崩溃(原实现 SIGFPE)", rc == 1 and "CMD_ERROR" in out, out[-300:])
 
+    # A linear batch may publish the end address. Ring publishes the wrapped
+    # base instead. In both cases the invalid old header at base must stay idle.
+    for tail in (0x01000000, 0x01001000):
+        sc = script("wrap.cp", [
+            "mem 0x01000000 0 0",
+            "mem 0x01000fc0 0x00100000 0xffffffff",  # 16-word NOP
+            "mmio 0x08 0x01000fc0", f"mmio 0x0c {tail}", "doorbell",
+            "read_reg 0x08 0x10004000", "doorbell",
+        ])
+        rc, out = run([clear_bin, "--cp-script", sc, "--no-check", "--dump", "0x10004000,1," + dum2])
+        check(f"CMD_TAIL={tail:#x} 环末退休，下条命令从基址执行",
+              rc == 0 and int(open(dum2).read().split()[1], 16) == 0x01000000, out[-300:])
+
     # [A8] PARAMS 越出 4KB 常量区 ⇒ CMD_ERROR, 不能断言中止
     sc = script("params.cp", ["params 4080 1 2 3 4 5 6 7 8"])
     rc, out = run([clear_bin, "--cp-script", sc, "--no-check"])

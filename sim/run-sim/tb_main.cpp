@@ -10,6 +10,7 @@
 #include "Vgpu_system.h"
 #include "verilated.h"
 #include "perf_monitor.h"
+#include "rtl_tinygpt.hpp"
 
 #include "driver/cmd_builder.h"   
 #include "driver/cp_port.h"        
@@ -531,7 +532,7 @@ struct RtlManifestBackend final : fe::Backend {
     }
     bool submit_gemm(const gpu::cmd::Cmd& cmd, std::string* err) override {
         if (!reserve_lines(1, err)) return false;
-        // 单 MAC 的 16 行 QKV 超过 CP 默认超时，使用清单的等待预算。
+        // 大矩阵可超过 CP 默认超时，使用清单的等待预算。
         if (budget > gpu::cfg::CP_TIMEOUT_CYCLES)
             port.mmio_write(gpu::cfg::MMIO_TIMEOUT_CYCLES, budget > UINT32_MAX ? UINT32_MAX : uint32_t(budget));
         if (!gpu.push(cmd)) { *err = gpu.error(); return false; }
@@ -620,6 +621,10 @@ static int simulate(int argc, char** argv)
     manifest      = p.get("manifest");
     scene         = p.get("scene");
     json_out      = p.get("json");
+    const auto model_dir = p.get("tinygpt");
+    if (p.has("tinygpt") && (model_dir.empty() || image_given || kernel_given ||
+        p.has("manifest") || p.has("scene") || p.has("no-check") || p.has("update-golden")))
+        return bad("--tinygpt 需要独立模型目录，且始终检查每个 INT32 结果");
     if (!scene.empty()) {
         if (scene != "gfx2d") return bad("未知场景: " + scene + " (目前只有: gfx2d)");
         if (image_given || kernel_given) return bad("--scene 不能和 --image/--kernel 同时用");
@@ -677,7 +682,7 @@ static int simulate(int argc, char** argv)
     const uint32_t lanes = warps * LANES_PER_WARP;      // 本配置总共多少 lane
 
     // 镜像与内核两边互相推断(清单模式不需要镜像, 跳过)
-    if (manifest.empty()) {
+    if (manifest.empty() && model_dir.empty()) {
         if (kernel.empty()) kernel = fe::base_name(image);
         if (!image_given && kernel_given && kernel != "none") image = kernel;
         if (fe::base_name(image) != kernel && kernel != "none") {
@@ -723,6 +728,11 @@ static int simulate(int argc, char** argv)
         if (!p.has("no-perf"))
             monitor = std::make_unique<perf::Monitor>(*top, p.get("perf-log"), kind, name, quiet);
     };
+
+    if (!model_dir.empty()) {
+        start_perf("tinygpt", std::filesystem::path(model_dir).filename().string());
+        return rtl_ai::generate(model_dir, g_port, cyc, max_cycles, monitor.get());
+    }
 
     // ---- 清单模式: 与 sim/simulator 跑同一份 .kmeta ----
     if (!manifest.empty()) {

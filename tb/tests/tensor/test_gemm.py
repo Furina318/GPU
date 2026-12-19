@@ -1,4 +1,4 @@
-"""One-MAC engine with byte-addressable RAM and independently stalled AXI channels."""
+"""8x8 GEMM with byte-addressable RAM and independently stalled AXI channels."""
 import random
 import struct
 
@@ -19,12 +19,17 @@ async def test_layout_stride_and_stalls(dut):
     await FallingEdge(dut.clk)
     await FallingEdge(dut.clk)
     dut.rst.value = 0
-    a, b, c = 0x100, 0x200, 0x300
-    m, n, k = 3, 5, 7
-    for flags in range(4):
+    # Row zero crosses a 4 KiB boundary for long K. Odd strides exercise
+    # all lane offsets and both layout variants, across tile boundaries.
+    a, b, c = 0xff0, 0x3ff0, 0xa000
+    cases = [(3, 5, 7, f, 2) for f in range(4)] + [
+        (9, 11, 13, 0, 2), (11, 9, 17, 3, 2), (8, 16, 32, 2, 0),
+        (2, 3, 513, 1, 2), (2, 9, 517, 3, 3), (1, 1, 4096, 2, 0),
+    ]
+    for m, n, k, flags, padding in cases:
         transpose = bool(flags & 2)
-        lda, ldb, ldc = 9, (11 if transpose else 7), 6
-        memory = bytearray([0xa5]*1024)
+        lda, ldb, ldc = k+padding, (k if transpose else n)+padding, n+1
+        memory = bytearray([0xa5]*0xb000)
         x = [[rng.randint(-128, 127) for _ in range(k)] for _ in range(m)]
         w = [[rng.randint(-128, 127) for _ in range(k)] for _ in range(n)]
         x[0][0] = w[0][0] = -128
@@ -62,12 +67,14 @@ async def test_layout_stride_and_stalls(dut):
         rd = aw = data = None
         writes = b_delay = 0
         stalled = {}
-        for _ in range(8000):
+        reads = beats = 0
+        for _ in range(80000):
             assert int(dut.status.value) == 1 and not dut.cmd_ready.value
             for signal in ("m_arready", "m_awready", "m_wready"):
                 getattr(dut, signal).value = rng.randrange(2)
             dut.m_rvalid.value = int(rd is not None and rng.randrange(2))
             if rd is not None:
+                dut.m_rlast.value = int(beats == 1)
                 dut.m_rdata.value = struct.unpack_from("<I", memory, rd)[0]
             responding = aw is not None and data is not None
             dut.m_bvalid.value = int(responding and b_delay == 0)
@@ -78,6 +85,8 @@ async def test_layout_stride_and_stalls(dut):
                 valid = int(getattr(dut, f"m_{ch}valid").value)
                 ready = int(getattr(dut, f"m_{ch}ready").value)
                 value = int(getattr(dut, f"m_{payload_name}").value)
+                if ch == "ar":
+                    value = (value, int(dut.m_arlen.value))
                 if ch in stalled:
                     assert valid and stalled[ch] == value
                 if valid and not ready:
@@ -85,8 +94,11 @@ async def test_layout_stride_and_stalls(dut):
                 elif valid:
                     stalled.pop(ch, None)
                     if ch == "ar":
-                        assert rd is None and value % 4 == 0
-                        rd = value
+                        assert rd is None
+                        rd, length = value
+                        beats = length + 1
+                        assert rd % 4 == 0 and (rd % 4096) + 4*beats <= 4096
+                        reads += beats
                     elif ch == "aw":
                         assert aw is None and value % 4 == 0
                         aw = value
@@ -94,7 +106,8 @@ async def test_layout_stride_and_stalls(dut):
                         assert data is None
                         data = value
             if dut.m_rvalid.value and dut.m_rready.value:
-                rd = None
+                beats -= 1
+                rd = rd + 4 if beats else None
             if not responding and aw is not None and data is not None:
                 b_delay = 23 if writes == m*n-1 else rng.randrange(5)
             if dut.m_bvalid.value and dut.m_bready.value:
@@ -105,5 +118,34 @@ async def test_layout_stride_and_stalls(dut):
             if writes == m*n:
                 break
         assert writes == m*n and int(dut.status.value) == 2 and not dut.error.value
-        assert memory == expected, flags
+        assert memory == expected, (m,n,k,flags)
+        if transpose and not padding:
+            # A is fetched once per row, B once per 8-row tile.
+            expected_reads = k * (m * ((n+7)//8 if k>512 else 1) + n*((m+7)//8))//4
+            assert reads == expected_reads, (reads, expected_reads)
         dut.m_bvalid.value = 0
+
+    # A response error in the middle must not release BUSY before RLAST.
+    dut.cmd_valid.value = 1
+    await FallingEdge(dut.clk)
+    dut.cmd_valid.value = 0
+    for index, word in enumerate([a, b, c, 0x10001, 16, 0, 0, 0x200] + [0]*6):
+        dut.cmd_wvalid.value = 1
+        dut.cmd_wdata.value = word
+        dut.cmd_wlast.value = index == 13
+        await FallingEdge(dut.clk)
+    dut.cmd_wvalid.value = dut.cmd_wlast.value = 0
+    dut.m_arready.value = 1
+    for _ in range(12):
+        if dut.m_arvalid.value:
+            break
+        await FallingEdge(dut.clk)
+    assert dut.m_arvalid.value and int(dut.m_arlen.value) == 3
+    await FallingEdge(dut.clk)
+    for beat in range(4):
+        assert int(dut.status.value) == 1 and dut.m_rready.value
+        dut.m_rvalid.value = 1
+        dut.m_rresp.value = 2 if beat == 1 else 0
+        dut.m_rlast.value = beat == 3
+        await FallingEdge(dut.clk)
+    assert int(dut.status.value) == 4 and int(dut.error.value) == 2

@@ -8,10 +8,11 @@ TRAIN_ARGS ?=
 CASE ?= prompt0
 SIM := ../../sim/simulator
 RTL := ../../sim/run-sim
+MODEL ?= $(RUN)/$(CASE)
 
-.PHONY: help setup fetch prepare train export check-qkv
+.PHONY: help setup fetch prepare train export check-qkv check-rtl check-rtl-debug
 help:
-	@echo 'Run setup, fetch, prepare, train, export and check-qkv in order. See README.md.'
+	@echo 'Run setup, fetch, prepare, train, export, check-qkv and check-rtl in order. See README.md.'
 
 setup:
 	$(PYTHON) -m venv $(VENV)
@@ -41,3 +42,13 @@ check-qkv:
 	        --json $$prefix-rtl.json --perf-log $$prefix.log; \
 	    grep 'AXI vs RTL:' $$prefix.log | tail -1 | grep -q 'AXI vs RTL: OK'; \
 	done
+
+check-rtl:
+	$(MAKE) -C $(RTL) all
+	@mkdir -p $(MODEL)/rtl
+	$(RTL)/build/run_sim --tinygpt $(MODEL) --perf-log $(MODEL)/rtl/perf.log
+	$(PYTHON) check_rtl.py $(MODEL)
+
+check-rtl-debug:
+	$(MAKE) -C $(SIM) test-tinygpt
+	$(MAKE) check-rtl MODEL=$(SIM)/build/tinygpt/debug

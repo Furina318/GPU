@@ -4,6 +4,8 @@
 
 **从这里开始读**:想写内核 → [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D/3D 图形 → [图形引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
 
+下一阶段按 [TinyGPT 推理实施与验收](docs/TINYGPT.md) 推进。先在主机训练约 94 万参数的模型，接通 RTL 的第一笔 INT8 GEMM，再做 16 token 预填充与连续生成。当前可复现 [C++ 标量 GEMM](docs/TINYGPT.md#11-先跑一笔标量-gemm) 和 [SIMT、2D 性能基线](sim/run-sim/PERF.md)。
+
 ## 1. 系统一览
 
 ```
@@ -12,7 +14,7 @@
                     ┌─────▼──────┐
    命令环 / 信号量  │     CP      │──engine_cmd──► 2D 引擎(填充/位块/三角形/混合)
    常量区 / 镜像    │ 命令处理器  │──engine_cmd──► 3D 引擎(透视/深度/透视校正, 模型)
-                    │             │──engine_cmd──► 矩阵引擎(16×16 INT8 脉动阵列)
+                    │             │──engine_cmd──► 矩阵引擎（规划，RTL 未接入）
                     └──┬──────┬──┘
                 sm_launch│      │dma
                     ┌───▼─┐  ┌─▼───┐        ┌──────────────┐
@@ -27,7 +29,7 @@
 | 着色器核(SM) | 2 个;每核 4 warp × 8 lane = 32 线程;每个 lane 有 32 个 32 位通用寄存器，整数与 FP32 共用，另有谓词 p0–p3 |
 | 指令集 | RV32IMF 子集 + SIMT 扩展(`br.simt` / `ipdom` / `bar.sync` / `exit` / `tmov` / `wmov`);无字节访存、无 atomics(见 [ISA §10](docs/ISA.md#10-已知限制与扩展路线)) |
 | SIMT 栈 | 每 warp 8 级,帧含 fall_pc / mask_pending |
-| 存储 | 每 SM:指令 SRAM **2×16KB 双 bank**(每 bank 4096 条,由 CP 预加载/可预加载下一个 kernel)+ 共享 SRAM 16KB(8 bank) |
+| 存储 | 每 SM:指令 SRAM **2×16KB 双 bank**(每 bank 4096 字，可预加载下一个 kernel)+ 共享 SRAM 16KB(8 bank) |
 | 命令处理器 | 环形命令队列、256 个信号量、内建 MMIO 从口，顺序分派并跟踪异步 SM 和 2D 完成事件 |
 | 2D 引擎 | 5 条命令(填充 / 位块传送 / 三角形光栅化 / 设寄存器 / 冲刷);C++/Python 模型完整,RTL 已实现 **SET_REG/FILL/BLIT/DRAW/FLUSH**(ARGB8888/RGB565、字节 strobe、8 项 ROP(64-bit 相邻行 64B 合并)、AXI 读/写、目标读 + 混合 0/1/2、s32.16 光栅化、重叠拒绝、`BUS_ERROR`) |
 | 3D 引擎(模型) | 3 条命令(设寄存器 / 清屏 / 绘制);齐次顶点、透视除法、深度、透视校正;FP32 确定性插值;仅模拟器 |
@@ -60,21 +62,23 @@ make check-cli            # 逐个选项跑真实二进制(CLI 矩阵)
 make sg                   # sw/sg/*.sg → build/sg/*.bin
 
 # 4) RTL 单元/子系统测试(cocotb + Verilator)
-cd tb && make setup       # 一次性:安装固定版本 Verilator 到 tb/.tools
-make test                 # 默认: 14 个关键 DUT / 178 个用例(快速回归)
-make test-all             # 全部 31 个 DUT 配置 / 280 个用例(含叶子模块)
+cd ../../tb && make setup       # 一次性:安装固定版本 Verilator 到 tb/.tools
+make test                 # 默认: 14 个关键 DUT / 181 个用例(快速回归)
+make test-all             # 全部 31 个 DUT 配置 / 285 个用例(含叶子模块)
 make diff-2d              # 用 C++ 和 Python 逐像素检查 32/64 位 DRAW 输出
 make dut DUT=cp           # 单个 DUT;可加 TEST=<正则> 过滤用例
 
+cd ..
 # 5) RTL 全系统仿真:整颗 GPU(CP + 2×SM + 内存子系统 + DDR)跑真实内核
-make -C sim/run-sim                                   # 编译(只有 RTL 变了才需要重来)
+make -C sim/run-sim                                   # 编译 RTL 与 C++ 测试台
 make -C sim/run-sim run ARGS="--image clear --warps 8"      # 唯一入口: 参数都写进 ARGS
 make -C sim/run-sim run ARGS="--image anim --view"          # SDL 窗口逐帧显示
 make -C sim/run-sim run ARGS="--image matmul --fst wave.fst" # 存 FST 波形
-make -C sim/run-sim check     # clear / gouraud / abs / anim / matmul + 2D 清单用例,与参考模型逐位对拍
+make -C sim/run-sim check     # 5 个内核、2D 场景和 2 个清单
+make -C sim/run-sim bench     # 15 组性能测试，保存日志和 CSV
 make -C sim/run-sim check-cli # RTL 侧的 CLI 选项矩阵(与模拟器同一份用例)
-make -C sim/run-sim run ARGS="--manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta"  # 同一份清单跑在 RTL 上
-make -C sim/run-sim run ARGS="--manifest sw/tests/hybrid_frame/hybrid_frame.kmeta"  # 2D + shader 混合帧
+make -C sim/run-sim run ARGS="--manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta"  # 同一份清单跑在 RTL 上
+make -C sim/run-sim run ARGS="--manifest ../../sw/tests/hybrid_frame/hybrid_frame.kmeta"  # 2D + shader 混合帧
 make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D 应用场景(与 demo 同一份场景)
 ```
 
@@ -96,7 +100,7 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 
 | 路径 | 内容 |
 |---|---|
-| `docs/` | 四份权威手册:ISA / CMDS / GFX / SPEC;`HISTORY.md` 是设计决策与历史存档 |
+| `docs/` | ISA、CMDS、GFX、SPEC 四份手册，配置指南、推理计划与变更存档 |
 | `hw/rtl/core/` | SM 侧 RTL:取指、译码、执行、写回、访存(LSU)与 `core.sv` 顶层 |
 | `hw/rtl/cp/` | CP:命令译码、寄存器、AXI4-Lite 从口、CRC、22 态 FSM;`cp.md` 是设计说明 |
 | `hw/rtl/mem/` | 指令/共享 SRAM、行读写 + 写合并、区域解码、AXI 仲裁、CP 访存适配、性能计数 |
@@ -105,7 +109,7 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 | `sim/simulator/` | C++ 全系统模拟器:参考模型(`src/`、`shader/`、`2D-engine/`、`3D-engine/`)、内核校验、demo、调试器 |
 | `sim/run-sim/` | RTL 全系统仿真:Verilator 测试台把 CP + 2×SM + 2D 引擎 + 内存子系统连起来跑 `sw/kernels/*.S` |
 | `sw/` | 汇编器 `assembly.py`、sg 语言编译器 `compiler.py`、内核 `kernels/*.S`、demo `demo/`、语言手册 `grammer.md` |
-| `tb/` | cocotb 测试平台:31 个 DUT 配置、280 个用例;默认 `make test` 跑 14 个关键 DUT,`make test-all` 跑全部;`README.md` 是测试指南 |
+| `tb/` | cocotb 测试平台:31 个 DUT 配置、285 个用例;默认 `make test` 跑 14 个关键 DUT,`make test-all` 跑全部;`README.md` 是测试指南 |
 
 ## 4. 文档地图
 
@@ -115,7 +119,9 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 | 写 host 驱动 / 管理 CP | [`docs/CMDS.md`](docs/CMDS.md)(§2 队列、§3 命令表、§6 命令格式、§7 MMIO、§8 错误码、§10 同步) |
 | 用 2D/3D 引擎画图 | [`docs/GFX.md`](docs/GFX.md)(§2 格式、§3 寄存器、§4 命令编码、§5 光栅化、§6 混合、§10 3D 引擎) |
 | 用 sg 语言写内核 | [`sw/grammer.md`](sw/grammer.md) |
-| 查看系统架构评审、复现问题和比较帧周期 | [架构与 RTL 优化评审](hw/rtl/SimpleGPU_Architecture_RTL_Review.md) |
+| 复现性能数据 | [RTL 测试台](sim/run-sim/README.md)、[性能分析](sim/run-sim/PERF.md) |
+| 修改共享参数或模拟器默认值 | [配置指南](docs/CONFIG.md) |
+| 开发矩阵引擎与模型推理 | [TinyGPT 里程碑、数值约定与验收](docs/TINYGPT.md) |
 | 实现/修改 RTL | [`docs/SPEC.md`](docs/SPEC.md)(§2 地址归属、§3 信号级接口)、[`hw/rtl/cp/cp.md`](hw/rtl/cp/cp.md)、[`hw/rtl/fpu/README.md`](hw/rtl/fpu/README.md)、[`tb/README.md`](tb/README.md) |
 | 让整颗 GPU 跑起一个内核 | [`sim/run-sim/README.md`](sim/run-sim/README.md)(系统拓扑、测试台参数、命令流契约) |
 | 查"为什么这么设计" | [`docs/HISTORY.md`](docs/HISTORY.md)(ADR、被否决的方案、跨文档冲突) |
@@ -129,15 +135,15 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 - 指令集与着色器核:`fetch` / `simt_stack` / `instr_mem` / `decode` / `exu` / `lsu` / `core` 全部实现并有 cocotb 覆盖;五个内核在参考模型上全部跑通(clear / gouraud / matmul / abs / anim)。
 - RTL 全系统:`sim/run-sim/` 里 CP + 2×SM + 内存子系统 + 2D 引擎 + DDR 连起来,`clear` / `gouraud` / `matmul` / `abs` / `anim` 五个内核与参考模型**逐位一致**，帧周期见[全系统实测](sim/run-sim/README.md#与参考模型的对拍),`sw/tests/gfx2d_ops/` 与 `sw/tests/hybrid_frame/`(2D + shader 混合帧)的清单用例在两个后端逐字一致;2D 走独立 64-bit AXI 通道（CP/SM 仍为 32-bit 3 主 arbiter，双口共享 DDR）。
 - FPU:5 个 DUT、30 个用例,Finite/NaN/Subnormal/五种舍入模式全覆盖;C++ 参考模型 `make test` 全绿(125 项)。
-- CP 的 25 个 cocotb 用例覆盖命令分派、寄存器、异步信号量依赖、错误与复位,`--werror` 零 lint 警告。
+- CP 的 26 个 cocotb 用例覆盖镜像容量边界、命令分派、寄存器、异步信号量依赖、错误与复位,`--werror` 零 lint 警告。
 - 内存子系统:共享内存(bank 并行 + 冲突计费)、合并器、写合并缓冲、行读写、区域解码、3 主 AXI 仲裁(CP/SM0/SM1) + 2D 独立 64-bit 双口通道、性能计数器都有独立用例。
-- 2D 引擎:填充 / 位块传送 / 三角形光栅化 / 混合,与 Python 参考模型逐像素对拍;`sw/tests/gfx2d_ops/` 用清单描述 SET_REG/FILL/BLIT(COLKEY/FLIP)/scissor/FLUSH 并由黄金图逐字校验。**RTL 最小版**已实现 `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`(ARGB8888 整字、RGB565 半字 strobe、scissor 裁剪、`2D_STATUS`/`2D_ERROR`)，并作为独立 64-bit AXI master 接入 SoC;`2D_BLIT` 已实现 v1(源 AXI 读通路、ARGB↔RGB565 转换、翻转、颜色键、非紧凑 stride、scissor),FILL/BLIT 支持目标读 + `BLEND_MODE` 0/1/2;52 个 `gfx2d` + 52 个 `gfx2d64` + 7 个 `soc_2d` 集成用例覆盖引擎本体、端到端 FILL/BLIT/DRAW、SM 访存与复位;DRAW 用 s32.16 边方程 + top-left + bbox,颜色按重心插值;BLIT 源/目标重叠直接 `BAD_PARAM`,AXI 读/写错误映射 `BUS_ERROR(7)`。
+- 2D 引擎:填充 / 位块传送 / 三角形光栅化 / 混合,与 Python 参考模型逐像素对拍;`sw/tests/gfx2d_ops/` 用清单描述 SET_REG/FILL/BLIT(COLKEY/FLIP)/scissor/FLUSH 并由黄金图逐字校验。**RTL 最小版**已实现 `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`(ARGB8888 整字、RGB565 半字 strobe、scissor 裁剪、`2D_STATUS`/`2D_ERROR`)，并作为独立 64-bit AXI master 接入 SoC;`2D_BLIT` 已实现 v1(源 AXI 读通路、ARGB↔RGB565 转换、翻转、颜色键、非紧凑 stride、scissor),FILL/BLIT 支持目标读 + `BLEND_MODE` 0/1/2;52 个 `gfx2d` + 52 个 `gfx2d64` + 9 个 `soc_2d` 集成用例覆盖引擎本体、端到端 FILL/BLIT/DRAW、SM 访存与复位;DRAW 用 s32.16 边方程 + top-left + bbox,颜色按重心插值;BLIT 源/目标重叠直接 `BAD_PARAM`,AXI 读/写错误映射 `BUS_ERROR(7)`。
 - 3D 引擎(模型):透视除法/视口/背面剔除/深度/透视校正;FP32 确定性插值,C++ 与 Python 两个模型逐像素、逐深度值对拍;`cube`/`pyramid`/`blocks`/`split` demo 全覆盖;RTL 未实现。
 
 **已知限制**(详细后果见 [ISA §10](docs/ISA.md#10-已知限制与扩展路线))
 
 - 无字节/半字访存、无本地内存/栈、无 FP16/FP64、无 atomics/ballot、无纹理采样、无指令缓存。
-- 每 kernel ≤ 8 warp(用 barrier 时 ≤ 4 且必须同 SM);SIMT 栈深 8;指令 SRAM 4096 条。
+- 每 kernel ≤ 8 warp(用 barrier 时 ≤ 4 且必须同 SM);SIMT 栈深 8;指令 SRAM 每 bank 4096 字。[满容量镜像](hw/rtl/cp/cp.md#93-流式装载) 共 16 KiB，32 B 头下最多 4088 条指令。
 - CP 顺序分派命令，支持一项异步 LAUNCH 与一项异步 2D 操作重叠。访问同一缓冲区时，驱动需安排好依赖和同步。
 - 仿真 SoC 未接入专用矩阵引擎，GEMM 命令会返回 `CMD_ERROR`。内置 `matmul` 通过 SM 执行。
 - 3D:无近平面裁剪(`w<=0` 整块丢弃)、无纹理/uv、无三角形带/索引、无 MSAA;3D 的 RTL 尚未实现;当前覆盖用 bbox(span 已在 GFX §5.6 定义,尚未启用)。
@@ -145,6 +151,6 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 ## 6. 约定
 
 - 文档与实现必须同时改;改动摘要追加到各文档的"变更记录"表,编号唯一递增(`docs/HISTORY.md` 只存档过程,不是权威)。
-- 设计文档放在对应 RTL 旁边(`hw/rtl/cp/cp.md`、`hw/rtl/fpu/README.md`、`hw/rtl/cache/README.md`),`docs/` 下只放四份权威手册与历史存档。
+- 模块设计见 [硬件目录](hw/README.md)。系统手册描述当前契约，拟议功能与验收指标放在 [TinyGPT 路线](docs/TINYGPT.md)。
 - 每条规则引到具体章节(`§N.M`),交叉引用只指向存在的编号;`sim/simulator/tests/doc_consistency_check.py` 会机械校验这些约束,`make test` 的通过与否以它为准。
 - 仓库面向学习:规模化数字(周期数、吞吐)都是设计目标或实测估算,不是签核数据。

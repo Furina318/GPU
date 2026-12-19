@@ -4,7 +4,7 @@
 
 | 文件 | 角色 |
 |---|---|
-| `sw/demo/demo.hpp` | **公共框架**(header-only): 所有 demo 共用的样板 |
+| `sw/demo/demo.hpp` | anim 和 gfx2d 使用的逐帧框架 |
 | `sw/demo/anim.cpp` + `sw/kernels/anim.S` | demo 1: 画面**由 shader 逐像素算出来** |
 | `sw/demo/d3d.hpp` | 3D demo 的**公共框架**(header-only): 向量/矩阵/相机/网格/`Frame`(寄存器+上传+清屏+draw)/`View` |
 | `sw/demo/cube.cpp` | demo 2: **3D 引擎**画 —— 旋转立方体, Y/X 双轴翻滚 |
@@ -16,13 +16,13 @@
 驱动直接链接模拟器静态库 `sim/simulator/build/libsimu.a`,用与真实驱动相同的命令路径
 (`LOAD_KERNEL` → 逐帧 `PARAMS/LAUNCH/WAIT` → 读回帧缓冲)
 
-> 同一套 `anim.S` 也能在**真实 RTL** 上逐帧跑:`cd sim/run-sim && make demo`
-> (SDL 窗口,32×32 画布)或 `make anim`(不开窗口,逐帧与参考模型对拍)。
-> 参考模型一帧是毫秒级,RTL 仿真一帧要一秒左右 —— 差别在仿真速度,不在语义。
+> 在仓库根目录先执行 `make -C sim/run-sim images`，再执行 `make -C sim/run-sim demo`（SDL 窗口）或 `make -C sim/run-sim anim`（默认 32×32、4 warp、4 帧）。RTL 路径在同步 LAUNCH 后轮询 CP 空闲。C++ demo 的逐帧 WAIT 见下文。对照负载时统一画布、warp 数、帧数和参数。
+
+[配置指南](../../docs/CONFIG.md) 说明默认帧缓冲和 DDR 基址。当前 3D demo 以 `DDR_BASE` 为顶点区起点，与 [拟定模型区](../../docs/TINYGPT.md#5-rtl-接入与内存预算) 重叠。推理实验与图形演示应分开运行，重用内存前等待前一批完成并重新加载数据。
 
 ## demo.hpp: 公共框架
 
-框架负责所有 demo 相同的部分:**选项解析、镜像加载(`LOAD_KERNEL`)、逐帧
+该框架负责 shader 和纯 2D demo 的公共流程:**选项解析、镜像加载(`LOAD_KERNEL`)、逐帧
 `PARAMS → LAUNCH → WAIT` 循环、帧缓冲读回、`--ascii/--ppm-dir/--view` 三种显示、
 统计与限速**。每个 demo 只填一个 `demo::Spec` 就拥有全部:
 
@@ -49,8 +49,7 @@
 
 - 一帧 = `PARAMS(0, params)` → `LAUNCH(entry, warps, flags, signal_id=0)` → *(可选 `extra_cmds`)*
   → `WAIT(SEM[0] >= frame+1)`;`signal_id=0` 被框架占用: LAUNCH 完成时 `SEM[0] += 1`(§4.3),出错不打信号量;
-- 2D/3D 命令写在 `extra_cmds` 里(见 `cube.cpp`): 它们排在 LAUNCH 之后 ⇒ 队列顺序天然保证
-  "顶点算完再画", 也可以带上 `wait_id` 把依赖显式写出来(GFX.md §7.1);
+- `gfx2d.cpp` 通过 `extra_cmds` 提交 2D 命令。同步 LAUNCH 完成后才能消费其输出。异步生产者与消费者之间需要显式依赖。3D 的 cube 和使用 `d3d.hpp` 的 demo 各自组织命令。
 - 驱动契约: stride 类参数必须严格等于 `warps*8`(各内核注释里都有说明);
 - 驱动契约: 框架建好 CP 后立刻 `cp.set_submit_pad(64)` —— 每条命令补到 64B 边界(CMDS §2 的约定)。
   变长命令 + 4096B 的环, 不补齐时会在某一帧正好剩 4 字节, 而 `NOP` 至少 2 字(§6.1)⇒ 没有合法填法;
@@ -89,7 +88,7 @@ RTL 上的 `--scene gfx2d` 走真实 2D 引擎并给出周期数;两边共用 `g
 
 ## 通用命令行选项
 
-所有 demo 共有(`--help` 里会追加各自 `extra_usage`):
+`demo.hpp` 支持下列选项。独立 3D demo 的参数以各自 `--help` 为准。
 
 ```
 --view / --ascii / --ppm-dir DIR / --scale N     显示方式(SDL2 / 终端真彩色 / PPM 序列)

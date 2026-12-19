@@ -430,6 +430,35 @@ async def test_load_kernel_and_launch(dut):
 
 
 @cocotb.test()
+async def test_load_kernel_size_boundary(dut):
+    """末行差一字、整块 16 KiB、超限一字。核对每个 SRAM 地址和镜像突发读。"""
+    tb = CpTb(dut)
+    await tb.bring_up()
+    capacity = 16 * 1024
+    for size in (capacity - 4, capacity, capacity + 4):
+        # 各字、各次加载的数据不同，能发现末行漏写或复用旧数据。
+        data = b"".join(struct.pack("<I", (size << 16) | i) for i in range(8, size // 4))
+        raw = struct.pack("<8I", 0x53474B31, 32, size, 0, zlib.crc32(data), len(data), 0, 0) + data
+        before = tb.sram.loaded.copy()
+        tb.mem.rd_log.clear()
+        await tb.q.submit(_load_kernel_cmd(tb.mem, raw))
+        if size > capacity:
+            assert await tb.q.run_expect_error() == E.CPERR_CMD
+            assert tb.sram.loaded == before
+            assert not any(addr >= E.IMG_BASE for addr, _ in tb.mem.rd_log)
+            continue
+
+        await tb.q.run(timeout=100000)
+        assert await E.axil_read(dut, E.MMIO_SM_KERNEL_MASK) == 3
+        reads = [(a, line) for a, line in tb.mem.rd_log if a >= E.IMG_BASE]
+        assert reads == [(E.IMG_BASE + offset, 1) for offset in range(0, size, 64)]
+        for sm in (0, 1):
+            assert tb.sram.loaded[sm] - before[sm] == size // 4
+            for i, (word,) in enumerate(struct.iter_unpack("<I", raw)):
+                assert tb.sram.words[sm].get(i) == word, f"size={size}, SM{sm}, word={i}"
+
+
+@cocotb.test()
 async def test_load_kernel_crc_and_flag_checks(dut):
     """镜像头/CRC 不符 ⇒ CMD_ERROR;LAUNCH 的 flags 与镜像头不一致也 ⇒ CMD_ERROR。"""
     sb = Scoreboard("loadk_err")

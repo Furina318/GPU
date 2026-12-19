@@ -129,7 +129,7 @@ module cp import cp_pkg::*; #(
     logic [ 7:0] flags_q, op_q;     // word0[15:8] cmd_flags ; word0[7:0] opcode
     logic [15:0] sig_q, wait_q;     // word1[31:16] signal_id ; word1[15:0] wait_id
     logic [31:0] cmd_w [0:15];      // 本条命令的前 16 字;更长的部分(PARAMS)按需从行缓存补
-    logic [11:0] idx;              // 通用循环下标(PARAMS ≤ 260 / LOAD_KERNEL ≤ 4096)
+    logic [11:0] idx;              // 通用循环下标，LOAD_KERNEL 的有效字地址是 0..4095
     logic [31:0] scratch, scratch2, mem_wr_data_q;
                                    // scratch  = 数据暂存(轮询读回值 / CRC 输入 / 行字)
                                    // scratch2 = 本次内存访问的地址(ST_MEM 直接送出)
@@ -143,7 +143,9 @@ module cp import cp_pkg::*; #(
     logic [15:0] params_n;          // PARAMS 的字数 N
     logic [31:0] params_dst;        // PARAMS 目标地址 = CONST_BASE + dst_off
     logic [31:0] load_src;          // LOAD_KERNEL 的镜像源地址
-    logic [11:0] load_words;        // 镜像字数(≤ 4096)
+    // 译码已保证镜像非空且不超过 16 KiB。4096 字需要 13 位计数，末字地址只需 12 位。
+    wire  [12:0] image_words = w3_q[14:2];
+    logic [11:0] load_last_idx;
     logic        load_bank, active_bank, loaded_bank;
     logic [1:0]  bank_mask [0:1];   // 每个 bank 装给了哪些 SM
     logic        bank_valid[0:1];
@@ -734,7 +736,7 @@ module cp import cp_pkg::*; #(
             w2_q <= 32'h0; w3_q <= 32'h0; w4_q <= 4'h0;
             sig_ok_q <= 1'b0; sig_rd_sent <= 1'b0;
             params_n <= 16'h0; params_dst <= 32'h0;
-            load_src <= 32'h0; load_words <= 12'h0; load_sm_mask <= 2'b00;
+            load_src <= 32'h0; load_last_idx <= 12'h0; load_sm_mask <= 2'b00;
             launch_warps_q <= 4'h0; launch_flags_q <= 4'h0; launch_pc_q <= 32'h0;
             sm_sel_q <= 2'b00; eng_sel_q <= ENG_NONE;
             poll_addr <= 32'h0; poll_val <= 32'h0; poll_dst_upd <= 1'b0; poll_gap <= 8'h0;
@@ -1090,7 +1092,7 @@ module cp import cp_pkg::*; #(
                     `CMD_LOAD_KERNEL: begin
                         load_bank    <= ~active_bank;   // 写非活跃 bank
                         load_src     <= w2_q;
-                        load_words   <= w3_q[13:2];
+                        load_last_idx <= 12'(image_words - 13'd1);
                         load_sm_mask <= w4_q[1:0];
                         idx          <= 12'h0;
                         crc_init     <= 1'b1;
@@ -1099,7 +1101,7 @@ module cp import cp_pkg::*; #(
                         img_rd_err_q   <= 1'b0;
                         img_wr_buf     <= 1'b0;
                         img_cons       <= 2'b00;
-                        img_total_lines <= 12'(({1'b0, w3_q[13:2]} + 13'd15) >> 4);
+                        img_total_lines <= 12'((image_words + 13'd15) >> 4);
                         cp_state       <= ST_LOADK;
                     end
 
@@ -1187,7 +1189,7 @@ module cp import cp_pkg::*; #(
                     ev_cp_error    <= 1'b1;
                     cp_state       <= ST_ERR;
                 end
-                else if (idx >= load_words) begin
+                else if (sram_last_q) begin  // 本拍 SRAM 接收末字，下一拍检查完成和 CRC
                     cp_state <= ST_LOADK_ND;
                 end
                 else if (img_prod[img_wr_buf] == img_cons[img_wr_buf]) begin
@@ -1198,13 +1200,13 @@ module cp import cp_pkg::*; #(
                     sram_data_q <= img_buf[img_wr_buf][idx[3:0]];
                     sram_addr_q <= idx;
                     sram_en_q   <= 1'b1;
-                    sram_last_q <= (idx == (load_words - 12'd1));
+                    sram_last_q <= (idx == load_last_idx);
                     if (idx < 12'd8) img_hdr[idx[2:0]] <= img_buf[img_wr_buf][idx[3:0]];
                     // CRC 只算指令区:从 entry_off 起
                     if ((idx >= 12'd2) && (({20'h0, idx} * 32'd4) >= img_hdr[1]))
                         crc_en <= 1'b1;
-                    idx <= idx + 12'h1;
-                    if ((idx[3:0] == 4'hF) || (idx == (load_words - 12'd1))) begin
+                    if (idx != load_last_idx) idx <= idx + 12'h1;
+                    if ((idx[3:0] == 4'hF) || (idx == load_last_idx)) begin
                         img_cons[img_wr_buf] <= ~img_cons[img_wr_buf];
                         img_wr_buf           <= ~img_wr_buf;
                     end

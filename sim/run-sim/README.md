@@ -53,7 +53,7 @@ CP 从命令队列取命令、把内核镜像搬进指令 SRAM、启动 SM;两�
 硬件参数和 MMIO 偏移统一维护在 [defines.vh](../../hw/rtl/defines.vh)。构建时自动同步驱动头文件，接口检查可运行 `make check-config`。详见[配置指南](../../docs/CONFIG.md)。
 
 ```bash
-# 1) 编译测试台(Verilator 全量 C++ 编译;只有 RTL 变了才需要重来)
+# 1) 编译 RTL 和 C++ 测试台，首次构建需要较长时间
 make -C sim/run-sim
 
 # 2) 跑内核。运行只有一个入口: make run,参数写进 ARGS
@@ -61,8 +61,8 @@ make -C sim/run-sim run ARGS="--image clear --warps 8"
 make -C sim/run-sim run ARGS="--image gouraud"
 make -C sim/run-sim run ARGS="--image matmul --warps 4"
 make -C sim/run-sim run ARGS="--image abs --warps 4"
-make -C sim/run-sim run ARGS="--manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta"  # 2D 清单用例
-make -C sim/run-sim run ARGS="--manifest sw/tests/hybrid_frame/hybrid_frame.kmeta"  # 2D + shader 混合帧
+make -C sim/run-sim run ARGS="--manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta"  # 2D 清单用例
+make -C sim/run-sim run ARGS="--manifest ../../sw/tests/hybrid_frame/hybrid_frame.kmeta"  # 2D + shader 混合帧
 make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"       # 2D 应用场景(纯 2D, 无内核)
 make -C sim/run-sim run ARGS="--image clear --fst wave.fst"   # 存波形
 make -C sim/run-sim run ARGS="--help"                         # 全部选项
@@ -98,14 +98,11 @@ make abs                       # 逐 lane 取绝对值, 检查真实发散路径
 make anim                      # anim 逐帧动画, 4 帧逐像素对拍(无窗口)
 make demo                      # anim + SDL 窗口连续显示(关窗 / ESC 结束)
 make demo-headless FRAMES=60   # 同 demo 但不开窗口
-make check                     # clear / gouraud / abs / anim / matmul + 2D 清单用例
+make check                     # 5 个内核、2D 场景和 2 个清单
 make check-cli                 # 逐个选项跑真实二进制(CLI 矩阵,与模拟器共用同一份用例)
 ```
 
-`make demo` 每帧都是真的在 RTL 上跑一遍内核:host 写一帧参数(PARAMS)、LAUNCH、
-等信号量、把帧缓冲读回推进 SDL 纹理。RTL 仿真约 2 万拍/秒,一帧 32×32 约 1.8 万
-拍(≈1 秒)、64×64 约 6.5 万拍(≈3 秒),所以演示的是"逐帧推进"而不是实时动画;
-想更快就缩小画布(`make demo W=16 H=16 SCALE=16`)。
+`make demo` 每帧提交 PARAMS 和 LAUNCH，等待 CP 空闲，再将帧缓冲送到 SDL。该目标默认 32×32、4 warp。`--image anim` 的预设为 64×64，4 warp 单帧的 `work` 基线为 6,327 拍。仿真运行秒数受主机和波形开关影响。需要缩小画布时可运行 `make demo W=16 H=16 SCALE=16`。
 
 ### 显示、校验、波形
 
@@ -248,6 +245,12 @@ sim/run-sim/build/run_sim --image clear --warps 8 --no-perf
 
 运行 `make -C sim/run-sim bench` 可复测 15 组负载，明细日志和汇总 CSV 会保存在新的 `build/perf/bench-*/` 目录。用 `BASELINE=/path/to/summary.csv` 可与上次的 work 周期比较。实测对照和瓶颈分析见[性能分析](PERF.md)。
 
+### 接入矩阵引擎前的回归
+
+`gpu_system.sv` 使用 `HAS_GEMM=0`，关闭路径由 `make -C tb dut DUT=soc_2d TEST=test_unsupported_gemm` 验证。`--image matmul` 只运行 SM 上的 FP32 内核。当前命令行没有 TinyGPT 推理入口。
+
+后续按 [矩阵引擎接入计划](../../docs/TINYGPT.md#5-rtl-接入与内存预算) 补齐清错、命令路由和 DMA。32 位 A 口目前只有 CP、SM0、SM1 三个主设备。新增主设备后需区分各自流量，保留原 2D 的 B 口统计，并按层、步和命令序号关联投影。现有日志的字段与口径见 [PERF.md](PERF.md)。
+
 ## 跑一个内核时到底发生了什么
 
 1. 测试台校验镜像头和 CRC，取出 `entry` 和 `flags`。通过仿真 RAM 的主机旁路每拍写入一个字，镜像只上传一次，起始地址为 `0x0200_1000`。
@@ -324,7 +327,7 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 3 --json r.json"
 
 ## 选项回归(CLI 矩阵)
 
-`make check-cli` 用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项都在**真实 RTL 二进制**上跑
+`make check-cli` 在 `1dcd87b` 上运行 73 项，用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项都在**真实 RTL 二进制**上跑
 一遍:退出码、输出文本、产物(PPM/dump/JSON/波形)逐项断言;清单用例的相对路径、坏黄金图、
 超时映射(`--max-cycles` 不够 ⇒ exit 1 且报 TIMEOUT)、`--json` 无清单等错误路径也在其中。
 同一份脚本用 `--backend simu` 跑参考模型,两边的用例集合只差后端专属项。
@@ -332,8 +335,8 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 3 --json r.json"
 ```bash
 make check-cli
 # 等价于:
-python3 $(ROOT)/sw/frontend/tests/cli_matrix.py --bin build/run_sim --backend rtl
-python3 sw/frontend/tests/cli_matrix.py --bin ... --backend rtl --only dump   # 只跑名字含 dump 的
+python3 ../../sw/frontend/tests/cli_matrix.py --bin build/run_sim --backend rtl
+python3 ../../sw/frontend/tests/cli_matrix.py --bin build/run_sim --backend rtl --only dump   # 只跑名字含 dump 的
 ```
 
 ## 目录

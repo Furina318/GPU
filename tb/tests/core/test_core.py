@@ -11,7 +11,7 @@ from harness.lib.tb import Scoreboard
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "sw"))
-from assembly import assemble  # noqa: E402
+from assembly import HW, assemble  # noqa: E402
 
 LINE_WORDS = 8
 WARPS = 4
@@ -646,6 +646,20 @@ async def test_relaunch(dut):
     sb.check_int(gb.peek(0x1000_0010), 100, "第二个内核真的执行了")
 
     sb.report()
+
+
+@cocotb.test()
+async def test_instruction_bank_end(dut):
+    """末字 exit 正常退休。换成 nop 后顺序取指越界，FAULT_PC 必须指向第一个越界字。"""
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    size = HW["INSTR_SRAM_SIZE"]
+    count = (size - HW["IMG_HDR_BYTES"]) // 4
+    prefix = "j tail\n" + "nop\n" * (count - 2) + "tail: "
+    assert (await run_kernel(dut, prefix + "exit"))[:2] == (1, 0)
+    _, err, pc = await run_kernel(dut, prefix + "nop")
+    assert (err, pc) == (HW["SMERR_ILLEGAL_INSTR"], size)
 
 
 @cocotb.test()

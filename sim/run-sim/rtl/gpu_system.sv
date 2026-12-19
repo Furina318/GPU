@@ -511,7 +511,7 @@ module gpu_system #(
         .cmd_wlast   (cp_eng_wlast    ),
         .status      (cp_twod_status  ),
         .error       (cp_twod_error[3:0]),
-        .err_clr     (cp_eng_err_clr[1]),
+        .err_clr     (cp_eng_err_clr[0]),  // cp_regs: {GEMM, 2D}
         .fb_base     (cp_fb_base      ),
         .rop_max_used(gfx2d_rop_max_used),
         .rop_outstanding(gfx2d_rop_outstanding),

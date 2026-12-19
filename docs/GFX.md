@@ -1,6 +1,6 @@
 # 图形引擎(2D 填充 / 位块传送 / 三角形 + 3D 变换 / 深度 / 透视校正)规格 —— GFX.md
 
-版本 0.21 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ CMDS.md(命令集)· 变更记录见 [附录 B](#附录-b-变更记录)
+版本 0.22 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ CMDS.md(命令集)· 变更记录见 [附录 B](#附录-b-变更记录)
 
 > **读者指引**:本文档是 **2D 引擎(§1–§9)与 3D 引擎(§10)** 的**唯一权威** —— 命令参数编码(§4)、引擎寄存器(§3)、顶点与帧缓冲格式(§2)、光栅化与混合规则(§5/§6)都只在这里定义。
 > 写驱动/内核先读 §2 与 §4;实现引擎先读 §5 与 §6(逐像素可复现的规则);3D 的精度契约见 §10.10,性能设计原则见 §8/§8.1;查"为什么这么定"见 §2.1 与 `docs/HISTORY.md` §2。
@@ -22,6 +22,8 @@
 ---
 
 ## 1. 范围与职责
+
+**与推理实验的边界**　现有 2D 使用独立 64 位 B 口，与 32 位 A 口共享 RAM。新增矩阵 DMA 后须复跑 `make -C tb diff-2d` 和 `make -C sim/run-sim check`，检查 32/64 位 DRAW、纯 2D 和混合帧。3D demo 的顶点与深度缓冲也使用 DDR 起始段。按 [TinyGPT 任务布局](TINYGPT.md#5-rtl-接入与内存预算) 实验时分开运行，暂不保证图形与推理同时驻留。
 
 2D 引擎是**固定功能**单元,把图元变成帧缓冲里的像素。它只做三件事,但必须做对:
 
@@ -411,12 +413,23 @@ span 只改变访问范围/顺序，不改变 `e_i`、`l_i` 的定义。
 ### 7.1 完成判据
 
 与 LAUNCH/GEMM 一致(CMDS §4.3/§6.11):命令的所有像素已写入帧缓冲(写缓冲已冲刷)⇒ 完成。
-完成且 `signal_id != 0xFFFF` ⇒ `SEM[signal_id] += 1`,并置 `IRQ_STATUS[IRQ_2D_DONE]`(CMDS §7.4)。
+成功时置 `IRQ_STATUS[IRQ_2D_DONE]`（CMDS §7.4）。若 `signal_id != 0xFFFF`，另执行 `SEM[signal_id] += 1`。
 
 ### 7.2 状态寄存器
 
 `2D_STATUS`(CP MMIO `0x68`):bit0 BUSY(命令执行中)、bit1 DONE(上一条命令已完成)、bit2 ERROR(`2D_ERROR != 0`)。
-`2D_ERROR`(CP MMIO `0x6C`):写任意值清零(与 `CP_ERROR`/`SM*_ERROR` 同一约定,CMDS §7)。
+`2D_ERROR`（默认 CP MMIO `0x6C`）由 host 写任意值清零，见 CMDS §7。[cp_regs.sv](../hw/rtl/cp/cp_regs.sv) 输出 `eng_err_clr[1:0]={GEMM,2D}`。[仿真顶层](../sim/run-sim/rtl/gpu_system.sv) 将 `[0]` 接到 2D，`[1]` 留给 GEMM。
+
+**清错隔离测试**　[`test_2d_error_clear_isolation`](../tb/tests/gfx2d/test_soc_2d.py) 向空命令环提交两字保留命令 `0x00020015 0xffffffff`，等待 `ENGINE_FAULT`。主机依次执行下表操作。
+
+| 操作 | CP_ERROR | 2D_ERROR | 2D_STATUS.ERROR |
+|---|---:|---:|---:|
+| 注入错误 | 8 | 6 | 1 |
+| 直写 `0x64 = 1`，清 GEMM 错误 | 8 | 6 | 1 |
+| 直写 `0x6C = 1`，清 2D 错误 | 8 | 0 | 0 |
+| 直写 `0x40 = 1`，即 `CP_RESET` | 0 | 0 | 0 |
+
+清除引擎错误后 CP 仍在错误态。保存现场后执行 `CP_RESET`，复位后可重新提交 `2D_FLUSH`。GEMM 接入后还需注入 GEMM 故障，确认直写 `0x6C` 不影响 GEMM。
 
 ### 7.3 错误枚举(`2D_ERROR`)
 
@@ -944,4 +957,5 @@ v1 的 3D 插值**不使用 double 中间量**。参考模型 `tests/gfx3d_ref.p
 | 19 | v0.19 | BLIT RGB565→ARGB8888 行快路径:源 32B 行拆成两个 16B chunk(8 px),每 chunk 转 8 个 ARGB word 写满目标 32B 行;按 `blit_line_src[4]` 选源低/高半,`r8=(r5*255+15)/31`、`g8=(g6*255+31)/63`、`b8=(b5*255+15)/31`,alpha=255;新增 `test_blit_565_to_argb_line_path`(16×2);`gfx2d` 40/40、`gfx2d64` 40/40、`soc_2d` 3/3;全量 27 DUT/232、essential 152 |
 | 20 | v0.20 | ROP 响应计数/在飞写:删除等待 B 的 `S_RESP`,用 `outstanding[1:0]` 允许 2 笔 B 在飞;全零 strobe 行直接丢弃不分配 entry;64B pair 不跨 4KB;`gfx2d` 43/43、`gfx2d64` 43/43、`soc_2d` 3/3;FILL 1424→1297、64×36 3184→2897、BLIT 1507→1500、DRAW 579→555;hybrid 9422→9100、gfx2d_ops 7616→7168;全量 27 DUT/235、essential 155 |
 | 21 | v0.21 | §4 增加地址回绕检查。§5.6 说明有向增量、颜色梯度及 FP32 舍入校正。§6.4 增加锁行、转发和写响应顺序。§9 增加 RTL 与 C++ 差分回归。 |
+| 22 | v0.22 | 记录 2D 清错隔离与复位回归，明确模型实验复用 DDR 时的隔离边界。 |
 > 每条改动的理由(含被否决的方案,如定点顶点格式)见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

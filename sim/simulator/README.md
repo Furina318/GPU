@@ -1,6 +1,6 @@
 # simu —— SimpleGPU 功能模拟器
 
-把 `docs/ISA.md`(48 条指令、SIMT 分歧、barrier、错误表)与 `docs/CMDS.md`(命令环、LAUNCH 前置条件、
+把 `docs/ISA.md`(65 个指令助记符，含 16 种 setp、SIMT 分歧、barrier、错误表)与 `docs/CMDS.md`(命令环、LAUNCH 前置条件、
 MMIO、信号量)真正**跑起来**的 C++17 程序。它有两个用途:
 
 1. **调试**: 单步看每一条指令怎么改 lane 掩码、SIMT 栈怎么压/弹、共享内存怎么被 8 个 lane 写。
@@ -30,9 +30,9 @@ make anim DEMO_ARGS="--ascii"     # 动画 demo(sw/demo/anim.cpp, 见 sw/demo/RE
 
 构建产物:`build/libsimu.a`(除命令行前端外的全部源码)+ `build/simulator` + `build/anim` 等 demo 可执行文件(含 `build/gfx2d`)。
 库的形式是为了让 `sw/demo/` 里的 **host 驱动**能直接链接同一套 Machine/CP API —— 也就是
-host 驱动走完整流程: 写命令 → 引擎执行 → 读回验证"。
+host 驱动可写命令、等待引擎完成并读回结果。
 
-## 1. 四种运行方式
+## 1. 运行方式
 
 | 方式 | 命令 | 说明 |
 |---|---|---|
@@ -50,18 +50,18 @@ host 驱动走完整流程: 写命令 → 引擎执行 → 读回验证"。
 
 | 选项 | 作用 |
 |---|---|
-| `--warps N` | 启动的 warp 数(1..8);默认按内核给(clear/gouraud/matmul = 4) |
+| `--warps N` | 启动的 warp 数(1..8);内置内核均默认 4，使用跨 warp 共享和屏障的 matmul 最多 4 |
 | `--param OFF=VALUE` | 覆盖常量区参数(`OFF` 是**字节**偏移,必须是 4 的倍数;可重复) |
 | `--no-init` / `--no-check` | 不预置输入缓冲 / 不做结果校验 |
 | `--direct` | 绕过命令流(`load_img + 直接写常量区 + LAUNCH`),与命令流路径互为对照 |
 | `--cp-demo` | 命令流尾部追加 `SIGNAL/WAIT/READ_REG/FENCE/NOP/IRQ`,自检 CP 的依赖与寄存器通路 |
 | `--max-cycles N` | 周期上限(默认 1M,超时报 TIMEOUT 而不是挂死;旧名 `--cycles` 仍可用) |
-| `--div-cost N` | 周期模型:div/rem 占用周期(默认 8) |
+| `--div-cost N` | 覆盖 `SIM_DIV_COST`，出厂设置为 8 个发射模型周期 |
 | `--trace` | 逐条指令日志(带 cycle/warp/pc) |
 | `--dump A,L[,FILE]` | 把全局内存 `[A, A+L)` 按字导出(十六进制 + 浮点);给 FILE 就写文件,可重复 |
 | `--fb-out FILE` | 导出帧缓冲为 PPM(尺寸取 `--w/--h` 或 `--fb WxH`) |
 | `--quiet` | 只留错误输出(脚本/回归用) |
-| `--strict-mem` | 访存越出已知内存区即报错(默认只警告一次;驱动自分配缓冲属正常) |
+| `--strict-mem` | 开启未知地址检查。`SIM_STRICT_MEM=n` 时默认警告，配置为 y 后默认报 `NO_MEM_REGION` |
 | `--cp-script FILE` | 用脚本定义整条命令流(`nop/load_kernel/params/launch/write_reg/read_reg/signal/wait/fence/irq/gemm/mmio/doorbell`),CP 边界与异常路径的测试入口 |
 | `--write-word A=V` | 直接往全局内存写字(可重复;准备测试数据) |
 | `--load-extra F@A` | 把一个文件写进全局内存地址 A(可重复;多镜像测试) |
@@ -93,7 +93,7 @@ trace on|off     q 退出
 > "新 cp.o + 旧 main.o"的**结构体布局不一致**版本, 表现为随机段错误(`make clean` 才能恢复)。
 
 源码按**模块**分目录: `shader/`(SIMT 核) · `2D-engine/`(固定功能 2D 引擎) · `3D-engine/`(3D 引擎: 透视/深度/校正插值) · `src/`(CP、内存、前端、工具)。
-头文件统一在 `include/`(编译期一个 `-Iinclude`,模块之间不互相包含私有头)。
+模拟器接口在 `include/`，共享接口从 `../../sw/generated/gpu_config.h` 导入。本地软件配置头文件由 Kconfig 写入 `build/config/include/generated/autoconf.h`。
 
 | 文件 | 职责 |
 |---|---|
@@ -140,6 +140,12 @@ flush
 深度测试、透视校正插值;与 C++ 模型一样按 FP32 逐运算舍入,GFX §10.10), `tests/run_tests.py` 的第 ⑪/⑭ 节把两边的帧缓冲(3D 还有深度缓冲)逐位对比 —— 这比
 "看起来画对了"强得多: 舍入错一位就会红。
 
+### 4.2 验证整数 GEMM
+
+使用 [可直接运行的 CP 脚本](../../docs/TINYGPT.md#11-先跑一笔标量-gemm) 验证 C=15 和 DONE=1。`--image matmul` 则运行固定 32×32×32 的 FP32 shader。两个入口验证不同的数据通路。`--cp-script` 属于软件模拟器，RTL 顶层尚未连接矩阵引擎。
+
+`src/cp.cpp` 同步计算 INT8 点积、累加和写回。`gemm_ops_` 每次乘加计 2 次操作，模型没有为矩阵阵列或 DMA 提供周期。后续推理实验先比较同一输入下的 INT32 张量，再比较还原后的激活和生成 ID。
+
 ## 5. 已知的规范缝隙(实现按"报错"处理)—— 均已写进 CMDS §8.1/§8.2
 
 - **命令环尾部只剩 4 字节时无法填充**(驱动侧已按 §2 的约定 `set_submit_pad(64)` 规避, 见下): CMDS §2.1 要求驱动用 `NOP` 填到末尾再回绕,但 §6.1 规定 `NOP ≥ 2 字`,
@@ -181,17 +187,17 @@ make gfx2d DEMO_ARGS="--frames 120 --ppm-dir /tmp/out"
 - **周期是"发射模型"不是时序仿真**: 每 SM 每周期发射 1 条(ISA §8.1)、div/rem 多周期占用、
   共享内存同 bank 异地址串行化 —— 后两条文档没给数值,是模拟器的假设(启动时打印)。
   访存的具体计费:**每条 warp 级 ld/st 只占 1 个发射槽,与它跨几行/几次请求无关**(合并度只统计在
-  `访存` 一行的"32B 行请求"里,不折算成拍数);共享同 bank 异地址按 `Σ(非空 bank 的不同地址数 − 1)`
+  `访存` 一行的"32B 行请求"里,不折算成拍数);`SIM_SHARED_CONFLICTS=y` 时共享同 bank 异地址按 `Σ(非空 bank 的不同地址数 − 1)`
   加占用拍数,这条语义由 `tests/sh_conflict.S` / `sh_twobank.S` / `sh_noconflict.S` 三个用例守着
   (v0.3 修过一个 bug:空 bank 也减 1,把单个 bank 的冲突抵消成 0)。
   它回答"指令数/占用槽/是否被 barrier 卡住",不回答"综合出来多少 MHz"。
-- **没有建模**: cache/写缓冲/延迟、2D/3D 引擎(命令按 `length_words` 跳过;3D 只在模拟器里)、FP16 与重量化 GEMM。
+- **模型边界**　2D、3D 和 INT8 GEMM 都实际执行功能计算。未模拟对应的流水、DMA、缓存与写缓冲时序。FP16 和 GEMM 重量化仍未实现。
 - **架构错误一律硬停**(ISA §2.6): 非法指令、未对齐访存、发散下的 `bar.sync`、缺 `ipdom` 的发散、
   队列/镜像校验失败 —— 全部报错并给出 `FAULT_PC` + 出错指令 + 现场寄存器,不静默继续。
 
 ## 8. 测试
 
-`make test` 会跑 `tests/doc_consistency_check.py` + `tests/isa_ref_check.py` + `tests/stack_model_check.py` + `tests/run_tests.py`(**118 项**, 其中第 ⑪/⑭ 节是 2D/3D 引擎与参考模型的逐像素对拍):
+`make test` 先运行 `check-config`，再跑 `tests/doc_consistency_check.py` + `tests/isa_ref_check.py` + `tests/stack_model_check.py` + `tests/run_tests.py`(**125 项**, 其中第 ⑪/⑭ 节是 2D/3D 引擎与参考模型的逐像素对拍):
 
 - **文档一致性**: `tests/isa_ref_check.py` —— ISA.md §5 的指令表 ↔ 汇编器 ↔ 译码器三方对照 + 位域往返
 - **正例**: clear/gouraud/matmul/abs/anim 结果校验 + 与独立参考模型逐元素比对(abs 是 §7.4 的逐 lane 条件内核,实测 4 次压栈/8 次收敛);
@@ -203,7 +209,7 @@ make gfx2d DEMO_ARGS="--frames 120 --ppm-dir /tmp/out"
 - **CP 边界(独立复核发现的问题逐条回归)**: `GEMM_STATUS` 可读且 INT8 GEMM 算对、`SM*_ERROR` 可写(清错后能重新 LAUNCH)、
   §4.1 前置条件顺序、`kernel_pc=0x04` 的分发、两个 SM 装不同镜像被拒、`CMD_QUEUE_SIZE=0` 不崩、`PARAMS` 越界不中止、
   `signal_id` 保留区、内核碰 MMIO 报 `MMIO_ACCESS`
-- **CLI 选项矩阵**: `make check-cli` 用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项
+- **CLI 选项矩阵**（基线 `1dcd87b` 共 66 项） `make check-cli` 用 `sw/frontend/tests/cli_matrix.py` 把 `--help` 里的每个选项
   在真实二进制上跑一遍(退出码 + 产物 + 错误文本),与 RTL 前端共用同一份用例;
 - **独立模型**: `tests/stack_model_check.py` 按 ISA §2.3.3 从零实现一遍路径推进规则(不用模拟器的代码),
   把"执行过的 PC 序列"与模拟器 `--trace` 逐条比对 —— 这是防止"参考模型与实现一起错"的那一层

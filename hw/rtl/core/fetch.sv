@@ -56,6 +56,7 @@ module fetch (
     reg           started_q;      // LAUNCH 过之后才允许取指
 
     wire [ 6:0] opcode     = inst[6:0];
+    wire        is_exit    = (opcode == 7'b0101011) && (inst[14:12] == 3'b010);
     wire        is_branch  = (opcode == 7'b1100011);                  
     wire        is_ipdom   = (opcode == 7'b1010111);                     
     wire        br_inv     = inst[28];     // 谓词取反
@@ -127,7 +128,8 @@ module fetch (
 
     assign halted   = halt | halted_q;
     assign err_imem = err_imem_now;
-    assign fault_pc = fault_pc_q;
+    // SM 在错误脉冲当拍采样 PC，之后保留首次错误现场。
+    assign fault_pc = (err_any && !fault_valid) ? pc : fault_pc_q;
 
     // 错误现场处理
     always_ff @(posedge clk) begin
@@ -188,6 +190,8 @@ module fetch (
 
                 S_SENT: begin
                     if (sent_handshake) begin
+                        // exit 已交给译码，停止预取，避免末字退出时访问 bank 之外的 PC。
+                        if (is_exit) started_q <= 1'b0;
                         if ((is_branch & ~br_uniform) & ~target_valid) begin
                             // 条件依赖每 lane 的谓词值，等 EXU 回送; 期间 PC/掩码/栈全不动
                             br_pending_q <= 1'b1;

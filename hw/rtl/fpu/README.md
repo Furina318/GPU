@@ -1,6 +1,6 @@
 # FPU(+fdiv/fsqrt 数据通路)
 
-ISA 只暴露 RV32F 的一个子集(ISA §3.3 / §5.2),但 RTL 把**完整的单精度数据通路**都实现了:
+RTL 的单精度运算单元提供的操作多于 shader ISA 暴露的子集。
 `fma` 是融合单元;`fdiv`/`fsqrt` 现在由 ISA 的 `fdiv`/`fsqrt` 指令发射(RV32F 子集),逐 lane 串行,执行期间 `busy` 反压。它们也被单元测试驱动。
 
 ## 模块
@@ -39,10 +39,9 @@ fpu #(ID_WIDTH=5) (
 
 ## 与 ISA 的边界
 
-- ISA 暴露:`fadd/fsub/fmul/fma/fnma`、`fmin/fmax`、`feq/flt/fle`、`fclass`、`fsgnj*`、`f2i/i2f`(ISA §5.2)。
-- **已暴露**:`fdiv`/`fsqrt`(ISA §3.3/§5.2)。逐 lane 除法/开方单元面积较大,执行期间反压;目标内核不用时不会产生额外节拍 ——
-  内核需要倒数时用 `divu` + 常数或直接查表(ISA §7.1/§7.3 的写法)。
-- 舍入模式固定为 RNE(`rm` 由译码器给出,但 ISA 没有 `fcsr` 指令可改)。
+- [指令集](../../../docs/ISA.md#52-fp32-算术r-型funct3001funct4-选择) 提供 `fadd/fsub/fmul/fmin/fmax`、四种融合乘加、`f2i/i2f` 与 `fdiv/fsqrt`。浮点比较通过 `setp` 写谓词。内部 `FCLASS`、`FSGNJ*` 和无符号转换单元不对应当前独立的 shader 助记符。
+- 普通浮点运算采用最近偶数舍入，`f2i` 向零截断并饱和。单元测试可覆盖多种舍入模式，shader 无 `fcsr` 写指令。除法和开方逐 lane 串行执行。
+- [TinyGPT 数值约定](../../../docs/TINYGPT.md#4-投影和数值约定) 需要最近偶数舍入的 INT8 量化。不能直接把 `f2i` 用作 round-even。LayerNorm 可用 `fsqrt` 和 `fdiv`，exp 与 tanh 需要另行实现并对拍。
 
 ## 验证
 

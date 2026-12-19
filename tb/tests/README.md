@@ -1,33 +1,30 @@
 # 测试目录
 
-测试按**被测子系统**分目录，不再把内存模块塞在 `core/` 下：
+以 [DUT 注册表](../harness/duts.py) 的 `essential` 为准。`make -C tb list` 显示所有配置，`make -C tb test` 选择默认集，`make -C tb test-all` 覆盖全部配置。默认集有 14 个 DUT、181 项测试，全量有 31 个 DUT、285 项测试。
 
-| 目录 | 内容 | 默认 `make test` |
+| 目录 | 默认 DUT | 全量额外覆盖 |
 |---|---|---|
-| `core/` | SM 顶层与前端：`core`（端到端内核）、`fetch`、`simt_stack` | 是 |
-| `mem/` | 存储子系统：`shared_mem`、`lsu`、`global_mem`、`axi_arb`，以及叶子模块 `instr_mem`/`lsu_coalescer`/`lsu_scheduler`/`wcb`/`mem_map`/`cp_adapter` | 关键模块是；叶子模块只在 `make test-all` |
-| `cp/` | 命令处理器：`cp`、`cmd_cache`、`crc32_word` | `cp`/`cmd_cache` 是；`crc32_word` 只在 `make test-all` |
-| `fpu/` | FPU 顶层与叶子：`fpu`、`fcvt`，以及 `fpu_decoder`/`fpu_arbiter` | `fpu`/`fcvt` 是；叶子只在 `make test-all` |
+| [core](core/) | core、fetch、simt_stack | fetch_imem、simt_stack_ovf |
+| [mem](mem/) | global_mem、lsu、shared_mem、axi_arb、axi_arb_stall | instr_mem、lsu_coalescer、lsu_scheduler、wcb、mem_map、cp_adapter、global_mem_axi、axi_width_up |
+| [cp](cp/) | cp、cmd_cache | crc32_word |
+| [fpu](fpu/) | fpu、fcvt | fpu_decoder、fpu_arbiter、fpu_arbiter_5 |
+| [gfx2d](gfx2d/) | gfx2d、gfx2d_rop64 | gfx2d64、gfx2d_interp、soc_2d |
 
-## 默认集（`make test`）
+## CP 与 SoC 边界回归
 
-只跑跨模块契约最关键、且不依赖某个叶子实现细节的用例：
+在仓库根目录执行下列命令，分别检查 [满容量镜像](../../hw/rtl/cp/cp.md#93-流式装载) 和 [2D 清错隔离](../../docs/GFX.md#72-状态寄存器)。
 
+```bash
+make -C tb dut DUT=cp TEST=test_load_kernel_size_boundary
+make -C tb dut DUT=core TEST=test_instruction_bank_end
+make -C tb dut DUT=soc_2d TEST=test_full_bank_launch
+make -C tb dut DUT=soc_2d TEST=test_2d_error_clear_isolation
 ```
-core  fetch  simt_stack  shared_mem  lsu  global_mem  axi_arb
-cp    cmd_cache           fpu         fcvt
-```
 
-共 11 个 DUT。叶子模块（`instr_mem`、`lsu_coalescer`、`lsu_scheduler`、`wcb`、
-`mem_map`、`cp_adapter`、`crc32_word`、`fpu_decoder`、`fpu_arbiter*`、`fetch_imem`、
-`simt_stack_ovf`）保留在 `make test-all`，因为它们的契约已经被上层用例覆盖，
-只有改到对应模块内部时才需要单独跑。
+独立 CP 检查 16,380、16,384 和 16,388 B 三种长度。独立 SM 先验证末字 `exit` 能正常退出，再换成 `nop` 检查越界异常和 `FAULT_PC`。SoC 测试让两个 SM 的 8 个 warp 在满容量镜像尾部各写一个字，并在最后一个指令地址退出。清错测试用保留的 2D 命令触发故障，验证 GEMM 清错、2D 清错和 CP 复位的作用范围。
 
-## 新增用例的放置规则
+## 新增用例
 
-- 改 SM 数据通路/前端 → `core/`
-- 改共享/全局内存、LSU、AXI → `mem/`
-- 改 CP/命令缓存 → `cp/`
-- 改 FPU 内部 → `fpu/`
-- 跨子系统的性能/启动时间用例放在它主要覆盖的子系统里，只保留**斜率/上界**断言，
-  不要绑定某个内核的绝对拍数。
+按主要验证对象放置。核心回归覆盖从 4 个 warp 缩减到 1 个 warp 的连续启动。图形改动补跑 `make -C tb diff-2d`。性能断言优先检查增量或上界，复现实验用的绝对周期与配置一并保存。
+
+目前 [CP 命令分派](cp/test_cp.py) 与 [关闭 GEMM 的 SoC](gfx2d/test_soc_2d.py) 分开验证。后续按 [TinyGPT 计划](../../docs/TINYGPT.md) 增加矩阵计算、DMA、错误注入和逐层差分。先保留独立的 INT32 参考，检查尾块、跨距、两种 B 布局和 C_ACCUM，再加入连续生成。新 DUT 的注册方法见 [测试指南](../README.md#adding-a-dut)。

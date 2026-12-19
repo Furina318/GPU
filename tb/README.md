@@ -226,8 +226,8 @@ model follows RISC-V (every NaN-producing arithmetic op returns the canonical
 
 ## 5. What is covered
 
-The full Verilator suite runs 280 tests across 31 DUT configurations.
-The default suite runs 178 tests across 14 configurations.
+The full Verilator suite runs 285 tests across 31 DUT configurations.
+The default suite runs 181 tests across 14 configurations.
 
 | DUT | tests | coverage |
 |---|---|---|
@@ -266,7 +266,7 @@ because findings A and B were protocol bugs:
 | `global_mem_axi` | 3 | AXI back-pressure, partial forwarding across WCB dequeue and write completion, simultaneous B and RLAST, and error injection on each read beat and the write response |
 | `lsu` | 9 | masked addresses, held store payloads, multi-line read failure with no partial writeback, shared load/store, cross-line global load (2 line requests in ascending line order), store word-index mapping, `BAD_ALIGN`, `MMIO_ACCESS` and `NO_MEM_REGION` |
 | `lsu_scheduler` | 6 | round-robin with two or four warps, stable grants during stalls, store routed to the WCB (no read request), load response routed back to its owner, and the flush owner handshake |
-| `core` | 23 | a local jump followed by a conditional branch, register initialization on launch, divergent barriers, waiting for flush and delayed write errors, end-to-end kernels on the SM top: 8-lane broadcast store, `ld.g`+add+`st.g` (line read + write merge), 4 warps using `tmov`/`wmov` to write `4*(tid+wid*8)`, 2 warps doing `st.s` → `bar.sync` → `ld.s` (shared memory + barrier flush), `divu`/`x/0`/`mul` through the MDU, `fmul`/`fadd`/`fma.f32` through the shared FPU, per-lane FP with lane-distinct inputs, an 8-lane **24B-stride** load spanning 6 lines, the **real** `sw/kernels/gouraud.S` (full, partial and padded vertex groups, bit-exact results and coalesced traffic), a predicated write whose false lanes must not commit, and an 8-round `loop` guarded by `setp` on **p3** (regression for the one-hot `setp_pdst` truncation that turned p3 writes into p0), and **two launches of the same SM** (a second kernel must actually run — regression for warps that stayed stuck in `W_EXIT` after the first `exit`) |
+| `core` | 25 | final-word exit and fall-through fault PC, a 4-to-1 warp relaunch, a local jump followed by a conditional branch, register initialization on launch, divergent barriers, waiting for flush and delayed write errors, end-to-end kernels on the SM top: 8-lane broadcast store, `ld.g`+add+`st.g` (line read + write merge), 4 warps using `tmov`/`wmov` to write `4*(tid+wid*8)`, 2 warps doing `st.s` → `bar.sync` → `ld.s` (shared memory + barrier flush), `divu`/`x/0`/`mul` through the MDU, `fmul`/`fadd`/`fma.f32` through the shared FPU, per-lane FP with lane-distinct inputs, an 8-lane **24B-stride** load spanning 6 lines, the **real** `sw/kernels/gouraud.S` (full, partial and padded vertex groups, bit-exact results and coalesced traffic), a predicated write whose false lanes must not commit, and an 8-round `loop` guarded by `setp` on **p3** (regression for the one-hot `setp_pdst` truncation that turned p3 writes into p0), and **two launches of the same SM** (a second kernel must actually run — regression for warps that stayed stuck in `W_EXIT` after the first `exit`) |
 | `cp_adapter` | 3 | CP line/word read through `cp_mem_adapter` (16 beats of 32 bits for 64B, two 8-beat bursts on the AXI side, unaligned start still reads the whole line; a word read is exactly one beat) and a word read + write round trip |
 | `axi_arb` | 4 | two masters reading concurrently (one burst at a time), CP priority, a full AW/W/B write burst, and back-to-back reads from the same master |
 | `axi_arb_stall` | 1 | independently stall AR and AW, inject CP requests after the grant, check every payload field and route R/W/B |
@@ -275,7 +275,7 @@ because findings A and B were protocol bugs:
 | `gfx2d64` | 52 | same 52 cases at `DATA_W=64`, `axi_ram_model` 64-bit |
 | `gfx2d` | 52 | `2D_FILL` into ARGB8888 (four 32B AW bursts) and RGB565 (two rows merged into one line), RGB565 partial-word byte strobes at `+0`/`+2`, scissor clipping, `OUT_OF_RANGE`, reserved `2D_SET_REG` offset/upper bits ⇒ `BAD_REG`, `BLEND_MODE` 1/2 with target read (ARGB and RGB565), an empty `2D_FLUSH`, `FB_BASE` window rejection, 8 ROP entries resident under AW back-pressure, and `2D_BLIT` (ARGB→ARGB, ARGB→RGB565, RGB565→ARGB, FLIP_X/Y, COLKEY, non-tight src stride, multi-line source/destination, source/destination row unaligned, scissor; COLKEY and HFlip/VFlip may use the 32B line path), plus unaligned/partial-line FILL, `2D_DRAW` (常量色/渐变/高光四边形几何、s32.16 边方程、top-left、bbox、目标读 + SRC_OVER、参数错误), and source/destination overlap rejection; multi-chunk/row unaligned HFlip and next-chunk prefetch; the wrapper is `gfx2d + axi_ram_model`, host byte bypass checks every pixel |
 | `axi_width_up` | 3 | 32→64 adapter: single, unaligned, odd-tail; `axi_ram_dual` 64-bit B port |
-| `soc_2d` | 7 | SM fault recovery, write forwarding, partial SM1 launches, reset during 2D writes, rejecting unsupported GEMM, byte counters and the real CP→2D path on `gpu_system` where host AXI-Lite writes the command ring, CP executes `SET_REG`+`FILL`/`BLIT`/`DRAW`+`FLUSH`, 2D uses its dedicated 64-bit port into the dual-port DDR; checks pixels, `CP_ERROR`, `2D_ERROR`, `2D_STATUS.DONE`, `IRQ_STATUS[3]`, `SEM[1/2/3]` and `CMD_TAIL` |
+| `soc_2d` | 9 | 2D error clear isolation, both SMs executing the final word of a full bank, SM fault recovery, write forwarding, partial SM1 launches, reset during 2D writes, rejecting unsupported GEMM, byte counters and the real CP→2D path on `gpu_system` where host AXI-Lite writes the command ring, CP executes `SET_REG`+`FILL`/`BLIT`/`DRAW`+`FLUSH`, 2D uses its dedicated 64-bit port into the dual-port DDR; checks pixels, `CP_ERROR`, `2D_ERROR`, `2D_STATUS.DONE`, `IRQ_STATUS[3]`, `SEM[1/2/3]` and `CMD_TAIL` |
 
 The `fetch` testbench plays the *environment*, not the answer: a fake instruction
 SRAM (1-cycle `imem_req`/`imem_rsp`), a fake decoder that always accepts, and a
@@ -311,7 +311,7 @@ resource use or DDR contention.
 
 | DUT | tests | coverage |
 |---|---|---|
-| `cp` | 25 | header dependencies on async SM and 2D operations including a shared semaphore, CMDS §7 register file (reset values, RO, write-any-value-clears, `CP_STATUS`), NOP/variable-length walk + `IRQ_ON_DONE`, SIGNAL/WAIT/READ_REG/IRQ/FENCE/PARAMS, queue boundary errors (len<2, past `CMD_TAIL`, reserved opcode, reserved `cmd_flags`), `WAIT` timeout and real `wait_id` blocking, `LOAD_KERNEL` (header + CRC + both SMs' instruction SRAM + `SM_KERNEL_MASK`) followed by LAUNCH to `SM_DONE` (semaphore + `IRQ_LAUNCH_DONE`), CRC/flag mismatch, `LAUNCH_REJECT` / `STALE_SM_ERROR` ordering, SM fault without signalling, GEMM/2D payload dispatch, 2D async completion/signal/error/timeout and FLUSH sync rejection, engine fault, `CP_RESET` semantics, `BUS_ERROR` on a queue read, and the queue-pointer register rules (§2.1/§6.2/§7: `CMD_QUEUE_SIZE` must be `>= 8` and a multiple of 8, `CMD_QUEUE_BASE` 4B-aligned outside the MMIO window, `CMD_HEAD` in-range and 4B-aligned and **host-only**; IDLE-only timing; the command path reports `CMD_ERROR`/`ILLEGAL_STATE` while a host MMIO write is silently ignored) -- including the check that a host write moving `head` back onto already-consumed commands makes the CP **re-read the queue from memory** instead of reusing its line buffer |
+| `cp` | 26 | full and partial instruction banks, rejection above 16 KiB, header dependencies on async SM and 2D operations including a shared semaphore, CMDS §7 register file (reset values, RO, write-any-value-clears, `CP_STATUS`), NOP/variable-length walk + `IRQ_ON_DONE`, SIGNAL/WAIT/READ_REG/IRQ/FENCE/PARAMS, queue boundary errors (len<2, past `CMD_TAIL`, reserved opcode, reserved `cmd_flags`), `WAIT` timeout and real `wait_id` blocking, `LOAD_KERNEL` (header + CRC + both SMs' instruction SRAM + `SM_KERNEL_MASK`) followed by LAUNCH to `SM_DONE` (semaphore + `IRQ_LAUNCH_DONE`), CRC/flag mismatch, `LAUNCH_REJECT` / `STALE_SM_ERROR` ordering, SM fault without signalling, GEMM/2D payload dispatch, 2D async completion/signal/error/timeout and FLUSH sync rejection, engine fault, `CP_RESET` semantics, `BUS_ERROR` on a queue read, and the queue-pointer register rules (§2.1/§6.2/§7: `CMD_QUEUE_SIZE` must be `>= 8` and a multiple of 8, `CMD_QUEUE_BASE` 4B-aligned outside the MMIO window, `CMD_HEAD` in-range and 4B-aligned and **host-only**; IDLE-only timing; the command path reports `CMD_ERROR`/`ILLEGAL_STATE` while a host MMIO write is silently ignored) -- including the check that a host write moving `head` back onto already-consumed commands makes the CP **re-read the queue from memory** instead of reusing its line buffer |
 | `cmd_cache` | 11 | the CP's command-line cache on its own: miss fills beat by beat from the bus and the second read hits with zero extra bus traffic (<= 4 cycles), two lines mapping to the same set evict each other, the internal prefetcher warms line L+1 after a real request, a `pub_valid` publish background-fills the whole published window (3 lines, then every read hits), the cursor **wraps at the ring end**, a publish that stops at the ring end reads nothing outside the ring, a **range** invalidate only drops the republished lines while an untouched neighbour still hits, `inval_all` forces a refill, `port_free=0` defers the fill (no bus read, no `rsp`, `busy` stays 0 -- the mutual-exclusion rule that keeps the CP from deadlocking against itself), and a bus-error line is reported but **not** installed in the cache, and a **publish during an in-flight fill** drops the stale bytes so the request re-reads the new command |
 | `crc32_word` | 1 | CRC-32/ISO-HDLC word-at-a-time against `zlib.crc32` (standard vector, a real kernel image, 20 random streams) -- this is what makes `LOAD_KERNEL`'s header check trustworthy |
 
@@ -344,6 +344,17 @@ Tests are written so that a mass of vectors produces a readable failure: the
 `Scoreboard` collects mismatches and reports "N of M checks failed" with the
 first handful instead of aborting on the first one. Random tests print the
 deferred/skipped vector counts so a silently shrinking test is visible.
+
+### GEMM coverage
+
+The [CP test](tests/cp/test_cp.py) checks the descriptor header, payload, completion IRQ and semaphore with a responder. The [SoC test](tests/gfx2d/test_soc_2d.py) expects `CMD_ERROR` with `HAS_GEMM=0`. Neither runs a matrix datapath. Run both before enabling a new engine.
+
+```bash
+make -C tb dut DUT=cp TEST=test_gemm_and_2d_dispatch
+make -C tb dut DUT=soc_2d TEST=test_unsupported_gemm
+```
+
+The [integration plan](../docs/TINYGPT.md) starts with independent engine error clears and a single INT8 MAC. Keep the disabled configuration as a separate regression. Register the new DUT only after the RTL and scoreboard exist.
 
 ## 6. Conventions for new tests
 

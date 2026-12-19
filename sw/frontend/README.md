@@ -8,7 +8,7 @@
 |---|---|
 | `cli.h` | **唯一的选项表**:规范名、短名、是否带值、适用后端、帮助文本、分组、旧名(`alias_of`) |
 | `image_path.h` | 镜像名 → 路径:按"当前目录 → `sim/simulator/build/` → 可执行文件旁 `../simulator/build/`"查找,先 `<名>.bin` 再裸名 |
-| `manifest.h` | `.kmeta` 清单解析(纯命令测试:2D 引擎、CP 错误路径) |
+| `manifest.h` | `.kmeta` 清单解析，支持纯 2D 与 2D、shader 混合帧 |
 | `runner.h` | 清单执行器 + JSON 报告:`fe::Backend` 抽象、`fe::run_manifest`、`fe::write_json` |
 | `README.md` | 本文件:命令行/清单/退出码的权威说明 |
 
@@ -22,8 +22,8 @@ sim/simulator/build/simulator --image clear --warps 8
 sim/run-sim/build/run_sim     --image clear --warps 8
 
 # 清单用例
-sim/simulator/build/simulator --manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta --json r.json
-sim/run-sim/build/run_sim     --manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta --json r.json
+sim/simulator/build/simulator --manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta --json simu.json
+sim/run-sim/build/run_sim     --manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta --json rtl.json
 ```
 
 选项分组(完整列表见 `--help`,由 `cli.h` 的同一张表生成):
@@ -101,7 +101,7 @@ check  0x10000000 words=3072 file=hybrid_frame.golden
 | `view` | `view fb_base=ADDR w=N h=N` | 设置帧缓冲基址(CP 的 `FB_BASE`)与画布尺寸 |
 | `mem` | `mem ADDR file=PATH` | 把文件原样铺进全局内存(host 写内存,不经命令环) |
 | `image` | `image PATH` | 内核镜像;**schema 2**;装镜像并提交 `LOAD_KERNEL` |
-| `param` | `param OFF VALUE` | 常量区偏移(字节,4 对齐)与值;**schema 2**,写在 `image` 之后 |
+| `param` | `param OFF VALUE` | 常量区偏移(字节,4 对齐)与值;**schema 2**,写在 `image` 之后。偏移必须小于 `PARAMS_MAX_WORDS × 4`，默认最高 1020 B |
 | `launch` | `launch [warps=N] [flags=M]` | 提交 `PARAMS`+`LAUNCH`;**schema 2**;`warps` 默认 4,`flags` 默认取镜像头 |
 | `cmd` | `cmd <op> <原始命令字...> [async]` | 操作码:`fill/blit/draw/setreg/flush`,或 `0xNN` 数字;`async` 置 `ASYNC_2D`(仅 2D,`flush` 不允许) |
 | `check` | `check ADDR [words=N] file=PATH` | 读回 `N` 个字与文件逐字比较;省略 `words=` 时按文件长度推断 |
@@ -113,9 +113,7 @@ check  0x10000000 words=3072 file=hybrid_frame.golden
 - `setreg` 2 字:`off value`
 - `flush` 0 字;`draw` 4 字
 
-`fe::run_manifest` 的顺序是固定的:**设 `view` → 按文件顺序执行 `mem`/`image`+`launch`/`cmd`
-→ 跑到底 → 逐项 `check`**。顺序就是命令环顺序,所以"先 2D 背景、再 shader、再 2D 精灵"
-只要在清单里按这个次序写,两个后端都会照此执行;不需要额外的同步指令。
+`fe::run_manifest` 先设置视图，按文件顺序处理操作，最后逐项 `check`。已有待执行命令时，下一次 `mem` 覆写之前先运行到完成。复用镜像上传区前也会结束上一批。RTL 可以把独立的异步 2D 与 shader 放在同一批，提交顺序不能保证两者完成的先后。不要让异步操作和后续内核无同步地写同一片区域。
 
 `--update-golden` 把读回结果写回 `check` 行指向的文件(重新生成基线);它要求 `check`
 项的 `words=` 或文件长度已知。改完黄金图必须**两个后端各跑一次**:
@@ -160,8 +158,8 @@ scissor 裁剪填充、`FLUSH`,以及 3072 字帧缓冲的逐字比较。
 ```bash
 python3 sw/frontend/tests/cli_matrix.py --bin sim/simulator/build/simulator --backend simu
 python3 sw/frontend/tests/cli_matrix.py --bin sim/run-sim/build/run_sim     --backend rtl
-python3 sw/frontend/tests/cli_matrix.py --bin ... --backend rtl --only dump  # 只跑名字含 dump 的
-python3 sw/frontend/tests/cli_matrix.py --list                             # 列出用例名
+python3 sw/frontend/tests/cli_matrix.py --bin sim/run-sim/build/run_sim --backend rtl --only dump  # 只跑名字含 dump 的
+python3 sw/frontend/tests/cli_matrix.py --bin sim/simulator/build/simulator --backend simu --list                             # 列出用例名
 ```
 
 也可以用 Makefile 的糖(两个目录各跑自己那个后端):
@@ -177,10 +175,8 @@ sw/frontend/tests/run_cli_matrix.sh   # 两个都跑,任一失败则退出 1
 
 ## 7. 实现边界
 
-- 清单模式**不加载内核镜像**:它验证的是命令环/CP/引擎,不验证 shader。内核测试继续走
-  `--image` + 参考模型(`sw/verify/`),两条路径共用同一套退出码与选项。
-- `fe::Backend` 只有 8 个原语(`name/begin/poke/peek/set_view/submit_2d/run/cycles`),后端
-  差异全部收敛在这 8 个函数里:模拟器的 `poke/peek` 直接读写 `Machine` 内存,RTL 的走
-  `RtlPort`(DDR 模型);`submit_2d(op, args, flags, err)` 一边是 `cp.submit_2d`,另一边是 `gpu.push(cmd::two_d)`;`flags` 为 0 时同步,bit3 为异步 2D(`async` 关键字)。
+- `schema 1` 验证 2D 命令。`schema 2` 增加 shader 镜像、参数与启动。单内核运行可用 `--image` 和 [内置校验器](../verify/README.md)。
+- [Backend](runner.h) 有 9 个操作。`begin/set_view` 建立批次，`poke/peek` 读写内存，`submit_2d/kernel_image` 提交工作，`run` 执行，`name/cycles` 标识后端及统计。模拟器的周期来自发射模型，RTL 计上升沿。
+- `--cp-script` 是 C++ 模拟器专用入口，见 [标量 GEMM](../../docs/TINYGPT.md#11-先跑一笔标量-gemm)。当前两种清单都没有 GEMM 或模型推理语法。软件默认值与 CLI 覆盖见 [配置指南](../../docs/CONFIG.md)。
 - 清单解析是 fail-closed 的:未知行首、参数个数不对、文件读不到都直接 exit 1,不会"跳过
   继续跑"。

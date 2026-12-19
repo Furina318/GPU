@@ -9,6 +9,8 @@ host 侧的"下命令"这一层：把一条 CP 命令长什么样、怎么塞进
 - **上层只剩四步**：装镜像 → 起内核 → 等结果 → 校验（`api/gpu_api.h`）；
 - **新增一个内核只加两张表**（常量区参数 + 输入/校验用例），不改任何 C++ 开关链。
 
+[共享接口](../../docs/CONFIG.md) 由 `hw/rtl/defines.vh` 导出。驱动通过 `gpu::cfg` 读取生成值，`gpu::cmd` 和 `gpu::driver` 继续提供已有 API。单独编译驱动前先执行 `python3 sw/gpu_config.py --check`。
+
 ## 1. 分层
 
 ```
@@ -83,22 +85,23 @@ for (int frame = 0; frame < frames; ++frame) {
 #include "driver/ring.h"
 #include "driver/doorbell.h"
 
-gpu::driver::Ring ring(gpu::cmd::QUEUE_BASE, 4096, gpu::cmd::QUEUE_PAD);
-ring.set_tail(tail_from_reg);             // tail 由调用方持有, Ring 不存
+gpu::driver::Ring ring(gpu::cmd::QUEUE_BASE, gpu::cmd::QUEUE_SIZE, gpu::cmd::QUEUE_PAD);
+ring.set_tail(tail_from_reg);             // 从当前尾指针恢复，push 成功时更新 Ring 内的 tail
 for (const gpu::cmd::Cmd& c : cmds)
     if (!ring.push(c, [&](uint32_t a, uint32_t w) { port.poke(a, w); }))
-        return fail(ring.error());        // 队列满 / 尾部放不下 NOP 填充
+        return fail(ring.error());        // 检查跨环及 NOP 填充错误
 
 const int rc = gpu::driver::flush(port, ring.tail(), /*max_cycles=*/1'000'000);
 ```
 
-`Ring` 只做序列化：回绕时写一条 NOP 把剩余空间填掉，命令按 `QUEUE_PAD`(64) 补齐，
+调用方先依据 HEAD 和 TAIL 检查剩余容量，避免覆盖未消费的命令。`Ring` 只做序列化：回绕时写一条 NOP 把剩余空间填掉，命令按 `QUEUE_PAD`(64) 补齐，
 一条命令永不跨环末尾。`push()` 写命令时通过你给的 lambda 落盘，所以同一个 `Ring`
 既能服务事务级的 `SimPort`，也能服务带日志的 TB。
 
 ### 2.4 自检（秒级，不碰仿真器）
 
 ```bash
+mkdir -p build
 g++ -std=c++17 -Wall -Wextra -I sw sw/driver/test_cmd_builder.cpp -o build/test_cmd_builder
 ./build/test_cmd_builder
 
@@ -114,7 +117,7 @@ g++ -std=c++17 -Wall -Wextra -I sw sw/driver/test_driver.cpp -o build/test_drive
 // cmd_builder.h —— 每条命令一个纯函数, 返回 Cmd{words}
 gpu::cmd::nop(len) · write_reg(dst, val) · read_reg(src, dst) · load_kernel(src, bytes, sm_mask)
 gpu::cmd::launch(pc, num_warps, flags, signal_id, wait_id) · fence() · signal(addr, val)
-gpu::cmd::wait_mem(addr, val) · irq(id) · params(off, words) · gemm(desc[16]) · two_d(op, args) ·
+gpu::cmd::wait_mem(addr, val) · irq(id) · params(off, words) · gemm(desc[16], sig, wait) · two_d(op, args) ·
   three_d_set_reg(off, val) · three_d_clear(color, depth_bits) · three_d_draw(addr, count, fmt, prim, clip_en)
 // Cmd::words.size() 就是 length_words; Cmd::bytes() = words.size()*4
 
@@ -135,16 +138,23 @@ ring_sync_tail(port, tail_addr) · ring_kick(port) · wait_idle(port, max_cycles
 // api/gpu_api.h
 Gpu(port, base, size) · configure_queue(base, size) · set_warps / warps · base · tail · rewind
 upload(words, addr) / upload(bytes, addr) · push(Cmd)
+enqueue_kernel(path, src_addr=IMG_BASE, sm_mask=0x3)
 load_kernel(path, src_addr=IMG_BASE, sm_mask=0x3, max_cycles)
 launch(params, signal_id=SEM_NONE, wait_id=SEM_NONE, num_warps=0, flags=0xFFFFFFFF, const_off=0)
 wait_sem(sem_addr, value) · flush_and_wait(max_cycles) · dump(FILE*) · error()
 ```
 
+### GEMM 描述符
+
+`gpu::cmd::gemm(desc, sig, wait)` 接受 16 个字。构造器保留 word0 的命令标志，写入长度和 opcode，并用 sig、wait 覆盖 word1。矩阵标志位在 word9，不能填到命令标志里。对 `A[M,K] × W[N,K]ᵀ`，word5 为 `(N << 16) | M`，word6 低半字为 K，word9 为 `0x200`。A、B、C 基址按 16 B 对齐。跨距用元素数表示。
+
+首次联调可复现 [C++ 单 MAC](../../docs/TINYGPT.md#11-先跑一笔标量-gemm)。当前 SoC 会拒绝 GEMM。接入后，272 条描述符单独就需 17,408 B，超过默认 4 KiB 环。应按依赖分批发布并回收空间，不能把整个请求一次塞入队列。
+
 ## 4. 怎么扩展
 
 ### 加一条新命令
 
-1. `hw/rtl/cp/cmd_decode.sv` 定长度、字段、合法取值——**它才是权威**；
+1. 先在 [命令手册](../../docs/CMDS.md) 定义字段，在 `hw/rtl/defines.vh` 分配编码，再同步生成头文件、RTL 译码和 C++ CP。
 2. `cmd_builder.h` 加一个 builder：`word0 = (len<<16) | (flags<<8) | opcode`，
    `word1 = (signal_id<<16) | wait_id`（**所有命令**都是这个布局）；
 3. 有完成语义就在 `api/gpu_api.h` 加一个薄封装；

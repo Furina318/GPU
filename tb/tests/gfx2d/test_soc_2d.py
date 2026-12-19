@@ -26,7 +26,7 @@ from tests.cp.cp_env import (
 )
 
 sys.path.insert(0, str(E.REPO / "sw"))
-from assembly import assemble  # noqa: E402
+from assembly import HW, assemble  # noqa: E402
 
 # CP 复位后的 FB_BASE 是 0x1000_0000; 故意换一个基址, 用来验证 CP→2D 侧带。
 SOC_FB = 0x1000_2000
@@ -125,10 +125,16 @@ async def ram_read(dut, addr: int) -> int:
 
 async def wait_idle(dut, timeout: int = 8000) -> None:
     for _ in range(max(4, timeout // 8)):
-        if (await h_axil_read(dut, MMIO_CP_STATUS)) & 1:
+        status = await h_axil_read(dut, MMIO_CP_STATUS)
+        if status & 1:
             return
+        if status & 4:
+            break
         await FallingEdge(dut.clk)
-    raise AssertionError("CP did not return to IDLE")
+    regs = [await h_axil_read(dut, addr) for addr in
+            (MMIO_CP_ERROR, E.MMIO_CMD_HEAD, MMIO_CMD_TAIL, E.MMIO_SM_KERNEL_MASK,
+             E.MMIO_SM0_ERROR, E.MMIO_SM0_FAULT_PC, E.MMIO_SM1_ERROR, E.MMIO_SM1_FAULT_PC)]
+    raise AssertionError(f"CP status={status:#x}, error/head/tail/mask/sm0/pc0/sm1/pc1={regs}")
 
 
 @cocotb.test()
@@ -326,6 +332,54 @@ async def test_sm_fault_reset_and_forward(dut):
     assert await ram_read(dut, E.FB_BASE) == 77
     assert int(dut.ctr_mmio.value) == 0
     assert int(dut.ctr_lines.value) == int(dut.ctr_ar.value) + int(dut.ctr_aw.value)
+
+
+@cocotb.test()
+async def test_2d_error_clear_isolation(dut):
+    """GEMM 清错不能清除 2D 故障，2D 清错不能解除 CP 的错误停机。"""
+    await fresh(dut)
+    await submit_commands(dut, make_cmd(HW["CMD_2D_DRAW_INDEXED"], []))  # 保留命令
+    await expect_fault(dut, E.CPERR_ENGINE_FAULT)
+    assert await h_axil_read(dut, MMIO_2D_ERROR) == HW["GFXERR_BAD_PARAM"]
+    await h_axil_write(dut, E.MMIO_GEMM_ERROR, 1)
+    assert await h_axil_read(dut, MMIO_2D_ERROR) == HW["GFXERR_BAD_PARAM"]
+    assert await h_axil_read(dut, MMIO_2D_STATUS) & 4
+    await h_axil_write(dut, MMIO_2D_ERROR, 1)
+    assert await h_axil_read(dut, MMIO_2D_ERROR) == 0
+    assert not (await h_axil_read(dut, MMIO_2D_STATUS) & 4)
+    assert await h_axil_read(dut, MMIO_CP_ERROR) == E.CPERR_ENGINE_FAULT
+    await h_axil_write(dut, E.MMIO_CP_RESET, 1)
+    await wait_idle(dut)
+    await submit_commands(dut, make_cmd(CMD_2D_FLUSH, []))
+    await wait_idle(dut)
+    assert await h_axil_read(dut, MMIO_2D_STATUS) == 2
+
+
+@cocotb.test()
+async def test_full_bank_launch(dut):
+    """两个 SM 跳到满容量镜像的尾部写回各 warp 的结果，在末字执行 exit。"""
+    await fresh(dut)
+    sem = 14
+    await ram_write(dut, SEM_BASE + 4 * sem, 0)
+    for wid in range(8):
+        await ram_write(dut, E.FB_BASE + 128 + 4 * wid, 0)
+    count = (HW["INSTR_SRAM_SIZE"] - HW["IMG_HDR_BYTES"]) // 4
+    tail = """tail: lui r1, FB_BASE_HI
+        wmov r2, wid
+        slli r3, r2, 2
+        add r1, r1, r3
+        addi r2, r2, 81
+        st.g 128(r1), r2
+        exit
+    """
+    source = "j tail\n" + "nop\n" * (count - 1 - len(tail.strip().splitlines())) + tail
+    assert len(assemble(source).image()) == HW["INSTR_SRAM_SIZE"]
+    await submit_shader(dut, source, sem, warps=8)
+    await wait_idle(dut, timeout=32000)
+    assert await h_axil_read(dut, E.MMIO_SM_KERNEL_MASK) == 3
+    assert await ram_read(dut, SEM_BASE + 4 * sem) == 1
+    for wid in range(8):
+        assert await ram_read(dut, E.FB_BASE + 128 + 4 * wid) == 81 + wid
 
 
 @cocotb.test()

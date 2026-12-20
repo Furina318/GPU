@@ -4,7 +4,7 @@
 
 **从这里开始读**:想写内核 → [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D/3D 图形 → [图形引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
 
-[TinyGPT 计划](PLAN.md)的完整前向已接通。输入 ID 后，[SM](sw/ai/sm/README.md) 计算嵌入、归一化、量化、注意力与 GELU，维护显存中的 KV。[矩阵引擎](hw/rtl/tensor/README.md)复用 64 个乘法器执行 GEMM 和单行 GEMV。主机加载模型、分词、提交命令并从 logits 贪心采样。3 组训练权重请求已通过 [C 级全系统 RTL 验收](docs/TINYGPT.md#16-sm-完整前向)，共 48 个新 token 与量化参考一致。
+[TinyGPT 计划](PLAN.md)的完整前向已接通。输入 ID 后，[SM](sw/ai/sm/README.md) 计算嵌入、归一化、量化、注意力与 GELU，维护显存中的 KV。[矩阵引擎](hw/rtl/tensor/README.md)复用 64 个乘法器执行 GEMM 和单行 GEMV。预填充按头和行分到两个 SM，解码按头分工。主机加载模型、分词、提交命令并从 logits 采样。3 组训练权重请求已通过 [C 级全系统 RTL 验收](docs/TINYGPT.md#17-注意力复用与双-sm)，共 48 个新 token 与量化参考一致。双 SM 注意力使每组 16+16 请求的总周期减少 35.86%。
 
 ```bash
 # 无需训练，使用固定测试权重
@@ -15,7 +15,7 @@ make -C sw/ai check-sm-rtl-debug
 python3 sw/ai/infer.py --prompt 'Once upon a time, a little rabbit' --tokens 16 --verify
 ```
 
-默认使用指令模拟器。加 `--backend rtl` 运行耗时更长的逐周期仿真。交互输入、文本文件和模型准备见[推理与训练说明](sw/ai/README.md)。
+交互使用 `make -C sw/ai infer`，尝试温度采样和限制重复用 `make -C sw/ai story`。默认使用指令模拟器。加 `--backend rtl` 运行耗时更长的逐周期仿真。交互输入、文本文件和模型准备见[推理与训练说明](sw/ai/README.md)。
 
 ## 1. 系统一览
 

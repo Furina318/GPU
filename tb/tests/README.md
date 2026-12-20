@@ -26,7 +26,7 @@ make -C tb dut DUT=soc_2d TEST=test_2d_error_clear_isolation
 
 ## TinyGPT 软件回归
 
-`make -C sw/ai test-sm` 运行[完整前向测试](transformer/test_sm.py)，用增量解码和一次预填充对比完整 KV 与末行 logits，检查零行、ID 边界、超长请求及损坏轨迹。`make -C sw/ai check-sm-rtl-debug` 将同一镜像放到完整 SoC 上运行。用 `make -C sim/run-sim bench-gemv` [对照三组阵列参数](tensor/compare_gemv.py)。
+`make -C sw/ai bench-attention` 在 RTL 上对照五种调度。加 `PRESET=v1` 验证 8 个 warp 的奇数行分工。`make -C sw/ai test-sm` 运行[完整前向测试](transformer/test_sm.py)，用增量解码和一次预填充对比完整 KV 与末行 logits，检查概率复用、多 warp、双 SM、固定种子采样、零行、ID 边界、超长请求及损坏轨迹。`make -C sw/ai check-sm-rtl-debug` 将同一镜像放到完整 SoC 上运行。用 `make -C sim/run-sim bench-gemv` [对照三组阵列参数](tensor/compare_gemv.py)。
 
 `make -C sim/simulator test-tinygpt` 运行 [C++ 逐层和命令环差分](transformer/test_tinygpt.cpp)与[独立 Python 复算](transformer/check_reference.py)。这两项使用固定测试权重，不计入 34 个 RTL DUT。数据格式见 [TinyGPT 软件参考](../../sw/ai/README.md)。
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "gemm_layout.hpp"
+#include "sampler.hpp"
 #include "api/gpu_api.h"
 
 #include <algorithm>
@@ -14,10 +15,13 @@ namespace tinygpt::sm {
 namespace fs = std::filesystem;
 using Word = uint32_t;
 
+enum class AttentionMode { Serial, Reuse, Multi, Heads, Dual };
+
 struct Request {
     Config cfg;
     int steps;
     std::vector<int> ids;
+    AttentionMode attention = AttentionMode::Serial;  // legacy requests
 
     explicit Request(const fs::path& dir) {
         std::ifstream f(dir/"sm-request.txt");
@@ -26,6 +30,15 @@ struct Request {
             throw std::invalid_argument("expected sm-request.txt: debug|v1 steps id ...");
         cfg = preset == "debug" ? debug : v1;
         if (steps < 1 || steps > cfg.context) throw std::invalid_argument("invalid step count");
+        if (f >> std::ws && f.peek() == '@') {
+            std::string mode;
+            f >> mode;
+            if (mode == "@reuse") attention = AttentionMode::Reuse;
+            else if (mode == "@multi") attention = AttentionMode::Multi;
+            else if (mode == "@heads") attention = AttentionMode::Heads;
+            else if (mode == "@dual") attention = AttentionMode::Dual;
+            else if (mode != "@serial") throw std::invalid_argument("invalid attention mode");
+        }
         while (f >> std::ws && !f.eof()) {
             int id;
             if (!(f >> id) || id < 0 || id >= cfg.vocab)
@@ -56,11 +69,12 @@ class Forward {
     static constexpr Word kv = base+0x200000, x = base+0x300000, y = base+0x310000;
     static constexpr Word work = base+0x320000, scales = base+0x360000;
     static constexpr Word tokens = base+0x361000, logits = base+0x362000;
-    enum Op { Embed, NormOp, Quant, Post, Gelu, Attention };
+    enum Op { Embed, NormOp, Quant, Post, Gelu, Attention, AppendKV };
     gpu::driver::CpPort& port;
     gpu::api::Gpu gpu;
     const Model& model;
     const Word d, hd, context;
+    const AttentionMode mode;
     const uint64_t budget;
     GemmLayout layout;
     Word next = base+0x100000, position;
@@ -86,21 +100,46 @@ class Forward {
         if (!gpu.push(cmd)) throw std::runtime_error(gpu.error());
     }
 
-    void finish(const std::string& op, uint64_t start) {
+    void finish(const std::string& op, uint64_t start, Word warps=0) {
         if (gpu.flush_and_wait(budget)) {
             gpu.dump();
             throw std::runtime_error("CP failed at "+op+" position "+std::to_string(length));
         }
-        trace << length << '\t' << op << '\t' << ticks-start << '\n';
+        trace << length << '\t' << op << '\t' << ticks-start << '\t' << warps << '\n';
     }
 
-    void launch(Op op, const std::vector<Word>& args) {
-        const char* names[] = {"embed","norm","quant","post","gelu","attention"};
+    void launch(Op op, const std::vector<Word>& args, Word warps=1) {
+        const char* names[] = {"embed","norm","quant","post","gelu","attention","append_kv"};
         auto start = ticks;
         submit(gpu::cmd::params(0,args));
-        submit(gpu::cmd::launch(gpu.image().entry_off + 4*op,1,gpu.image().flags));
-        finish(names[op],start);
+        submit(gpu::cmd::launch(gpu.image().entry_off + 4*op,warps,gpu.image().flags));
+        finish(names[op],start,warps);
         ++launches;
+    }
+
+    bool dual_sm() const {
+        return mode == AttentionMode::Heads || mode == AttentionMode::Dual;
+    }
+
+    void attend(Word layer_base, Word rows) {
+        const Word heads = d/hd;
+        const bool parallel = mode != AttentionMode::Serial && mode != AttentionMode::Reuse;
+        // Decode owns whole heads. Split prefill alternates query rows between
+        // SMs, with a completed KV append before reading another warp's data.
+        const bool split = mode == AttentionMode::Dual && rows > 1;
+        const Word slots = !parallel ? 1 : (dual_sm() && !split ? heads/2 : heads);
+        const Word warps = slots + (dual_sm() ? gpu::cfg::WARPS_PER_SM : 0);
+        const Word batch = parallel ? heads : 1;
+        for (Word h=0; h<heads; h+=batch) {
+            Word key = layer_base+4*h*context*hd;
+            const std::vector<Word> args = {
+                work+4*h*hd, key, key+4*context*d, y+4*h*hd, Word(length), rows,
+                4*d, 4*hd, bits(1.f/std::sqrt(float(hd))), 4*context*hd,
+                slots, split ? 0 : slots, split, mode != AttentionMode::Serial,
+                gpu::cfg::WARPS_PER_SM};
+            if (split) launch(AppendKV,args,warps);
+            launch(Attention,args,warps);
+        }
     }
 
     void normalize(const Norm& norm, Word input, Word rows) {
@@ -129,12 +168,16 @@ class Forward {
 public:
     unsigned projections=0, launches=0;
     Forward(const fs::path& dir, const Model& m, gpu::driver::CpPort& p, uint64_t limit,
-            const uint64_t& cycles, std::ofstream& log, std::ofstream& raw)
+            const uint64_t& cycles, std::ofstream& log, std::ofstream& raw, AttentionMode attention)
         : port(p), gpu(p), model(m), d(m.cfg.width), hd(d/m.cfg.heads), context(m.cfg.context),
-          budget(limit), layout(m,[&p](Word a,Word v){p.poke(a,v);}),
+          mode(attention), budget(limit), layout(m,[&p](Word a,Word v){p.poke(a,v);}),
           trace(log), integers(raw), ticks(cycles) {
+        if ((dual_sm() && gpu::cfg::NUM_SM < 2) ||
+            (mode != AttentionMode::Serial && mode != AttentionMode::Reuse &&
+             d/hd > gpu::cfg::WARPS_PER_SM))
+            throw std::invalid_argument("not enough SMs or warp slots for attention mode");
         port.mmio_write(gpu::cfg::MMIO_TIMEOUT_CYCLES,Word(std::min<uint64_t>(limit,UINT32_MAX)));
-        if (!gpu.load_kernel((dir/"sm.bin").string(),gpu::cmd::IMG_BASE,1,limit))
+        if (!gpu.load_kernel((dir/"sm.bin").string(),gpu::cmd::IMG_BASE,dual_sm()?3:1,limit))
             throw std::runtime_error(gpu.error());
         // The constant prefix [0,64) holds launch arguments. Math constants
         // above it are loaded just once, in the order used by sm/*.inc.
@@ -168,11 +211,7 @@ public:
         for (const auto& b : model.blocks) {
             normalize(b.ln1,x,rows);
             project(b.qkv,y,work,rows);
-            for (Word h=0; h<d/hd; ++h) {
-                Word key = layer_base+4*h*context*hd;
-                launch(Attention,{work+4*h*hd,key,key+4*context*d,y+4*h*hd,
-                                  Word(length),rows,4*d,4*hd,bits(1.f/std::sqrt(float(hd)))});
-            }
+            attend(layer_base,rows);
             project(b.out,y,x,rows,x);
             normalize(b.ln2,x,rows);
             project(b.up,y,work,rows);
@@ -203,6 +242,7 @@ public:
 inline void generate(const fs::path& dir, gpu::driver::CpPort& port,
                      const uint64_t& ticks, uint64_t budget, bool record) {
     Request req(dir);
+    Sampler sampler(dir,req.ids);
     Model model=read_model(dir,req.cfg);
     auto output=dir/"device";
     fs::create_directories(output);
@@ -217,14 +257,15 @@ inline void generate(const fs::path& dir, gpu::driver::CpPort& port,
     logits.open(output/"logits.f32",std::ios::binary);
     ids.open(output/"ids.txt");
     trace.open(output/"operations.tsv");
-    trace << "position\top\tcycles\n";
+    trace << "position\top\tcycles\twarps\n";
     auto begin = ticks;
-    Forward forward(dir,model,port,budget,ticks,trace,raw);
-    std::printf("Loaded SM image and model, cycles=%llu\n",(unsigned long long)(ticks-begin));
+    Forward forward(dir,model,port,budget,ticks,trace,raw,req.attention);
+    std::printf("Loaded SM image and model, cycles=%llu warp_slots=%u\n",
+                (unsigned long long)(ticks-begin),unsigned(gpu::cfg::WARPS_PER_SM));
     for (int i=0; i<req.steps; ++i) {
         auto start = ticks;
         Floats values = forward.step(req.ids,hidden);
-        int id = int(std::max_element(values.begin(),values.end())-values.begin());
+        int id = sampler.pick(values);
         req.ids.assign(1,id);
         ids << id << std::endl;
         logits.write(reinterpret_cast<const char*>(values.data()),values.size()*sizeof(float));

@@ -1,4 +1,4 @@
-; Single resident SGK1 image. One warp owns the shared reduction workspace.
+; Single resident SGK1 image. All shared workspaces are private to a warp.
 ; The entry table must match Op in sm_forward.hpp. All offsets are bytes.
 j embed
 j norm
@@ -6,6 +6,7 @@ j quant
 j post
 j gelu
 j attention
+j append_kv
 
 ; ids, embedding INT8, embedding scales, position, X, rows, width
 embed:
@@ -302,11 +303,28 @@ gelu_loop:
 gelu_end:
     exit
 
-; One head. Q base, K cache, V cache, output base, first position, rows,
-; model width bytes, head width bytes, 1/sqrt(head width).
-; Shared [0,32) reduction, [32,160) Q, [256,768) scores.
+; Q, K cache, V cache, Y, first position, rows, model and head width in
+; bytes, scale, head stride in KV, live slots/SM, SM1 head offset,
+; split rows across SMs, reuse probabilities, physical slots/SM.
+; For split prefill CP retires append_kv before either SM reads the cache.
+append_kv:
+    addi r30, r0, 1
+    j attn_begin
 attention:
+    mov r30, r0
+attn_begin:
     lui r31, CONST_BASE_HI
+    wmov r13, wid
+    ld.g r14, 56(r31)
+    setp.ltu p1, r13, r14
+    @!p1 sub r13, r13, r14
+    ld.g r15, 40(r31)
+    setp.ltu p2, r13, r15
+    @!p2 br.simt attn_end, attn_end
+    ; Local warp slot owns 1 KiB: reduction, Q and scores at +0, +32, +192.
+    slli r21, r13, 10
+    ld.g r14, 44(r31)
+    @!p1 add r13, r13, r14
     ld.g r1, 0(r31)
     ld.g r2, 4(r31)
     ld.g r3, 8(r31)
@@ -316,21 +334,36 @@ attention:
     ld.g r7, 24(r31)
     ld.g r8, 28(r31)
     ld.g r9, 32(r31)
+    ld.g r14, 36(r31)
+    imad r1, r13, r8, r1
+    imad r4, r13, r8, r4
+    imad r2, r13, r14, r2
+    imad r3, r13, r14, r3
+    ; r6 is the exclusive position limit. In split mode SM1 starts at row 1.
+    add r6, r5, r6
+    ld.g r24, 48(r31)
+    @!p1 add r5, r5, r24
+    mul r14, r24, r7
+    @!p1 add r4, r4, r14
+    @!p1 add r1, r1, r14
+    @!p1 add r1, r1, r14
+    @!p1 add r1, r1, r14
     tmov r10, tid
     slli r10, r10, 2
     setp.eq p3, r10, r0
-    addi r11, r0, 128
-    slli r11, r11, 1
-    mov r21, r0
-attn_row:
-    mul r12, r5, r8
-    add r13, r2, r12
-    add r14, r3, r12
+    add r23, r21, r10
+    addi r11, r21, 192
+    setp.ne p1, r30, r0
+    @p1 br.simt kv_row, attn_end
+    j attn_row
+
+; One writer per (head, row). QKV rows are interleaved, K/V rows contiguous.
+kv_row:
+    imad r13, r5, r8, r2
+    imad r14, r5, r8, r3
     mov r15, r10
-save_kv:
+kv_group:
     add r16, r1, r15
-    ld.g r17, 0(r16)
-    st.s 32(r15), r17
     add r16, r16, r7
     ld.g r17, 0(r16)
     add r16, r16, r7
@@ -339,6 +372,38 @@ save_kv:
     st.g 0(r16), r17
     add r16, r14, r15
     st.g 0(r16), r18
+    addi r15, r15, 32
+    setp.ltu p1, r15, r8
+    @p1 br.simt kv_group, kv_next
+kv_next:
+    addi r5, r5, 2
+    addi r16, r0, 6
+    imad r1, r16, r7, r1
+    setp.ltu p1, r5, r6
+    @p1 br.simt kv_row, attn_end
+    exit
+
+attn_row:
+    ld.g r24, 48(r31)
+    setp.eq p2, r24, r0
+    mul r12, r5, r8
+    add r13, r2, r12
+    add r14, r3, r12
+    mov r15, r10
+save_kv:
+    add r16, r1, r15
+    ld.g r17, 0(r16)
+    add r18, r21, r15
+    st.s 32(r18), r17
+    ; With one warp per head, append K and V here and read only that prefix.
+    @p2 add r16, r16, r7
+    @p2 ld.g r17, 0(r16)
+    @p2 add r16, r16, r7
+    @p2 ld.g r18, 0(r16)
+    @p2 add r16, r13, r15
+    @p2 st.g 0(r16), r17
+    @p2 add r16, r14, r15
+    @p2 st.g 0(r16), r18
     addi r15, r15, 32
     setp.ltu p1, r15, r8
     @p1 br.simt save_kv, scores
@@ -355,9 +420,10 @@ score_position:
 score_group:
     add r16, r13, r15
     ld.g r17, 0(r16)
-    ld.s r18, 32(r15)
+    add r16, r21, r15
+    ld.s r18, 32(r16)
     fmul r17, r17, r18
-    st.s 0(r10), r17
+    st.s 0(r23), r17
 #include "sum8.inc"
     addi r15, r15, 32
     setp.ltu p1, r15, r8
@@ -382,11 +448,61 @@ exp_group:
 #include "exp.inc"
     @!p2 mov r24, r0
     st.s 0(r16), r24
-    st.s 0(r10), r24
+    st.s 0(r23), r24
 #include "sum8.inc"
     addi r14, r14, 32
     setp.ltu p1, r14, r12
-    @p1 br.simt exp_group, weighted
+    @p1 br.simt exp_group, normalize_probs
+normalize_probs:
+    ld.g r24, 52(r31)
+    setp.eq p1, r24, r0
+    @p1 br.simt weighted, attn_next
+    ; Eight positions at once. exp_group zeroed the last group's padding.
+    mov r14, r11
+prob_group:
+    add r16, r14, r10
+    ld.s r17, 0(r16)
+    fdiv r17, r17, r20
+    st.s 0(r16), r17
+    addi r14, r14, 32
+    setp.ltu p1, r14, r12
+    @p1 br.simt prob_group, prob_done
+prob_done:
+    ; Each lane accumulates 2 (debug) or 4 (v1) dimensions in token order.
+    addi r16, r0, 64
+    setp.ltu p2, r16, r8
+    mov r14, r11
+    add r13, r3, r10
+    mov r17, r0
+    mov r18, r0
+    mov r19, r0
+    mov r20, r0
+reuse_value:
+    ld.s r16, 0(r14)
+    ld.g r24, 0(r13)
+    ld.g r25, 32(r13)
+    @p2 ld.g r26, 64(r13)
+    @p2 ld.g r27, 96(r13)
+    fmul r24, r16, r24
+    fmul r25, r16, r25
+    @p2 fmul r26, r16, r26
+    @p2 fmul r27, r16, r27
+    fadd r17, r17, r24
+    fadd r18, r18, r25
+    @p2 fadd r19, r19, r26
+    @p2 fadd r20, r20, r27
+    add r13, r13, r8
+    addi r14, r14, 4
+    setp.ne p1, r14, r12
+    @p1 br.simt reuse_value, reuse_store
+reuse_store:
+    add r16, r4, r10
+    st.g 0(r16), r17
+    st.g 32(r16), r18
+    @p2 st.g 64(r16), r19
+    @p2 st.g 96(r16), r20
+    j attn_next
+; Serial comparison path: repeat the division for each V group.
 weighted:
     mov r15, r10
 value_group:
@@ -410,12 +526,14 @@ value_store:
     setp.ltu p1, r15, r8
     @p1 br.simt value_group, attn_next
 attn_next:
-    add r1, r1, r7
-    add r1, r1, r7
-    add r1, r1, r7
-    add r4, r4, r7
-    addi r6, r6, -1
-    setp.ne p1, r6, r0
+    ld.g r24, 48(r31)
+    add r5, r5, r24
+    imad r14, r24, r7, r7
+    add r1, r1, r14
+    add r1, r1, r14
+    add r1, r1, r14
+    add r4, r4, r14
+    setp.ltu p1, r5, r6
     @p1 br.simt attn_row, attn_end
 attn_end:
     exit

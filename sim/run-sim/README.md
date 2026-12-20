@@ -257,7 +257,7 @@ sim/run-sim/build/run_sim --image clear --warps 8 --no-perf
 
 `make -C sw/ai check-rtl-debug` 可直接跑固定权重的 4+2 生成。`make -C sw/ai check-rtl CASE=prompt0` 运行导出后的训练样本，调用 `--tinygpt DIR`。同一 CP 和 RAM 贯穿全部投影，`--max-cycles` 是每次提交的等待上限。主机用 INT32 读回值推进模型，回退算子和计时口径见[联合推理](../../sw/ai/README.md)。
 
-运行 `make -C sw/ai check-sm-rtl-debug` 验证 C 级固定权重样例。导出后可运行 `python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify`。该入口使用独立的无波形构建 `build/ai/run_sim`。默认构建也可传入 `--tinygpt-sm DIR`，请求格式及性能口径见 [SM 前向](../../sw/ai/sm/README.md)。
+运行 `make -C sw/ai check-sm-rtl-debug` 验证 C 级固定权重样例。导出后可运行 `python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify`。该入口使用独立的无波形构建 `build/ai/run_sim`。默认构建也可传入 `--tinygpt-sm DIR`，请求格式及性能口径见 [SM 前向](../../sw/ai/sm/README.md)。默认双 SM 注意力从镜像的不同入口追加 KV 和处理查询。用 `make -C sw/ai bench-attention` 查看五种模式的周期差异及 SM1 活动。
 
 `gemm` 统计 BUSY 拍数、执行乘加的拍数 `mac_cycles` 和有效 `macs`。`lane_pct` 分母是 `64 × mac_cycles`，`busy_pct_used` 分母是 `64 × busy`，后者包含装载和写回等待。`make -C sim/run-sim bench-gemm` 单独扫描阵列，输出 `build/gemm-sweep.csv`。`bench-gemv` 另编译固定外积和仅合并读取两组配置，逐形状比较流量和周期。详见[阵列测试与成本](../../hw/rtl/tensor/README.md)。
 

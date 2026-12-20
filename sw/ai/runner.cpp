@@ -22,6 +22,7 @@ static void compare(std::ifstream& f, const std::vector<T>& ref, const std::stri
 
 static void check(const sm::fs::path& dir) {
     sm::Request req(dir);
+    Sampler sampler(dir,req.ids);
     const Model model=sm::read_model(dir,req.cfg);
     Cache cache(req.cfg), native(req.cfg);
     auto output=dir/"device";
@@ -44,10 +45,10 @@ static void check(const sm::fs::path& dir) {
             compare(layers,ref.hidden[l],prefix+"layer "+std::to_string(l));
         compare(logits,ref.logits,prefix+"logits");
         int id;
-        if (!(ids >> id) || id != ref.greedy()) throw std::runtime_error(prefix+"token mismatch");
+        if (!(ids >> id) || id != sampler.pick(ref.logits)) throw std::runtime_error(prefix+"token mismatch");
         for (size_t j=0; j<ref.logits.size(); ++j)
             max_diff = std::max(max_diff,std::abs(ref.logits[j]-baseline.logits[j]));
-        changed += id != baseline.greedy();
+        changed += ref.greedy() != baseline.greedy();
         req.ids.assign(1,id);
     }
     compare(kv,cache.data,"KV");

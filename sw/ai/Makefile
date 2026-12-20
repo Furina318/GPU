@@ -16,7 +16,7 @@ export CCACHE_TEMPDIR ?= $(abspath build/ccache-tmp)
 
 .PHONY: help setup setup-infer fetch prepare train export check-qkv check-rtl check-rtl-debug
 help:
-	@echo 'Use setup-infer for text dependencies, infer to enter a prompt, sim or rtl to build.'
+	@echo 'Use setup-infer for dependencies, infer for greedy text, story for sampling, sim or rtl to build.'
 	@echo 'Use test-sm or check-sm-rtl-debug without trained weights. See README.md.'
 
 $(PY):
@@ -63,16 +63,16 @@ check-rtl-debug:
 
 .PHONY: sm sim
 sm: build/sm.bin
-# The single warp uses shared scratch without bar.sync, so mark USES_SHARED explicitly.
+# Every shared region is warp-private. No barrier or single-SM requirement.
 build/sm.bin: sm/tinygpt.S Makefile sm/exp.inc sm/sum8.inc ../assembly.py ../gpu_config.py ../../hw/rtl/defines.vh
 	@mkdir -p build
 	cpp -P -x assembler-with-cpp $< >build/tinygpt.S
-	$(PYTHON) ../assembly.py build/tinygpt.S --format image --single-sm --flags 2 -o $@
+	$(PYTHON) ../assembly.py build/tinygpt.S --format image -o $@
 
 sim: sm
 	$(MAKE) -C $(SIM) build/tinygpt-run
 
-.PHONY: rtl rtl-model infer check-sm-debug check-sm-rtl-debug check-sm check-sm-rtl test-sm test-prompt
+.PHONY: rtl rtl-model infer story check-sm-debug check-sm-rtl-debug check-sm check-sm-rtl test-sm test-prompt
 # Keep AI simulation independent of the trace-enabled graphics build.
 rtl: sim rtl-model
 rtl-model:
@@ -81,6 +81,9 @@ rtl-model:
 
 infer:
 	$(PYTHON) infer.py
+
+story:
+	$(PYTHON) infer.py --tokens 48 --temperature 0.55 --top-p 0.9 --no-repeat-ngram 4
 
 check-sm-debug: sim
 	$(MAKE) -C $(SIM) test-tinygpt
@@ -98,6 +101,12 @@ test-sm: check-sm-debug
 
 test-prompt: sim
 	$(PYTHON) ../../tb/tests/transformer/test_prompt.py "$(MODEL)"
+
+.PHONY: bench-attention
+PRESET ?= debug
+bench-attention: rtl
+	$(MAKE) -C $(SIM) test-tinygpt
+	$(PYTHON) bench_attention.py --preset $(PRESET)
 
 check-sm: sim
 	@set -e; for name in prompt0 prompt1 prompt2; do \

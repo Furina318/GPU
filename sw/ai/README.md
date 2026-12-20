@@ -15,9 +15,33 @@ python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify
 
 - 默认 `--backend sim` 运行 C++ 指令模拟器，执行与 RTL 相同的 SM 镜像和矩阵命令。第一次自动构建，后续增量构建。`--backend rtl` 使用 Verilator 逐周期运行整个 SoC，长请求可能需要数十分钟。可用 `--no-build` 复用已构建版本。
 - `--model DIR` 选择含 `manifest.json`、`weights.f32` 和 `tokenizer.json` 的导出目录。启动前核对文件哈希。文本模式可用训练环境中的 tokenizers。用 `--fixture` 读取导出的输入 ID，无需分词器。
-- 主模型定长贪心生成，默认 16 个新 token，遇 EOS 仍继续。输入不能为空，输入 token 数加生成数减一至多为 128。预填充已产生第一个新 ID，最后一个 ID 不再写入 KV。超长请求会报错。
+- 主模型默认贪心生成 16 个新 token，遇 EOS 仍继续。输入不能为空，输入 token 数加生成数减一至多为 128。预填充已产生第一个新 ID，最后一个 ID 不再写入 KV。超长请求会报错。
 - 每个请求新建 `build/inference/<后端>-<随机后缀>/`，也可用 `--output DIR` 更换父目录。这里保留原文、ID 和生成文本的 `result.json`、日志、指向模型的符号链接及[设备记录](sm/README.md)。要保留可重放结果，请同时保留导出目录。
 - `--verify` 额外保存每笔 INT32、各层输出和 KV，在生成后逐位对照同算法标量参考，另报相同前缀下原生数学库的 logits 误差与 ID 差异。正常推理不读回中间张量。
+
+### 贪心和采样
+
+`make -C sw/ai infer` 保留贪心解码。小模型有时会连续选择相同的片段。交互式续写可以试 `make -C sw/ai story`。它使用下列参数，换一个 `--seed` 可试另一条路径。
+
+```bash
+python3 sw/ai/infer.py --prompt 'Once upon a time, a little rabbit' \
+    --temperature 0.55 --top-p 0.9 --no-repeat-ngram 4 --seed 42 --tokens 48 --verify
+```
+
+温度为 0 时贪心，正温度时先按分数排序，从累计概率达到 top-p 的最短前缀中抽取一个 ID。`--no-repeat-ngram 4` 在抽样前排除会使连续 4 个 **BPE token** 重复的候选，历史包含提示词。设为 0 可关闭。固定种子可重放同一次采样。该限制能减少逐字重复，不能保证情节合理。默认定长生成，末尾可能停在单词中间。
+
+[主机采样器](sampler.hpp)仅使用最后一行设备 logits。启用采样或重复限制时，运行目录中保存 `sampling.txt`。离线检查器重放相同采样顺序，用相同前缀比较设备与标量参考，并单独比较两种数学实现的贪心 ID。
+
+### 注意力模式
+
+默认 `--attention dual` 在两个 SM 上分配注意力。多行预填充让两个 SM 交替负责奇偶行，单步解码让每个 SM 负责一半的头。需要定位差异时可按 `serial`、`reuse`、`multi`、`heads`、`dual` 的顺序测试[概率复用和并行调度](sm/README.md#注意力分工)。指令模拟器能对拍数值，周期由 RTL 给出。
+
+```bash
+make -C sw/ai bench-attention             # debug 模型，4 个输入和 2 个输出
+make -C sw/ai bench-attention PRESET=v1   # 4 层，3 个输入和 2 个输出，耗时较长
+```
+
+两者均用固定测试权重，逐一运行五种模式的真实 RTL，核对相同的镜像、请求、INT32、逐层结果、KV、logits 和生成 ID。每次在 `build/attention/` 下新建目录。打开 `summary.csv` 比较各模式的注意力周期和完整请求周期。预填充和注意力总计已包括独立的 KV 写入。原目录可用 `python3 sw/ai/bench_attention.py --report DIR` 离线复验。
 
 ### 构建与 C 级回归
 

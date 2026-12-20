@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -11,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from profile_sm import profile
+from profile_sm import ATTENTION_MODES, profile
 
 HERE = Path(__file__).resolve().parent
 BUILD = HERE / "build"
@@ -66,6 +67,12 @@ def request(args):
 
 
 def run(args):
+    if not math.isfinite(args.temperature) or args.temperature < 0:
+        raise ValueError("temperature 应为有限非负数")
+    if not 0 < args.top_p <= 1 or (args.temperature == 0 and args.top_p != 1):
+        raise ValueError("top-p 范围为 (0,1]，截断采样需指定正的 temperature")
+    if not 0 <= args.seed < 2**32 or not 0 <= args.no_repeat_ngram <= 128:
+        raise ValueError("seed 应为 32 位无符号数，no-repeat-ngram 范围为 0 到 128")
     model, preset, ids, steps, tokenizer, prompt = request(args)
     if not args.no_build:
         subprocess.run(["make", "-s", "--no-print-directory", "-C", HERE, args.backend], check=True)
@@ -74,7 +81,12 @@ def run(args):
     print(f"本次目录 {directory}", flush=True)
     (directory/"weights.f32").symlink_to(model/"weights.f32")
     shutil.copyfile(BUILD/"sm.bin", directory/"sm.bin")
-    (directory/"sm-request.txt").write_text(" ".join(map(str, [preset, steps, *ids]))+"\n")
+    request_words = [preset, steps, "@"+args.attention, *ids]
+    (directory/"sm-request.txt").write_text(" ".join(map(str, request_words))+"\n")
+    sampling = dict(temperature=args.temperature, top_p=args.top_p, seed=args.seed,
+                    no_repeat_ngram=args.no_repeat_ngram)
+    if args.temperature or args.no_repeat_ngram:
+        (directory/"sampling.txt").write_text(" ".join(map(str, sampling.values()))+"\n")
     if args.backend == "sim":
         command = [SIM, "record" if args.verify else "sim", directory]
     else:
@@ -103,7 +115,8 @@ def run(args):
     result = [int(v) for v in (directory/"device/ids.txt").read_text().split()]
     if len(result) != steps:
         raise ValueError("生成 ID 数量不符")
-    data = dict(backend=args.backend, model=str(model), prompt=prompt, input_ids=ids,
+    data = dict(backend=args.backend, attention=args.attention, sampling=sampling,
+                model=str(model), prompt=prompt, input_ids=ids,
                 generated_ids=result, elapsed_seconds=elapsed, verified=args.verify)
     if timing:
         data["rtl"] = timing
@@ -123,6 +136,13 @@ def main():
     source.add_argument("--prompt-file", type=Path, help="读取 UTF-8 文件，保留换行")
     source.add_argument("--fixture", action="store_true", help="使用模型目录中的固定输入 ID")
     parser.add_argument("--tokens", type=int, help="新 token 数，默认 16，debug 默认 2")
+    parser.add_argument("--attention", choices=ATTENTION_MODES, default="dual",
+                        help="注意力执行方式，默认双 SM 分头，预填充另按行分工")
+    parser.add_argument("--temperature", type=float, default=0.0, help="温度，默认 0 为贪心解码")
+    parser.add_argument("--top-p", type=float, default=1.0, help="按累计概率保留候选，需正温度")
+    parser.add_argument("--seed", type=int, default=42, help="随机采样种子")
+    parser.add_argument("--no-repeat-ngram", type=int, default=0,
+                        help="禁止重复连续 N 个 token，含提示词，默认 0 关闭")
     parser.add_argument("--model", type=Path, default=BUILD/"run/prompt0")
     parser.add_argument("--backend", choices=("sim", "rtl"), default="sim",
                         help="sim 执行 SM 指令模拟器，rtl 执行逐周期 SoC 仿真")

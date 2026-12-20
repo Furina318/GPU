@@ -61,7 +61,12 @@ struct Result {
 // 未指定 GEMM 时全程使用 FP32。给出后端时嵌入与线性层改用 W8A8。
 using Gemm = std::function<Sums(const Linear&, const Quantized&)>;
 Sums host_gemm(const Linear& w, const Quantized& a);
+// Native is the original libm baseline. Shader reproduces the SM polynomial
+// and operation order for offline differential tests only.
+enum class Math { Native, Shader };
+float shader_exp(float x);
+float shader_tanh(float x);
 Result forward(const Model& model, Cache& cache, const std::vector<int>& ids,
-               const Gemm& gemm = {});
+               const Gemm& gemm = {}, Math math = Math::Native);
 
 }  // namespace tinygpt

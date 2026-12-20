@@ -14,6 +14,17 @@ static void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+static void check_shader_math() {
+    for (int i = 0; i <= 80000; ++i) {
+        float x = i * .001f;
+        float e = std::exp(-x);
+        require(std::abs(shader_exp(-x) - e) <= 3.e-7f * e, "shader exp relative error");
+        for (float z : {x, -x})
+            require(std::abs(shader_tanh(z) - std::tanh(z)) <= 3.e-7f, "shader tanh error");
+    }
+    require(shader_exp(-100.f) == shader_exp(-80.f), "shader lower clamp");
+}
+
 template<class T>
 static void save(const std::string& path, const std::vector<T>& v) {
     std::ofstream file(path, std::ios::binary);
@@ -197,6 +208,7 @@ static void run(const Model& model, std::vector<int> prompt, int steps, const st
 int main(int argc, char** argv) try {
     if (argc < 4) throw std::invalid_argument("usage: test_tinygpt debug|v1 directory id ...");
     simu::logger().set_quiet(true);
+    check_shader_math();
     const std::string name = argv[1], dir = std::string(argv[2]) + "/";
     require(name == "debug" || name == "v1", "unknown model");
     const bool small = name == "debug";

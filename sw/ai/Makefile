@@ -9,13 +9,23 @@ CASE ?= prompt0
 SIM := ../../sim/simulator
 RTL := ../../sim/run-sim
 MODEL ?= $(RUN)/$(CASE)
+RTL_BUILD := build/ai
+RTL_BIN := $(RTL)/$(RTL_BUILD)/run_sim
+export CCACHE_DIR ?= $(abspath build/ccache)
+export CCACHE_TEMPDIR ?= $(abspath build/ccache-tmp)
 
-.PHONY: help setup fetch prepare train export check-qkv check-rtl check-rtl-debug
+.PHONY: help setup setup-infer fetch prepare train export check-qkv check-rtl check-rtl-debug
 help:
-	@echo 'Run setup, fetch, prepare, train, export, check-qkv and check-rtl in order. See README.md.'
+	@echo 'Use setup-infer for text dependencies, infer to enter a prompt, sim or rtl to build.'
+	@echo 'Use test-sm or check-sm-rtl-debug without trained weights. See README.md.'
 
-setup:
+$(PY):
 	$(PYTHON) -m venv $(VENV)
+
+setup-infer: $(PY)
+	$(PY) -m pip install --no-cache-dir -r requirements-infer.txt
+
+setup: $(PY)
 	$(PY) -m pip install --no-cache-dir -r requirements-cpu.txt
 
 fetch:
@@ -31,24 +41,65 @@ export:
 	$(MAKE) -C $(SIM) build/test_tinygpt
 	$(PY) export.py $(DATA) $(RUN) $(SIM)/build/test_tinygpt
 
-check-qkv:
+check-qkv: rtl-model
 	$(MAKE) -C $(SIM) build/simulator
-	$(MAKE) -C $(RTL) all
 	@mkdir -p $(RUN)/checks
 	@set -e; for stage in decode prefill; do \
 	    manifest=$(RUN)/$(CASE)/$$stage.kmeta; prefix=$(RUN)/checks/$(CASE)-$$stage; \
 	    $(SIM)/build/simulator --manifest $$manifest --check --json $$prefix-simu.json; \
-	    $(RTL)/build/run_sim --manifest $$manifest --check --max-cycles 5000000 \
+	    $(RTL_BIN) --manifest $$manifest --check --max-cycles 5000000 \
 	        --json $$prefix-rtl.json --perf-log $$prefix.log; \
 	    grep 'AXI vs RTL:' $$prefix.log | tail -1 | grep -q 'AXI vs RTL: OK'; \
 	done
 
-check-rtl:
-	$(MAKE) -C $(RTL) all
+check-rtl: rtl-model
 	@mkdir -p $(MODEL)/rtl
-	$(RTL)/build/run_sim --tinygpt $(MODEL) --perf-log $(MODEL)/rtl/perf.log
+	$(RTL_BIN) --tinygpt $(MODEL) --perf-log $(MODEL)/rtl/perf.log
 	$(PYTHON) check_rtl.py $(MODEL)
 
 check-rtl-debug:
 	$(MAKE) -C $(SIM) test-tinygpt
 	$(MAKE) check-rtl MODEL=$(SIM)/build/tinygpt/debug
+
+.PHONY: sm sim
+sm: build/sm.bin
+# The single warp uses shared scratch without bar.sync, so mark USES_SHARED explicitly.
+build/sm.bin: sm/tinygpt.S Makefile sm/exp.inc sm/sum8.inc ../assembly.py ../gpu_config.py ../../hw/rtl/defines.vh
+	@mkdir -p build
+	cpp -P -x assembler-with-cpp $< >build/tinygpt.S
+	$(PYTHON) ../assembly.py build/tinygpt.S --format image --single-sm --flags 2 -o $@
+
+sim: sm
+	$(MAKE) -C $(SIM) build/tinygpt-run
+
+.PHONY: rtl rtl-model infer check-sm-debug check-sm-rtl-debug check-sm check-sm-rtl test-sm test-prompt
+# Keep AI simulation independent of the trace-enabled graphics build.
+rtl: sim rtl-model
+rtl-model:
+	@mkdir -p "$(CCACHE_DIR)" "$(CCACHE_TEMPDIR)"
+	$(MAKE) -C $(RTL) all BUILD=$(RTL_BUILD) TRACE=off THREADS=2 OPT_FAST=-O3
+
+infer:
+	$(PYTHON) infer.py
+
+check-sm-debug: sim
+	$(MAKE) -C $(SIM) test-tinygpt
+	$(PYTHON) infer.py --no-build --fixture --verify --model $(SIM)/build/tinygpt/debug
+
+check-sm-rtl-debug: rtl
+	$(MAKE) -C $(SIM) test-tinygpt
+	$(PYTHON) infer.py --no-build --fixture --verify --model $(SIM)/build/tinygpt/debug --backend rtl
+
+check-sm-rtl: rtl
+	$(PYTHON) infer.py --no-build --fixture --verify --backend rtl --model "$(MODEL)"
+
+test-sm: check-sm-debug
+	$(PYTHON) ../../tb/tests/transformer/test_sm.py
+
+test-prompt: sim
+	$(PYTHON) ../../tb/tests/transformer/test_prompt.py "$(MODEL)"
+
+check-sm: sim
+	@set -e; for name in prompt0 prompt1 prompt2; do \
+	    $(PYTHON) infer.py --no-build --fixture --verify --model "$(RUN)/$$name"; \
+	done

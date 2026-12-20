@@ -1,10 +1,10 @@
 """Compare an online SoC generation with the separately exported W8A8 traces."""
+import argparse
 import csv
 import hashlib
 import json
 import math
 from pathlib import Path
-import sys
 
 
 def rows(path):
@@ -26,7 +26,7 @@ def profile(commands):
     return counters
 
 
-def check(directory):
+def check(directory, fixed_array=False):
     dest = directory / "rtl"
     meta = json.loads((directory / "manifest.json").read_text())
     count = meta["steps"]
@@ -67,6 +67,8 @@ def check(directory):
         # A stays resident between N tiles. Reload W once per 8-row M tile.
         rd, wr = m*k + ((m+7)//8)*n*k, 4*m*n
         clocks = ((m+7)//8)*((n+7)//8)*k
+        if m == 1 and not fixed_array:
+            clocks //= 8  # Both configurations use aligned, transposed weights.
         region = slice(writes, writes+wr)
         require(sums[region] == expected_sums[region], f"command {i+1} {cmd['weight']} INT32")
         for key, value in dict(input_B=m*k, output_B=wr, read_B=rd, write_B=wr,
@@ -103,4 +105,8 @@ def check(directory):
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--fixed-array", action="store_true", help="verify pre-GEMV archived traces")
+    args = parser.parse_args()
+    check(args.directory, args.fixed_array)

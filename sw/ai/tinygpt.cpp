@@ -133,7 +133,23 @@ static Floats normalize(const Norm& ln, Floats x) {
     return x;
 }
 
-static Floats attention(Cache& cache, int layer, const Floats& qkv, int rows) {
+// Independent scalar version of sm/exp.inc. Softmax and tanh only need x<=0.
+float shader_exp(float x) {
+    x = std::max(x, -80.f);
+    const float n = std::nearbyint(x*1.4426950408889634f);
+    const float r = (x-n*.693145751953125f)-n*1.428606765330187e-6f;
+    float p = 1.f/5040;
+    for (float c : {1.f/720, 1.f/120, 1.f/24, 1.f/6, .5f, 1.f, 1.f})
+        p = std::fma(p, r, c);
+    return std::ldexp(p, int(n));
+}
+
+float shader_tanh(float x) {
+    const float a = shader_exp(-2.f*std::abs(x));
+    return std::copysign((1.f-a)/(1.f+a), x);
+}
+
+static Floats attention(Cache& cache, int layer, const Floats& qkv, int rows, Math math) {
     const auto& cfg = cache.cfg;
     const int d = cfg.width, hdim = d / cfg.heads;
     Floats y(rows*d), scores(cfg.context);
@@ -151,7 +167,7 @@ static Floats attention(Cache& cache, int layer, const Floats& qkv, int rows) {
             const float peak = *std::max_element(scores.begin(), scores.begin()+pos+1);
             float sum = 0;
             for (int t = 0; t <= pos; ++t) {
-                scores[t] = std::exp(scores[t] - peak);
+                scores[t] = math == Math::Shader ? shader_exp(scores[t]-peak) : std::exp(scores[t]-peak);
                 sum += scores[t];
             }
             for (int t = 0; t <= pos; ++t) {
@@ -165,7 +181,7 @@ static Floats attention(Cache& cache, int layer, const Floats& qkv, int rows) {
 }
 
 Result forward(const Model& model, Cache& cache, const std::vector<int>& ids,
-               const Gemm& gemm) {
+               const Gemm& gemm, Math math) {
     const auto& cfg = model.cfg;
     if (cache.cfg.layers != cfg.layers || cache.cfg.heads != cfg.heads ||
         cache.cfg.context != cfg.context || cache.cfg.width != cfg.width)
@@ -192,15 +208,17 @@ Result forward(const Model& model, Cache& cache, const std::vector<int>& ids,
         const auto& b = model.blocks[l];
         auto input = normalize(b.ln1, x);
         auto qkv = project(b.qkv, input, gemm);
-        auto attn = project(b.out, attention(cache, l, qkv, rows), gemm);
+        auto attn = project(b.out, attention(cache, l, qkv, rows, math), gemm);
         if (l == 0) {
             result.qkv_input = std::move(input);
             result.qkv_output = std::move(qkv);
         }
         for (size_t i = 0; i < x.size(); ++i) x[i] += attn[i];
         auto ff = project(b.up, normalize(b.ln2, x), gemm);
-        for (float& v : ff)
-            v = .5f*v*(1.f + std::tanh(.79788456f*(v + .044715f*v*v*v)));
+        for (float& v : ff) {
+            const float arg = .79788456f*(v + .044715f*v*v*v);
+            v = .5f*v*(1.f + (math == Math::Shader ? shader_tanh(arg) : std::tanh(arg)));
+        }
         auto down = project(b.down, ff, gemm);
         for (size_t i = 0; i < x.size(); ++i) x[i] += down[i];
         result.hidden.push_back(x);

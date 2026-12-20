@@ -9,7 +9,7 @@
 | 修改 SIMT 或浮点执行 | [core.sv](rtl/core/core.sv)、[FPU](rtl/fpu/README.md)、[ISA](../docs/ISA.md) |
 | 检查地址归属、仲裁与可见性 | [mem_map.sv](rtl/mem/mem_map.sv)、[axi_arb.sv](rtl/mem/axi_arb.sv)、[系统规格](../docs/SPEC.md) |
 | 调试图形 | [2D 顶层](rtl/gfx2d/gfx2d.sv)、[图形手册](../docs/GFX.md)。3D 仅有软件模型 |
-| 调试矩阵引擎 | [8×8 阵列、AXI、错误处理和综合](rtl/tensor/README.md)，[TinyGPT 对拍](../sw/ai/README.md) |
+| 调试矩阵引擎 | [GEMM/GEMV、AXI、错误处理和综合](rtl/tensor/README.md)，[TinyGPT 对拍](../sw/ai/README.md) |
 
 ## 验证
 

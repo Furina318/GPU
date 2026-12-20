@@ -1,6 +1,7 @@
 // Standalone, cycle-stepped RTL sweep. Model the A port with one AR followed
 // by one 32-bit beat per clock, and independent AW, W, B cycles. No CP/SM.
 #include "Vgemm_engine.h"
+#include "Vgemm_engine___024root.h"
 #include "verilated.h"
 
 #include <cstdint>
@@ -48,7 +49,7 @@ static void run(Vgemm_engine& dut, Shape shape, unsigned m, std::mt19937& rng) {
     tick();
     dut.cmd_valid = 0;
     const uint32_t payload[14] = {0, b, c, n<<16 | m, k, 0, 0, 0x200};
-    unsigned clocks = 0;
+    unsigned clocks = 0, mac_cycles = 0;
     for (unsigned i = 0; i < 14; ++i) {
         require(dut.cmd_ready && dut.status == 1, "descriptor stalled");
         dut.cmd_wvalid = 1;
@@ -78,6 +79,7 @@ static void run(Vgemm_engine& dut, Shape shape, unsigned m, std::mt19937& rng) {
         dut.m_bvalid = pending_b;
         dut.clk = 0;
         dut.eval();
+        mac_cycles += dut.rootp->gemm_engine__DOT__mac_valid;
         if (dut.m_arvalid && dut.m_arready) {
             rd = dut.m_araddr;
             beats = 1 + dut.m_arlen;
@@ -105,8 +107,10 @@ static void run(Vgemm_engine& dut, Shape shape, unsigned m, std::mt19937& rng) {
     }
     require(dut.status == 2 && !dut.error && !beats && !pending_w && !pending_b, "bad DONE");
     require(writes == 4*m*n && reads == m*k + (m+7)/8*n*k, "unexpected traffic");
-    std::printf("%s,%u,%u,%u,%u,%u,%u,%u,%u,%.4f\n", shape.name, m, k, n, clocks,
-                bursts, reads, writes, m*k*n, 100.*m*k*n/(64.*clocks));
+    const unsigned expected_cycles = ((m+7)/8)*(n/8)*k / (VECTOR_MODE && m==1 ? 8 : 1);
+    require(mac_cycles == expected_cycles, "unexpected on-chip issue cycles");
+    std::printf("%s,%u,%u,%u,%u,%u,%u,%u,%u,%.4f,%u\n", shape.name, m, k, n, clocks,
+                bursts, reads, writes, m*k*n, 100.*m*k*n/(64.*clocks), mac_cycles);
 }
 
 int main(int argc, char** argv) try {
@@ -115,7 +119,7 @@ int main(int argc, char** argv) try {
     std::mt19937 rng(42);
     const Shape shapes[] = {{"qkv",128,384}, {"out",128,128}, {"up",128,512},
                             {"down",512,128}, {"head",128,1024}};
-    std::puts("name,M,K,N,busy,bursts,read_B,write_B,macs,busy_pct_used");
+    std::puts("name,M,K,N,busy,bursts,read_B,write_B,macs,busy_pct_used,mac_cycles");
     for (const auto& shape : shapes)
         for (unsigned m : {1, 2, 4, 7, 8, 9, 16, 32, 64}) run(dut, shape, m, rng);
     dut.final();

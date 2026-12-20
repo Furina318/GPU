@@ -11,8 +11,10 @@ namespace tinygpt {
 // 两个后端共用布局和描述符。模型在一次请求内保持不变，权重仅上传一次。
 class GemmLayout {
     static constexpr uint32_t base = gpu::cfg::DDR_BASE;
+public:
     static constexpr uint32_t a_addr = base + 0x280000;
     static constexpr uint32_t c_addr = base + 0x2c0000;
+private:
     std::unordered_map<const Linear*, uint32_t> addresses;
 
     template<class Store>
@@ -31,8 +33,9 @@ public:
     GemmLayout(const Model& model, Store poke) {
         uint32_t next = base;
         auto load = [&](const Linear& w) {
-            if (w.q.data.size() > base + 0x200000 - next)
-                throw std::length_error("model exceeds 2 MiB");
+            // SM parameters start at +1 MiB, KV at +2 MiB.
+            if (w.q.data.size() > base + 0x100000 - next)
+                throw std::length_error("quantized weights exceed 1 MiB");
             addresses.emplace(&w, next);
             store(next, w.q.data, poke);
             next += (w.q.data.size() + 15) & ~size_t(15);
@@ -49,13 +52,22 @@ public:
     template<class Store>
     gpu::cmd::Cmd prepare(const Linear& w, const Quantized& a, Store poke) const {
         const size_t m = a.scales.size();
-        if (m == 0 || m > 4096 || a.data.size() != m*w.k ||
-            a.data.size() > c_addr - a_addr || m*w.n*4 > base + 0x400000 - c_addr)
+        if (a.data.size() != m*w.k)
             throw std::invalid_argument("invalid GEMM workspace or shape");
+        auto cmd = descriptor(w, m);
         store(a_addr, a.data, poke);
+        return cmd;
+    }
+
+    uint32_t weight(const Linear& w) const { return addresses.at(&w); }
+
+    gpu::cmd::Cmd descriptor(const Linear& w, size_t m) const {
+        if (!m || m > 4096 || m*w.k > c_addr - a_addr ||
+            m*w.n*4 > base + 0x300000 - c_addr)
+            throw std::invalid_argument("invalid GEMM workspace");
         uint32_t desc[16] = {};
         desc[2] = a_addr;
-        desc[3] = addresses.at(&w);
+        desc[3] = weight(w);
         desc[4] = c_addr;
         desc[5] = (uint32_t(w.n) << 16) | uint32_t(m);
         desc[6] = w.k;

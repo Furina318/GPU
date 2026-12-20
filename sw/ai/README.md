@@ -1,5 +1,38 @@
 # TinyGPT 训练、推理与回归
 
+## 输入提示词
+
+在仓库根目录运行。默认使用本机已导出的 `sw/ai/build/run/prompt0/`，三个验证目录共享相同的模型和分词器。首次使用没有训练权重时，先按下节导出，或用下方的固定测试权重检查软硬件。
+
+```bash
+python3 sw/ai/infer.py --prompt 'Once upon a time, a little rabbit' --tokens 16 --verify
+make -C sw/ai infer
+python3 sw/ai/infer.py --prompt-file story.txt --tokens 8
+python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify
+```
+
+已有导出模型但没有分词器依赖时，运行 `make -C sw/ai setup-infer`，只安装 tokenizers 及其依赖。第一条推理命令在当前检查点上生成 `Once upon a time, a little rabbit named Sally. She was very happy and she loved to play with her friends`。第二条会提示输入一行。多行和含 Shell 特殊字符的文本可直接放进 UTF-8 文件。输入由 [infer.py](infer.py) 交给训练时的 ByteLevel BPE。模型在英文故事上训练，适合续写短英文前缀。
+
+- 默认 `--backend sim` 运行 C++ 指令模拟器，执行与 RTL 相同的 SM 镜像和矩阵命令。第一次自动构建，后续增量构建。`--backend rtl` 使用 Verilator 逐周期运行整个 SoC，长请求可能需要数十分钟。可用 `--no-build` 复用已构建版本。
+- `--model DIR` 选择含 `manifest.json`、`weights.f32` 和 `tokenizer.json` 的导出目录。启动前核对文件哈希。文本模式可用训练环境中的 tokenizers。用 `--fixture` 读取导出的输入 ID，无需分词器。
+- 主模型定长贪心生成，默认 16 个新 token，遇 EOS 仍继续。输入不能为空，输入 token 数加生成数减一至多为 128。预填充已产生第一个新 ID，最后一个 ID 不再写入 KV。超长请求会报错。
+- 每个请求新建 `build/inference/<后端>-<随机后缀>/`，也可用 `--output DIR` 更换父目录。这里保留原文、ID 和生成文本的 `result.json`、日志、指向模型的符号链接及[设备记录](sm/README.md)。要保留可重放结果，请同时保留导出目录。
+- `--verify` 额外保存每笔 INT32、各层输出和 KV，在生成后逐位对照同算法标量参考，另报相同前缀下原生数学库的 logits 误差与 ID 差异。正常推理不读回中间张量。
+
+### 构建与 C 级回归
+
+```bash
+make -C sw/ai sim                  # 汇编 SM 并构建 tinygpt-run
+make -C sw/ai rtl                  # 加建无波形的 build/ai/run_sim
+make -C sw/ai test-sm              # 固定权重，含上下文和异常输入
+make -C sw/ai check-sm-rtl-debug   # 固定权重，完整 RTL 4+2
+make -C sw/ai check-sm             # 下面导出后，用指令模拟器运行三组 16+16
+make -C sw/ai test-prompt          # 已有导出模型和分词器时检查三种输入
+make -C sw/ai check-sm-rtl CASE=prompt0
+```
+
+调试只需要 C++17、Make、cpp、Python 标准库和模拟器构建环境。RTL 另需 Verilator。无波形构建目录位于 `sim/run-sim/build/ai/`，与默认图形仿真隔离。固定样例可依次指定 `prompt0`、`prompt1`、`prompt2`。结果在对应的独立请求目录，不会改写训练记录或 B 级轨迹。
+
 ## TinyStories 实验
 
 从仓库根目录执行。前两步需要联网。训练依赖单独安装到 `sw/ai/build/venv`，不改变系统 Python。模型和数据都在 `sw/ai/build/`，清理构建目录前请保留需要的检查点。以下命令用于 Linux x86-64、小端主机，实测 Python 3.10。
@@ -40,6 +73,8 @@ make -C sw/ai check-qkv
 
 ## RTL 联合生成
 
+本节保留 B 级对照，用来单独测量投影开销。完整 GPU 前向使用上方 C 级入口。
+
 从仓库根目录执行。调试用例只需要 Verilator、模拟器构建工具和 Python 标准库。三组真实请求要先完成上面的 `export`。已有旧版导出文件时也要重新导出，以生成请求和完整的 INT32 对照数据。
 
 ```bash
@@ -52,7 +87,7 @@ python3 sw/ai/check_rtl.py sw/ai/build/run/prompt0
 
 [在线入口](../../sim/run-sim/rtl_tinygpt.hpp)等价于对模型目录执行 `run_sim --tinygpt DIR --perf-log DIR/rtl/perf.log`。推理只读取 `weights.f32` 与 `request.txt`。后者是配置名和十进制输入 ID，`debug` 后接 4 个，`v1` 后接 16 个。输入词嵌入与 LM head 共用同一份权重。[后端布局](gemm_layout.hpp)先上传全部 INT8 权重，每次线性投影再上传本次激活、提交一条同步命令并读回 INT32。读回值与当前输入的主机点积逐一核对后，继续参与下一层或下一步。注意力、KV、位置和词嵌入、归一化、量化与还原、偏置、残差、GELU 和贪心采样留在主机。
 
-[比较脚本](check_rtl.py)在仿真结束后检查参考文件校验和、命令、计数、原始 INT32、逐层输出、KV、logits 与 ID。上面最后一行可以单独复查已有结果。每次仿真覆盖该请求的 `rtl/` 张量和表格，性能日志追加，比较脚本读取最后一段。主模型完整仿真较慢，优先用调试用例定位接口问题。
+[比较脚本](check_rtl.py)在仿真结束后检查参考文件校验和、命令、计数、原始 INT32、逐层输出、KV、logits 与 ID。上面最后一行可以单独复查已有结果。复查旧固定阵列（`a5602e2`）轨迹时追加 `--fixed-array`。每次仿真覆盖该请求的 `rtl/` 张量和表格，性能日志追加，比较脚本读取最后一段。主模型完整仿真较慢，优先用调试用例定位接口问题。
 
 | `DIR/rtl/` 下的文件 | 内容 |
 |---|---|

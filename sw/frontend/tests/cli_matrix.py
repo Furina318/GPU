@@ -168,6 +168,8 @@ def cases(backend):
     add("manifest-clear-matmul", ["--manifest", "{work}/clear-matmul.kmeta"], out="通过")
 
     if is_rtl:
+        add("tinygpt-sm-missing", ["--tinygpt-sm", "{work}/no-model"], rc=1, err="sm-request.txt")
+        add("tinygpt-sm-conflict", ["--tinygpt-sm", "{work}", "--tinygpt", "{work}"], rc=1, err="--tinygpt-sm")
         add("tinygpt-missing", ["--tinygpt", "{work}/no-model"], rc=1, err="request.txt")
         add("tinygpt-conflict", ["--tinygpt", "{work}", "--image", "clear"], rc=1, err="--tinygpt")
         add("fps-view", ["--image", "clear", "--view", "--frames", "1", "--fps", "0"])

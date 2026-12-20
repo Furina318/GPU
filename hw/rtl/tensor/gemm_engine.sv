@@ -1,6 +1,9 @@
-// 8×8 外积阵列。CP 已检查 word2..15 的结构，DMA 同时最多一个在途事务。
+// 8×8 外积与 8 路点积共用乘法器。CP 已检查 word2..15，DMA 最多一个在途事务。
 // 每个 A/B bank 存一条最多 512 B 的向量。K 分段不改变 INT32 累加顺序。
-module gemm_engine (
+module gemm_engine #(
+    parameter bit ENABLE_GEMV = 1,
+    parameter bit MERGE_READS = 1
+) (
     input  wire clk, rst,
     input  wire cmd_valid,
     output wire cmd_ready,
@@ -51,17 +54,27 @@ module gemm_engine (
     wire [9:0] tk = k_left > {6'b0, capacity} ? capacity : k_left[9:0];
     wire reuse_a = depth <= {6'b0, capacity} && cols_left != cols;
 
-    // 一次读一行。跨 4 KiB 的行拆分成两个 AXI INCR，ARLEN 最大 127。
+    // M=1、转置 B、行跨度按字对齐且 K 是 8 的倍数时，可沿 K 展开。
+    logic gemv;
+    logic [8:0] k_issue;
+    wire [9:0] issue_next = {1'b0, k_issue} + (gemv ? 10'd8 : 10'd1);
+
+    // 连续的 8 行共用一组 AXI INCR，每次至多 128 拍，不跨 4 KiB。
     logic load_b, read_failed;
     logic [31:0] src, rd_addr;
     logic [9:0] line_idx;
-    logic [7:0] words_left, beats_left;
+    logic [10:0] words_left;
+    logic [7:0] beats_left;
+    wire merge = MERGE_READS && aligned && depth == {6'b0, tk} &&
+                 (load_b ? (transposed && ldb == depth && tn == 8) :
+                           (lda == depth && tm == 8));
     logic [6:0] word_pos;
     wire pack_normal = load_b && !transposed;
     wire [9:0] line_size = pack_normal ? {6'b0, tn} : tk;
     wire [7:0] line_words = 8'((line_size + {8'b0, src[1:0]} + 10'd3) >> 2);
     wire [10:0] page_words = 11'd1024 - {1'b0, rd_addr[11:2]};
-    wire [7:0] burst = {3'b0, words_left} > page_words ? page_words[7:0] : words_left;
+    wire [10:0] bounded = words_left > page_words ? page_words : words_left;
+    wire [7:0] burst = bounded > 128 ? 8'd128 : bounded[7:0];
     wire [31:0] next_src = src + {16'b0, load_b ? ldb : lda};
     wire rd_fire = state == R && m_rvalid;
 
@@ -73,48 +86,67 @@ module gemm_engine (
             packed_row[{word_pos[1:0], 5'b0} +: 32] <= m_rdata;
     end
 
-    // 同步读存储。先取字，下一拍选择 INT8，64 个 PE 各持有一个输出。
-    logic [8:0] k_issue;
+    // 同步读，每个 bank 容量仍为 512 B。相邻两字共用同一读地址。
     wire [7:0] a_lane [0:7], b_lane [0:7];
+    wire [63:0] a_vec;
+    wire [63:0] b_vec [0:7];
     for (genvar i = 0; i < 8; i++) begin : banks
-        logic [31:0] a_mem [0:127], b_mem [0:127];
-        logic [1:0] a_offset, b_offset, a_sel, b_sel;
-        logic [31:0] a_word, b_word;
+        logic [63:0] a_mem [0:63], b_mem [0:63];
+        logic [1:0] a_offset, b_offset;
+        logic [2:0] a_sel, b_sel;
+        logic [63:0] a_word, b_word;
         wire [8:0] ai = k_issue + {7'b0, a_offset};
         wire [8:0] bi = k_issue + {7'b0, b_offset};
         always_ff @(posedge clk) begin
             if (rd_fire && line_idx == i && !load_b) begin
-                a_mem[word_pos] <= m_rdata;
+                a_mem[word_pos[6:1]][{word_pos[0], 5'b0} +: 32] <= m_rdata;
                 a_offset <= src[1:0];
             end
             if (rd_fire && line_idx == i && load_b && transposed) begin
-                b_mem[word_pos] <= m_rdata;
+                b_mem[word_pos[6:1]][{word_pos[0], 5'b0} +: 32] <= m_rdata;
                 b_offset <= src[1:0];
             end else if (state == PACK_B) begin
-                b_mem[line_idx[8:2]][{line_idx[1:0], 3'b0} +: 8] <= normal_row[i*8 +: 8];
+                b_mem[line_idx[8:3]][{line_idx[2:0], 3'b0} +: 8] <= normal_row[i*8 +: 8];
                 b_offset <= 0;
             end
             if (state == ISSUE) begin
-                a_word <= a_mem[ai[8:2]];
-                b_word <= b_mem[bi[8:2]];
-                a_sel <= ai[1:0];
-                b_sel <= bi[1:0];
+                a_word <= a_mem[ai[8:3]];
+                b_word <= b_mem[bi[8:3]];
+                a_sel <= ai[2:0];
+                b_sel <= bi[2:0];
             end
         end
-        assign a_lane[i] = a_word[{a_sel, 3'b0} +: 8];
+        if (i == 0) begin : vector_a
+            assign a_vec = a_word;
+        end
+        assign b_vec[i] = b_word;
+        assign a_lane[i] = gemv ? a_vec[i*8 +: 8] : a_word[{a_sel, 3'b0} +: 8];
         assign b_lane[i] = b_word[{b_sel, 3'b0} +: 8];
     end
 
     logic mac_valid;
     logic [31:0] sums [0:63];
     always_ff @(posedge clk) mac_valid <= !rst && state == ISSUE;
-    for (genvar i = 0; i < 8; i++) begin : pe_row
-        for (genvar j = 0; j < 8; j++) begin : pe_col
-            wire signed [15:0] prod = $signed(a_lane[i]) * $signed(b_lane[j]);
+    for (genvar j = 0; j < 8; j++) begin : pe_col
+        wire signed [15:0] prod [0:7];
+        wire signed [16:0] pairs [0:3];
+        wire signed [17:0] quads [0:1];
+        wire signed [18:0] dot8 = quads[0] + quads[1];
+        for (genvar i = 0; i < 4; i++) begin : reduce2
+            assign pairs[i] = prod[2*i] + prod[2*i+1];
+        end
+        for (genvar i = 0; i < 2; i++) begin : reduce4
+            assign quads[i] = pairs[2*i] + pairs[2*i+1];
+        end
+        for (genvar i = 0; i < 8; i++) begin : pe_row
+            wire [7:0] rhs = gemv ? b_vec[j][i*8 +: 8] : b_lane[j];
+            assign prod[i] = $signed(a_lane[i]) * $signed(rhs);
+            wire signed [18:0] delta = (i == 0 && gemv) ? dot8 :
+                                       {{3{prod[i][15]}}, prod[i]};
             always_ff @(posedge clk) begin
                 if (state == TILE) sums[i*8+j] <= 0;
                 else if (mac_valid && i < tm && j < tn)
-                    sums[i*8+j] <= sums[i*8+j] + {{16{prod[15]}}, prod};
+                    sums[i*8+j] <= sums[i*8+j] + {{13{delta[18]}}, delta};
             end
         end
     end
@@ -177,6 +209,8 @@ module gemm_engine (
                     error <= BAD_DESC;
                     state <= IDLE;
                 end else begin
+                    gemv <= ENABLE_GEMV && rows_left == 1 && transposed &&
+                            depth[2:0] == 0 && ldb[1:0] == 0 && lda[1:0] == 0;
                     if (lda == 0) lda <= depth;
                     if (ldb == 0) ldb <= transposed ? depth : cols;
                     if (ldc == 0) ldc <= cols;
@@ -200,7 +234,7 @@ module gemm_engine (
                 end
                 LINE: begin
                     rd_addr <= {src[31:2], 2'b0};
-                    words_left <= line_words;
+                    words_left <= merge ? {line_words, 3'b0} : {3'b0, line_words};
                     word_pos <= 0;
                     read_failed <= 0;
                     state <= AR;
@@ -211,7 +245,10 @@ module gemm_engine (
                 end
                 R: if (m_rvalid) begin
                     rd_addr <= rd_addr + 4;
-                    word_pos <= word_pos + 1'b1;
+                    if (merge && {1'b0, word_pos} + 8'd1 == line_words) begin
+                        word_pos <= 0;
+                        if (words_left != 1) line_idx <= line_idx + 1'b1;
+                    end else word_pos <= word_pos + 1'b1;
                     words_left <= words_left - 1'b1;
                     beats_left <= beats_left - 1'b1;
                     // 非末拍错误也要继续接收，释放仲裁器持有的读通道。
@@ -241,8 +278,8 @@ module gemm_engine (
                     state <= line_idx + 10'd1 == tk ? ISSUE : LINE;
                 end
                 ISSUE: begin
-                    k_issue <= k_issue + 1'b1;
-                    if ({1'b0, k_issue} + 10'd1 == tk) state <= DRAIN;
+                    k_issue <= issue_next[8:0];
+                    if (issue_next == tk) state <= DRAIN;
                 end
                 DRAIN: if (!last_k) begin
                     k_left <= k_left - {6'b0, tk};

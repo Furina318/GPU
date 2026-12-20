@@ -11,6 +11,7 @@
 #include "verilated.h"
 #include "perf_monitor.h"
 #include "rtl_tinygpt.hpp"
+#include "ai/sm_forward.hpp"
 
 #include "driver/cmd_builder.h"   
 #include "driver/cp_port.h"        
@@ -621,7 +622,11 @@ static int simulate(int argc, char** argv)
     manifest      = p.get("manifest");
     scene         = p.get("scene");
     json_out      = p.get("json");
-    const auto model_dir = p.get("tinygpt");
+    const bool sm_model = p.has("tinygpt-sm");
+    const auto model_dir = p.get(sm_model ? "tinygpt-sm" : "tinygpt");
+    if (sm_model && (model_dir.empty() || p.has("tinygpt") || image_given || kernel_given ||
+        p.has("manifest") || p.has("scene") || p.has("update-golden")))
+        return bad("--tinygpt-sm 需要独立的 SM 推理目录");
     if (p.has("tinygpt") && (model_dir.empty() || image_given || kernel_given ||
         p.has("manifest") || p.has("scene") || p.has("no-check") || p.has("update-golden")))
         return bad("--tinygpt 需要独立模型目录，且始终检查每个 INT32 结果");
@@ -729,6 +734,16 @@ static int simulate(int argc, char** argv)
             monitor = std::make_unique<perf::Monitor>(*top, p.get("perf-log"), kind, name, quiet);
     };
 
+    if (sm_model) {
+        start_perf("tinygpt-sm", std::filesystem::path(model_dir).filename().string());
+        try {
+            tinygpt::sm::generate(model_dir, g_port, cyc, max_cycles, !p.has("no-check"));
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "TinyGPT SM: %s\n", e.what());
+            return 1;
+        }
+    }
     if (!model_dir.empty()) {
         start_perf("tinygpt", std::filesystem::path(model_dir).filename().string());
         return rtl_ai::generate(model_dir, g_port, cyc, max_cycles, monitor.get());

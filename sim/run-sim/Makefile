@@ -172,16 +172,25 @@ check-cli: $(BIN) images
 bench: $(BIN) images
 	@python3 bench.py $(if $(BASELINE),--baseline "$(BASELINE)")
 
-.PHONY: bench-gemm
-bench-gemm: $(BUILD)/gemm_obj/Vgemm_engine
-	$< > $(BUILD)/gemm-sweep.csv.tmp
-	mv $(BUILD)/gemm-sweep.csv.tmp $(BUILD)/gemm-sweep.csv
-	@echo "GEMM sweep: $(BUILD)/gemm-sweep.csv"
+.PHONY: bench-gemm bench-gemv
+# Same 64 multipliers and input capacity. Isolate DMA merging and GEMV.
+bench-gemm: $(BUILD)/gemm-sweep.csv
+bench-gemv: bench-gemm $(BUILD)/gemm-fixed.csv $(BUILD)/gemm-merged.csv
+	python3 $(ROOT)/tb/tests/tensor/compare_gemv.py $(BUILD)
 
-$(BUILD)/gemm_obj/Vgemm_engine: $(ROOT)/hw/rtl/tensor/gemm_engine.sv $(ROOT)/tb/tests/tensor/bench_gemm.cpp
+$(BUILD)/gemm-fixed.csv: VECTOR=0
+$(BUILD)/gemm-fixed.csv: MERGE=0
+$(BUILD)/gemm-merged.csv: VECTOR=0
+$(BUILD)/gemm-merged.csv: MERGE=1
+$(BUILD)/gemm-sweep.csv: VECTOR=1
+$(BUILD)/gemm-sweep.csv: MERGE=1
+$(BUILD)/gemm-%.csv: $(ROOT)/hw/rtl/tensor/gemm_engine.sv $(ROOT)/tb/tests/tensor/bench_gemm.cpp perf.vlt Makefile
 	@mkdir -p $(BUILD)
-	$(VERILATOR) --cc --exe --build --top-module gemm_engine --Mdir $(BUILD)/gemm_obj \
-	    --build-jobs 2 -Wall -CFLAGS "-O3 -std=c++17" $^
+	$(VERILATOR) --cc --exe --build --top-module gemm_engine --Mdir $(BUILD)/gemm_$* \
+	    --build-jobs 2 -Wall -GENABLE_GEMV=$(VECTOR) -GMERGE_READS=$(MERGE) \
+	    -CFLAGS "-O3 -std=c++17 -DVECTOR_MODE=$(VECTOR)" perf.vlt $(filter %.sv %.cpp,$^)
+	$(BUILD)/gemm_$*/Vgemm_engine >$@.tmp
+	mv $@.tmp $@
 
 clean:
 	rm -rf $(BUILD)

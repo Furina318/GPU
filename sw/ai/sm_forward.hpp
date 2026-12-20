@@ -1,0 +1,236 @@
+#pragma once
+#include "gemm_layout.hpp"
+#include "api/gpu_api.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <utility>
+
+namespace tinygpt::sm {
+namespace fs = std::filesystem;
+using Word = uint32_t;
+
+struct Request {
+    Config cfg;
+    int steps;
+    std::vector<int> ids;
+
+    explicit Request(const fs::path& dir) {
+        std::ifstream f(dir/"sm-request.txt");
+        std::string preset;
+        if (!(f >> preset >> steps) || (preset != "debug" && preset != "v1"))
+            throw std::invalid_argument("expected sm-request.txt: debug|v1 steps id ...");
+        cfg = preset == "debug" ? debug : v1;
+        if (steps < 1 || steps > cfg.context) throw std::invalid_argument("invalid step count");
+        while (f >> std::ws && !f.eof()) {
+            int id;
+            if (!(f >> id) || id < 0 || id >= cfg.vocab)
+                throw std::invalid_argument("invalid prompt ID");
+            ids.push_back(id);
+            if (ids.size()+steps-1 > size_t(cfg.context)) throw std::invalid_argument("context overflow");
+        }
+        if (ids.empty()) throw std::invalid_argument("empty prompt");
+    }
+};
+
+inline Model read_model(const fs::path& dir, Config cfg) {
+    std::ifstream f(dir/"weights.f32", std::ios::binary);
+    if (!f) throw std::runtime_error("missing weights.f32");
+    return Model(cfg, f);
+}
+
+inline Word bits(float value) {
+    Word v;
+    std::memcpy(&v, &value, sizeof(v));
+    return v;
+}
+
+// All offsets address one 4 MiB task allocation. X and Y hold up to 128*128
+// floats, work holds up to 128*512 floats. Only the shader writes KV.
+class Forward {
+    static constexpr Word base = gpu::cfg::DDR_BASE;
+    static constexpr Word kv = base+0x200000, x = base+0x300000, y = base+0x310000;
+    static constexpr Word work = base+0x320000, scales = base+0x360000;
+    static constexpr Word tokens = base+0x361000, logits = base+0x362000;
+    enum Op { Embed, NormOp, Quant, Post, Gelu, Attention };
+    gpu::driver::CpPort& port;
+    gpu::api::Gpu gpu;
+    const Model& model;
+    const Word d, hd, context;
+    const uint64_t budget;
+    GemmLayout layout;
+    Word next = base+0x100000, position;
+    std::unordered_map<const Floats*, Word> params;
+    int length = 0;
+    std::ofstream& trace;
+    std::ofstream& integers;
+    const uint64_t& ticks;
+
+    Word upload(const Floats& v) {
+        if (v.empty()) return 0;
+        if (v.size()*4 > kv-next) throw std::length_error("model parameter area overflow");
+        Word addr = next;
+        for (float f : v) {
+            port.poke(next,bits(f));
+            next += 4;
+        }
+        params.emplace(&v,addr);
+        return addr;
+    }
+
+    void submit(const gpu::cmd::Cmd& cmd) {
+        if (!gpu.push(cmd)) throw std::runtime_error(gpu.error());
+    }
+
+    void finish(const std::string& op, uint64_t start) {
+        if (gpu.flush_and_wait(budget)) {
+            gpu.dump();
+            throw std::runtime_error("CP failed at "+op+" position "+std::to_string(length));
+        }
+        trace << length << '\t' << op << '\t' << ticks-start << '\n';
+    }
+
+    void launch(Op op, const std::vector<Word>& args) {
+        const char* names[] = {"embed","norm","quant","post","gelu","attention"};
+        auto start = ticks;
+        submit(gpu::cmd::params(0,args));
+        submit(gpu::cmd::launch(gpu.image().entry_off + 4*op,1,gpu.image().flags));
+        finish(names[op],start);
+        ++launches;
+    }
+
+    void normalize(const Norm& norm, Word input, Word rows) {
+        launch(NormOp,{input,y,params.at(&norm.scale),params.at(&norm.bias),rows,d});
+    }
+
+    void project(const Linear& w, Word input, Word output, Word rows, Word residual=0) {
+        launch(Quant,{input,GemmLayout::a_addr,scales,rows,Word(w.k)});
+        auto start = ticks;
+        submit(layout.descriptor(w,rows));
+        finish(w.name,start);
+        ++projections;
+        // Diagnostic readback is optional. No projection is computed on the host.
+        if (integers.is_open()) dump(integers,GemmLayout::c_addr,rows*w.n);
+        launch(Post,{GemmLayout::c_addr,scales,params.at(&w.q.scales),
+                     w.bias.empty()?0:params.at(&w.bias),residual,output,rows,Word(w.n)});
+    }
+
+    void dump(std::ofstream& file, Word addr, Word count) {
+        for (Word i=0; i<count; ++i) {
+            Word value = port.peek(addr+i*4);
+            file.write(reinterpret_cast<const char*>(&value),4);
+        }
+    }
+
+public:
+    unsigned projections=0, launches=0;
+    Forward(const fs::path& dir, const Model& m, gpu::driver::CpPort& p, uint64_t limit,
+            const uint64_t& cycles, std::ofstream& log, std::ofstream& raw)
+        : port(p), gpu(p), model(m), d(m.cfg.width), hd(d/m.cfg.heads), context(m.cfg.context),
+          budget(limit), layout(m,[&p](Word a,Word v){p.poke(a,v);}),
+          trace(log), integers(raw), ticks(cycles) {
+        port.mmio_write(gpu::cfg::MMIO_TIMEOUT_CYCLES,Word(std::min<uint64_t>(limit,UINT32_MAX)));
+        if (!gpu.load_kernel((dir/"sm.bin").string(),gpu::cmd::IMG_BASE,1,limit))
+            throw std::runtime_error(gpu.error());
+        // The constant prefix [0,64) holds launch arguments. Math constants
+        // above it are loaded just once, in the order used by sm/*.inc.
+        const float constants[] = {1, .5f, 12582912.f, 1.e-5f, 127, .044715f, .79788456f,
+            1.4426950408889634f, .693145751953125f, 1.428606765330187e-6f, -80,
+            1.f/5040, 1.f/720, 1.f/120, 1.f/24, 1.f/6};
+        Word addr = gpu::cfg::CONST_BASE+64;
+        for (float f : constants) { port.poke(addr,bits(f)); addr+=4; }
+        position = upload(m.position);
+        auto add_norm = [this](const Norm& n) { upload(n.scale); upload(n.bias); };
+        upload(m.embedding.q.scales);
+        for (const auto& b : m.blocks) {
+            add_norm(b.ln1);
+            add_norm(b.ln2);
+            for (auto w : {&b.qkv,&b.out,&b.up,&b.down}) {
+                upload(w->q.scales);
+                upload(w->bias);
+            }
+        }
+        add_norm(m.final_norm);
+    }
+
+    Floats step(const std::vector<int>& ids, std::ofstream& layers) {
+        const Word rows = ids.size();
+        if (!rows || rows+length > context) throw std::length_error("context overflow");
+        for (Word i=0; i<rows; ++i) port.poke(tokens+4*i,ids[i]);
+        const auto& emb = model.embedding;
+        launch(Embed,{tokens,layout.weight(emb),params.at(&emb.q.scales),
+                      position+4*d*length,x,rows,d});
+        Word layer_base = kv;
+        for (const auto& b : model.blocks) {
+            normalize(b.ln1,x,rows);
+            project(b.qkv,y,work,rows);
+            for (Word h=0; h<d/hd; ++h) {
+                Word key = layer_base+4*h*context*hd;
+                launch(Attention,{work+4*h*hd,key,key+4*context*d,y+4*h*hd,
+                                  Word(length),rows,4*d,4*hd,bits(1.f/std::sqrt(float(hd)))});
+            }
+            project(b.out,y,x,rows,x);
+            normalize(b.ln2,x,rows);
+            project(b.up,y,work,rows);
+            launch(Gelu,{work,rows*4*d});
+            project(b.down,work,x,rows,x);
+            if (layers.is_open()) dump(layers,x,rows*d);
+            trace.flush();
+            layer_base += 8*context*d;
+        }
+        normalize(model.final_norm,x+4*(rows-1)*d,1);
+        project(emb,y,logits,1);
+        length += rows;
+        Floats values(emb.n);
+        for (int j=0; j<emb.n; ++j) {
+            Word u=port.peek(logits+4*j);
+            std::memcpy(&values[j],&u,4);
+            if (!std::isfinite(values[j])) throw std::runtime_error("nonfinite logit");
+        }
+        trace.flush();
+        return values;
+    }
+
+    void dump_cache(std::ofstream& file) {
+        dump(file,kv,2*model.cfg.layers*context*d);
+    }
+};
+
+inline void generate(const fs::path& dir, gpu::driver::CpPort& port,
+                     const uint64_t& ticks, uint64_t budget, bool record) {
+    Request req(dir);
+    Model model=read_model(dir,req.cfg);
+    auto output=dir/"device";
+    fs::create_directories(output);
+    std::ofstream trace, raw, hidden, cache, logits, ids;
+    for (auto f : {&trace,&raw,&hidden,&cache,&logits,&ids})
+        f->exceptions(std::ios::badbit | std::ios::failbit);
+    if (record) {
+        raw.open(output/"results.i32",std::ios::binary);
+        hidden.open(output/"hidden.f32",std::ios::binary);
+        cache.open(output/"kv.f32",std::ios::binary);
+    }
+    logits.open(output/"logits.f32",std::ios::binary);
+    ids.open(output/"ids.txt");
+    trace.open(output/"operations.tsv");
+    trace << "position\top\tcycles\n";
+    auto begin = ticks;
+    Forward forward(dir,model,port,budget,ticks,trace,raw);
+    std::printf("Loaded SM image and model, cycles=%llu\n",(unsigned long long)(ticks-begin));
+    for (int i=0; i<req.steps; ++i) {
+        auto start = ticks;
+        Floats values = forward.step(req.ids,hidden);
+        int id = int(std::max_element(values.begin(),values.end())-values.begin());
+        req.ids.assign(1,id);
+        ids << id << std::endl;
+        logits.write(reinterpret_cast<const char*>(values.data()),values.size()*sizeof(float));
+        std::printf("Step %d id=%d GEMM=%u SM=%u cycles=%llu\n",i,id,forward.projections,
+                    forward.launches,(unsigned long long)(ticks-start));
+    }
+    if (record) forward.dump_cache(cache);
+}
+} // namespace tinygpt::sm

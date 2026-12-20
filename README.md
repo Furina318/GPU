@@ -4,7 +4,18 @@
 
 **从这里开始读**:想写内核 → [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D/3D 图形 → [图形引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
 
-按 [TinyGPT 计划](PLAN.md) 推进。[TinyStories 训练和导出](sw/ai/README.md)覆盖 1,024 项 BPE、FP32、W8A8 和 C++ 模拟器。[8×8 INT8 阵列](hw/rtl/tensor/README.md)经 CP 执行四层线性投影及词表投影。3 段验证集前缀均已通过 [B 级联合推理](docs/TINYGPT.md#14-在线联合推理)的 16+16 验收。用 `make -C sw/ai check-rtl-debug` 可在无语料环境验证[联合生成](docs/TINYGPT.md)，主机负责其余算子与 KV。
+[TinyGPT 计划](PLAN.md)的完整前向已接通。输入 ID 后，[SM](sw/ai/sm/README.md) 计算嵌入、归一化、量化、注意力与 GELU，维护显存中的 KV。[矩阵引擎](hw/rtl/tensor/README.md)复用 64 个乘法器执行 GEMM 和单行 GEMV。主机加载模型、分词、提交命令并从 logits 贪心采样。3 组训练权重请求已通过 [C 级全系统 RTL 验收](docs/TINYGPT.md#16-sm-完整前向)，共 48 个新 token 与量化参考一致。
+
+```bash
+# 无需训练，使用固定测试权重
+make -C sw/ai test-sm
+make -C sw/ai check-sm-rtl-debug
+
+# 已完成 TinyStories 导出后，从仓库根目录输入英文前缀
+python3 sw/ai/infer.py --prompt 'Once upon a time, a little rabbit' --tokens 16 --verify
+```
+
+默认使用指令模拟器。加 `--backend rtl` 运行耗时更长的逐周期仿真。交互输入、文本文件和模型准备见[推理与训练说明](sw/ai/README.md)。
 
 ## 1. 系统一览
 
@@ -145,7 +156,7 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 - 无字节/半字访存、无本地内存/栈、无 FP16/FP64、无 atomics/ballot、无纹理采样、无指令缓存。
 - 每 kernel ≤ 8 warp(用 barrier 时 ≤ 4 且必须同 SM);SIMT 栈深 8;指令 SRAM 每 bank 4096 字。[满容量镜像](hw/rtl/cp/cp.md#93-流式装载) 共 16 KiB，32 B 头下最多 4088 条指令。
 - CP 顺序分派命令，支持一项异步 LAUNCH 与一项异步 2D 操作重叠。访问同一缓冲区时，驱动需安排好依赖和同步。
-- 仿真 SoC 默认开启 8×8 对称 INT8 阵列，尚未实现 REQUANT 和 GEMV 模式。内置 `matmul` 通过 SM 执行。
+- 仿真 SoC 默认开启 8×8 对称 INT8 阵列，符合条件的单行矩阵自动切换 GEMV，尚未实现 REQUANT。内置 `matmul` 通过 SM 执行。
 - 3D:无近平面裁剪(`w<=0` 整块丢弃)、无纹理/uv、无三角形带/索引、无 MSAA;3D 的 RTL 尚未实现;当前覆盖用 bbox(span 已在 GFX §5.6 定义,尚未启用)。
 
 ## 6. 约定

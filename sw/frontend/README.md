@@ -177,6 +177,7 @@ sw/frontend/tests/run_cli_matrix.sh   # 两个都跑,任一失败则退出 1
 
 - `schema 1` 验证 2D 和 GEMM 命令。`schema 2` 增加 shader 镜像、参数与启动。单内核运行可用 `--image` 和 [内置校验器](../verify/README.md)。
 - [Backend](runner.h) 有 10 个操作。`begin/set_view` 建立批次，`poke/peek` 读写内存，`submit_2d/submit_gemm/kernel_image` 提交工作，`run` 执行，`name/cycles` 标识后端及统计。模拟器的周期来自发射模型，RTL 计上升沿。
+- `--tinygpt-sm DIR` 独占 RTL 入口。目录中需有 `sm-request.txt`、`sm.bin` 和 `weights.f32`。结果写入 `DIR/device/`。`--no-check` 关闭额外张量转储。用[提示词入口](../ai/README.md)创建请求并选择是否离线校验。
 - `--tinygpt DIR` 是 RTL 联合生成入口，与清单、内核和场景互斥。目录需含 `request.txt` 和 `weights.f32`。逐次验证 INT32 投影并将轨迹写到 `DIR/rtl/`。用[联合推理回归](../ai/README.md)复核逐层输出和生成 ID。
 - `--cp-script` 是 C++ 模拟器专用入口，见 [标量 GEMM](../../docs/TINYGPT.md#11-先跑一笔标量-gemm)。两个后端的清单都支持 `cmd gemm`，后跟 word2–15 共 14 个无符号 32 位整数。驱动补齐前两个字，组成 16 字命令，信号量均为 `0xFFFF`。仅允许同步和完成中断标志，矩阵布局和累加标志填在 word9。见 [QKV 回放](../ai/README.md)。软件默认值与 CLI 覆盖见 [配置指南](../../docs/CONFIG.md)。
 - 清单解析是 fail-closed 的:未知行首、参数个数不对、文件读不到都直接 exit 1,不会"跳过

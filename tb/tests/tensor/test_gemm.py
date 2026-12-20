@@ -24,6 +24,9 @@ async def test_layout_stride_and_stalls(dut):
     a, b, c = 0xff0, 0x3ff0, 0xa000
     cases = [(3, 5, 7, f, 2) for f in range(4)] + [
         (9, 11, 13, 0, 2), (11, 9, 17, 3, 2), (8, 16, 32, 2, 0),
+        (1, 11, 24, 3, 0), (1, 8, 128, 2, 0), (1, 9, 520, 3, 0),
+        (1, 8, 128, 2, 1), (1, 9, 17, 3, 1), (1, 7, 32, 3, 4),
+        (1, 8, 8, 2, 0), (1, 8, 32, 0, 0), (8, 8, 124, 2, 0),
         (2, 3, 513, 1, 2), (2, 9, 517, 3, 3), (1, 1, 4096, 2, 0),
     ]
     for m, n, k, flags, padding in cases:
@@ -122,6 +125,8 @@ async def test_layout_stride_and_stalls(dut):
         if transpose and not padding:
             # A is fetched once per row, B once per 8-row tile.
             expected_reads = k * (m * ((n+7)//8 if k>512 else 1) + n*((m+7)//8))//4
+            if flags & 1:
+                expected_reads += m*n  # C_ACCUM reads each output once.
             assert reads == expected_reads, (reads, expected_reads)
         dut.m_bvalid.value = 0
 

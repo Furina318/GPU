@@ -141,6 +141,12 @@ $(OBJDIR)/test_tinygpt.o: ../../tb/tests/transformer/test_tinygpt.cpp $(GPU_HEAD
 $(OBJDIR)/tinygpt.o: ../../sw/ai/tinygpt.cpp | $(OBJDIR)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
+$(BUILD)/tinygpt-run: $(OBJDIR)/ai_runner.o $(OBJDIR)/tinygpt.o $(BUILD)/libsimu.a
+	$(CXX) $^ -o $@ $(LDLIBS)
+
+$(OBJDIR)/ai_runner.o: ../../sw/ai/runner.cpp $(GPU_HEADER) $(CONFIG_HEADER) | $(OBJDIR)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
+
 images: $(IMAGES)
 
 ## make sg → 把 sw/sg/*.sg 用 sw/compiler.py(grammer.md)编译成内核镜像 build/sg/*.bin

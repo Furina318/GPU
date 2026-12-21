@@ -64,13 +64,14 @@ def select(raw, start, tokenizer, count):
 
 
 def reference(directory, prefix, target=None):
-    request = f"v1 {STEPS} @dual +dual " + " ".join(map(str, prefix))
+    steps = STEPS if target is None else len(target)
+    request = f"v1 {steps} @dual +dual " + " ".join(map(str, prefix))
     (directory / "sm-request.txt").write_text(request + "\n")
     mode = "score" if target else "reference"
     result = subprocess.run([SIM, mode, directory], input=" ".join(map(str, target or [])),
                             text=True, stdout=subprocess.PIPE, check=True)
     values = list(map(float if target else int, result.stdout.split()))
-    if len(values) != STEPS:
+    if len(values) != steps:
         raise ValueError("incomplete continuation")
     return values
 

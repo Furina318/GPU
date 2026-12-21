@@ -226,8 +226,8 @@ model follows RISC-V (every NaN-producing arithmetic op returns the canonical
 
 ## 5. What is covered
 
-The full Verilator suite runs 294 tests across 34 DUT configurations.
-The default suite runs 182 tests across 14 configurations.
+The full Verilator suite runs 295 tests across 34 DUT configurations.
+The default suite runs 183 tests across 14 configurations.
 
 | DUT | tests | coverage |
 |---|---|---|
@@ -266,7 +266,7 @@ because findings A and B were protocol bugs:
 | `global_mem_axi` | 3 | AXI back-pressure, partial forwarding across WCB dequeue and write completion, simultaneous B and RLAST, and error injection on each read beat and the write response |
 | `lsu` | 9 | masked addresses, held store payloads, multi-line read failure with no partial writeback, shared load/store, cross-line global load (2 line requests in ascending line order), store word-index mapping, `BAD_ALIGN`, `MMIO_ACCESS` and `NO_MEM_REGION` |
 | `lsu_scheduler` | 6 | round-robin with two or four warps, stable grants during stalls, store routed to the WCB (no read request), load response routed back to its owner, and the flush owner handshake |
-| `core` | 25 | final-word exit and fall-through fault PC, a 4-to-1 warp relaunch, a local jump followed by a conditional branch, register initialization on launch, divergent barriers, waiting for flush and delayed write errors, end-to-end kernels on the SM top: 8-lane broadcast store, `ld.g`+add+`st.g` (line read + write merge), 4 warps using `tmov`/`wmov` to write `4*(tid+wid*8)`, 2 warps doing `st.s` → `bar.sync` → `ld.s` (shared memory + barrier flush), `divu`/`x/0`/`mul` through the MDU, `fmul`/`fadd`/`fma.f32` through the shared FPU, per-lane FP with lane-distinct inputs, an 8-lane **24B-stride** load spanning 6 lines, the **real** `sw/kernels/gouraud.S` (full, partial and padded vertex groups, bit-exact results and coalesced traffic), a predicated write whose false lanes must not commit, and an 8-round `loop` guarded by `setp` on **p3** (regression for the one-hot `setp_pdst` truncation that turned p3 writes into p0), and **two launches of the same SM** (a second kernel must actually run — regression for warps that stayed stuck in `W_EXIT` after the first `exit`) |
+| `core` | 26 | predicate masks at FPU and MDU issue with 0, 1, 7 and 8 active lanes, final-word exit and fall-through fault PC, a 4-to-1 warp relaunch, a local jump followed by a conditional branch, register initialization on launch, divergent barriers, waiting for flush and delayed write errors, end-to-end kernels on the SM top: 8-lane broadcast store, `ld.g`+add+`st.g` (line read + write merge), 4 warps using `tmov`/`wmov` to write `4*(tid+wid*8)`, 2 warps doing `st.s` → `bar.sync` → `ld.s` (shared memory + barrier flush), `divu`/`x/0`/`mul` through the MDU, `fmul`/`fadd`/`fma.f32` through the shared FPU, per-lane FP with lane-distinct inputs, an 8-lane **24B-stride** load spanning 6 lines, the **real** `sw/kernels/gouraud.S` (full, partial and padded vertex groups, bit-exact results and coalesced traffic), a predicated write whose false lanes must not commit, and an 8-round `loop` guarded by `setp` on **p3** (regression for the one-hot `setp_pdst` truncation that turned p3 writes into p0), and **two launches of the same SM** (a second kernel must actually run — regression for warps that stayed stuck in `W_EXIT` after the first `exit`) |
 | `cp_adapter` | 3 | CP line/word read through `cp_mem_adapter` (16 beats of 32 bits for 64B, two 8-beat bursts on the AXI side, unaligned start still reads the whole line; a word read is exactly one beat) and a word read + write round trip |
 | `axi_arb` | 4 | two masters reading concurrently (one burst at a time), CP priority, a full AW/W/B write burst, and back-to-back reads from the same master |
 | `axi_arb_stall` | 1 | independently stall AR and AW, inject CP requests after the grant, check every payload field and route R/W/B |

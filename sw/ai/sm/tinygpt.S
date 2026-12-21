@@ -75,6 +75,7 @@ norm:
     slli r21, r21, 12
     sub r5, r5, r24
     tmov r9, tid
+    setp.eq p3, r9, r0
     slli r9, r9, 2
     add r1, r1, r9
     add r2, r2, r9
@@ -103,7 +104,9 @@ mean_loop:
     setp.ne p1, r12, r11
     @p1 br.simt mean_loop, variance
 variance:
-    fdiv r14, r20, r10
+    @p3 fdiv r14, r20, r10
+    @p3 st.s 0(r21), r14
+    ld.s r14, 0(r21)
     mov r20, r0
     mov r12, r9
 var_loop:
@@ -117,10 +120,12 @@ var_loop:
     setp.ne p1, r12, r11
     @p1 br.simt var_loop, affine
 affine:
-    fdiv r14, r20, r10
-    fadd r14, r14, r7
-    fsqrt r14, r14
-    fdiv r14, r8, r14
+    @p3 fdiv r14, r20, r10
+    @p3 fadd r14, r14, r7
+    @p3 fsqrt r14, r14
+    @p3 fdiv r14, r8, r14
+    @p3 st.s 0(r21), r14
+    ld.s r14, 0(r21)
     mov r12, r9
 affine_loop:
     add r15, r3, r12
@@ -161,7 +166,6 @@ quant:
     wmov r24, wid
     andi r21, r24, 3
     slli r21, r21, 12
-    addi r22, r21, 32
     sub r4, r4, r24
     slli r11, r5, 2
     imad r1, r24, r11, r1
@@ -196,19 +200,28 @@ peak_loop:
     setp.ne p1, r14, r12
     @p1 br.simt peak_loop, peak_reduce
 peak_reduce:
+    ; Lane zero already holds the first partial maximum.
     st.s 0(r9), r15
-    mov r14, r21
-peak_lane:
-    ld.s r16, 0(r14)
-    fmax r15, r15, r16
-    addi r14, r14, 4
-    setp.ne p1, r14, r22
-    @p1 br.simt peak_lane, quant_scale
-quant_scale:
-    fdiv r15, r15, r6
+    ld.s r16, 4(r21)
+    @p3 fmax r15, r15, r16
+    ld.s r16, 8(r21)
+    @p3 fmax r15, r15, r16
+    ld.s r16, 12(r21)
+    @p3 fmax r15, r15, r16
+    ld.s r16, 16(r21)
+    @p3 fmax r15, r15, r16
+    ld.s r16, 20(r21)
+    @p3 fmax r15, r15, r16
+    ld.s r16, 24(r21)
+    @p3 fmax r15, r15, r16
+    ld.s r16, 28(r21)
+    @p3 fmax r15, r15, r16
+    @p3 fdiv r15, r15, r6
     setp.feq p1, r15, r0
     @p1 mov r15, r8
     @p3 st.g 0(r3), r15
+    @p3 st.s 0(r21), r15
+    ld.s r15, 0(r21)
     mov r14, r10
 pack_loop:
     ld.s r16, 32(r14)
@@ -272,13 +285,15 @@ post:
     add r5, r5, r9
     add r6, r6, r9
     slli r8, r8, 2
-    add r8, r8, r9
-post_row:
+    add r20, r8, r9
+    addi r12, r0, 1
+    setp.ne p1, r7, r12
+    @p1 br.simt post_prefill, post_end
+    ; Decode uses one activation scale, with no shared scratch or row loop.
     ld.g r10, 0(r2)
-    mov r11, r9
 post_group:
-    add r12, r3, r11
-    add r13, r4, r11
+    add r12, r3, r9
+    add r13, r4, r9
     ld.g r14, 0(r1)
     ld.g r15, 0(r12)
     @p2 ld.g r16, 0(r13)
@@ -292,14 +307,62 @@ post_group:
     add r1, r1, r18
     add r5, r5, r18
     add r6, r6, r18
-    add r11, r11, r18
-    setp.ne p1, r11, r8
-    @p1 br.simt post_group, post_next
+    add r9, r9, r18
+    setp.ne p1, r9, r20
+    @p1 br.simt post_group, post_end
+    j post_end
+post_prefill:
+    ; Stage up to 128 activation scales in each warp's private 512 B.
+    ; r19 = wid * 32. Load only the live lanes of the final group.
+    andi r21, r19, 96
+    slli r21, r21, 4
+    sub r22, r9, r19
+    slli r7, r7, 2
+    mov r23, r0
+post_scales:
+    add r24, r2, r22
+    add r25, r21, r22
+    setp.ltu p1, r22, r7
+    @p1 ld.g r10, 0(r24)
+    @p1 st.s 0(r25), r10
+    addi r22, r22, 32
+    addi r23, r23, 32
+    setp.ltu p1, r23, r7
+    @p1 br.simt post_scales, post_columns
+post_columns:
+    ; Hold eight weight scales and biases across every row in the tile.
+    add r12, r3, r9
+    add r13, r4, r9
+    ld.g r15, 0(r12)
+    @p2 ld.g r16, 0(r13)
+    mov r22, r1
+    mov r23, r5
+    mov r24, r6
+    mov r25, r21
+    add r26, r21, r7
+post_rows:
+    ld.g r14, 0(r22)
+    @p3 ld.g r17, 0(r23)
+    ld.s r10, 0(r25)
+    i2f r14, r14
+    fmul r14, r14, r10
+    fmul r14, r14, r15
+    @p2 fadd r14, r14, r16
+    @p3 fadd r14, r14, r17
+    st.g 0(r24), r14
+    add r22, r22, r8
+    add r23, r23, r8
+    add r24, r24, r8
+    addi r25, r25, 4
+    setp.ne p1, r25, r26
+    @p1 br.simt post_rows, post_next
 post_next:
-    addi r2, r2, 4
-    addi r7, r7, -1
-    setp.ne p1, r7, r0
-    @p1 br.simt post_row, post_end
+    add r1, r1, r18
+    add r5, r5, r18
+    add r6, r6, r18
+    add r9, r9, r18
+    setp.ne p1, r9, r20
+    @p1 br.simt post_columns, post_end
 post_end:
     exit
 
@@ -473,14 +536,16 @@ score_group:
     setp.ltu p1, r15, r8
     @p1 br.simt score_group, score_store
 score_store:
-    fmul r20, r20, r9
-    fmax r19, r19, r20
+    @p3 fmul r20, r20, r9
+    @p3 fmax r19, r19, r20
     @p3 st.s 0(r14), r20
     add r13, r13, r8
     addi r14, r14, 4
     setp.ne p1, r14, r12
     @p1 br.simt score_position, softmax
 softmax:
+    @p3 st.s 0(r21), r19
+    ld.s r19, 0(r21)
     mov r14, r11
     mov r20, r0
 exp_group:
@@ -498,6 +563,8 @@ exp_group:
     setp.ltu p1, r14, r12
     @p1 br.simt exp_group, normalize_probs
 normalize_probs:
+    @p3 st.s 0(r21), r20
+    ld.s r20, 0(r21)
     ld.g r24, 52(r31)
     setp.eq p1, r24, r0
     @p1 br.simt weighted, attn_next

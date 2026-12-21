@@ -876,6 +876,45 @@ async def test_mdu_per_lane_tags(dut):
 
 
 @cocotb.test()
+async def test_predicated_issue_mask(dut):
+    """Empty, one-lane and inverted predicates must affect issue as well as writeback."""
+    fresh(dut)
+    for op, init, active in (("fadd", "lui r3, 0x3f800", 0x43800000),
+                             ("mul", "addi r3, r0, 1", 256)):
+        cycles = []
+        for pred, selected in (("@p2", set()), ("@p1", {3}),
+                               ("@!p1", set(range(8)) - {3}), ("@!p2", set(range(8)))):
+            dut.rst.value = 1
+            await tick(dut, 3)
+            dut.rst.value = 0
+            g = GMem()
+            src = f"""
+                tmov r1, tid
+                addi r2, r0, 3
+                setp.eq p1, r1, r2
+                setp.ne p2, r0, r0
+                {init}
+                addi r4, r0, 2
+            """
+            rhs = "r3" if op == "fadd" else "r4"
+            src += f"    {pred} {op} r3, r3, {rhs}\n" * 8
+            src += """
+                lui r5, 0x10000
+                slli r1, r1, 2
+                add r5, r5, r1
+                st.g 0(r5), r3
+                exit
+            """
+            assert (await run_kernel(dut, src, gmem=g))[:2] == (1, 0)
+            cycles.append(LAST_CYCLES)
+            for lane in range(LANES):
+                initial = 0x3f800000 if op == "fadd" else 1
+                assert g.peek(0x10000000+4*lane) == (active if lane in selected else initial)
+        dut._log.info("%s cycles with 0/1/7/8 enabled lanes: %s", op, cycles)
+        assert cycles[0] < cycles[1] < cycles[2] <= cycles[3]
+
+
+@cocotb.test()
 async def test_fp_issue_cycle_budget(dut):
     """P0-1 性能守卫: FP 指令的边际拍数 < 50。
 

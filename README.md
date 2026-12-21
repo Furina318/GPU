@@ -4,7 +4,7 @@
 
 **从这里开始读**:想写内核 → [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D/3D 图形 → [图形引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
 
-[TinyGPT 计划](PLAN.md)的完整前向已接通。输入 ID 后，[SM](sw/ai/sm/README.md) 计算嵌入、归一化、量化、注意力与 GELU，维护显存中的 KV。[矩阵引擎](hw/rtl/tensor/README.md)复用 64 个乘法器执行 GEMM 和单行 GEMV。注意力预填充按头和行分到两个 SM，解码按头分工。LayerNorm 和激活量化按行并行，投影还原与 GELU 按列分组。主机加载模型、分词、提交命令并从 logits 采样。3 组训练权重请求已通过 [C 级全系统 RTL 验收](docs/TINYGPT.md#18-多-warp-前向算子)，共 48 个新 token 与量化参考一致。在双 SM 注意力的基础上，并行其余四个算子将每组 16+16 请求从 26,699,605 拍降到 15,598,976 拍。
+[TinyGPT 计划](PLAN.md)的完整前向已接通。输入 ID 后，[SM](sw/ai/sm/README.md) 计算嵌入、归一化、量化、注意力与 GELU，维护显存中的 KV。[矩阵引擎](hw/rtl/tensor/README.md)复用 64 个乘法器执行 GEMM 和单行 GEMV。注意力预填充按头和行分到两个 SM，解码按头分工。LayerNorm 和激活量化按行并行，投影还原与 GELU 按列分组。主机加载模型、分词、提交命令并从 logits 采样。3 组训练权重请求已通过 [C 级全系统 RTL 验收](docs/TINYGPT.md#110-流式输出和访存优化)，共 48 个新 token 与量化参考一致。在双 SM 并行的基础上，重叠 GEMV 装载与计算、减少 SM 重复访存并按谓词发射运算，将 16+16 请求从 15,598,976 拍降至平均约 14,217,475 拍。
 
 ```bash
 # 无需训练，使用固定测试权重
@@ -14,6 +14,8 @@ make -C sw/ai check-sm-rtl-debug
 # 已完成 TinyStories 导出后，从仓库根目录输入英文前缀
 python3 sw/ai/infer.py --prompt 'Once upon a time, a little rabbit' --tokens 16 --verify
 ```
+
+只显示续写文本可用 `make -s -C sw/ai story RUN=build/run128 BACKEND=rtl STREAM=1 TOKENS=8`。也可以在 `infer.py` 后加 `--backend rtl --stream`。首个新 token 要等待预填充完成。用法见[流式输出](sw/ai/README.md#rtl-安静流式输出)。
 
 交互使用 `make -C sw/ai infer`，尝试温度采样和限制重复用 `make -C sw/ai story`。扩训后用 `make -C sw/ai story RUN=build/run128`。默认使用指令模拟器。加 `--backend rtl` 运行耗时更长的逐周期仿真。交互输入、文本文件和模型准备见[推理与训练说明](sw/ai/README.md)。
 
@@ -74,8 +76,8 @@ make sg                   # sw/sg/*.sg → build/sg/*.bin
 
 # 4) RTL 单元/子系统测试(cocotb + Verilator)
 cd ../../tb && make setup       # 一次性:安装固定版本 Verilator 到 tb/.tools
-make test                 # 默认: 14 个关键 DUT / 182 个用例(快速回归)
-make test-all             # 全部 34 个 DUT 配置 / 294 个用例(含叶子模块)
+make test                 # 默认: 14 个关键 DUT / 183 个用例(快速回归)
+make test-all             # 全部 34 个 DUT 配置 / 295 个用例(含叶子模块)
 make diff-2d              # 用 C++ 和 Python 逐像素检查 32/64 位 DRAW 输出
 make dut DUT=cp           # 单个 DUT;可加 TEST=<正则> 过滤用例
 
@@ -120,7 +122,7 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 | `sim/simulator/` | C++ 全系统模拟器:参考模型(`src/`、`shader/`、`2D-engine/`、`3D-engine/`)、内核校验、demo、调试器 |
 | `sim/run-sim/` | RTL 全系统仿真:Verilator 测试台把 CP + 2×SM + GEMM + 2D 引擎 + 内存子系统连起来跑 `sw/kernels/*.S` |
 | `sw/` | 汇编器 `assembly.py`、sg 语言编译器 `compiler.py`、内核 `kernels/*.S`、[TinyGPT 训练和推理](sw/ai/README.md)、demo `demo/`、语言手册 `grammer.md` |
-| `tb/` | cocotb 测试平台:34 个 DUT 配置、294 个用例;默认 `make test` 跑 14 个关键 DUT,`make test-all` 跑全部;`README.md` 是测试指南 |
+| `tb/` | cocotb 测试平台:34 个 DUT 配置、295 个用例;默认 `make test` 跑 14 个关键 DUT,`make test-all` 跑全部;`README.md` 是测试指南 |
 
 ## 4. 文档地图
 

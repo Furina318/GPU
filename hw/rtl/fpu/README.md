@@ -40,6 +40,7 @@ fpu #(ID_WIDTH=5) (
 ## 与 ISA 的边界
 
 - [指令集](../../../docs/ISA.md#52-fp32-算术r-型funct3001funct4-选择) 提供 `fadd/fsub/fmul/fmin/fmax`、四种融合乘加、`f2i/i2f` 与 `fdiv/fsqrt`。浮点比较通过 `setp` 写谓词。内部 `FCLASS`、`FSGNJ*` 和无符号转换单元不对应当前独立的 shader 助记符。
+- [SM 执行单元](../core/core.sv)将活跃掩码与指令谓词相交，用结果选择 FPU 和 MDU 的第一个 lane、后续发射与待完成集合。空掩码不发请求，仍正常完成写回阶段。无谓词字段的指令只看活跃掩码。
 - 普通浮点运算采用最近偶数舍入，`f2i` 向零截断并饱和。单元测试可覆盖多种舍入模式，shader 无 `fcsr` 写指令。除法和开方逐 lane 串行执行。
 - [TinyGPT 数值约定](../../../docs/TINYGPT.md#4-投影和数值约定) 需要最近偶数舍入的 INT8 量化。不能直接把 `f2i` 用作 round-even。LayerNorm 可用 `fsqrt` 和 `fdiv`，exp 与 tanh 需要另行实现并对拍。
 

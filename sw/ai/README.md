@@ -19,6 +19,18 @@ python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify
 - 每个请求新建 `build/inference/<后端>-<随机后缀>/`，也可用 `--output DIR` 更换父目录。这里保留原文、ID 和生成文本的 `result.json`、日志、指向模型的符号链接及[设备记录](sm/README.md)。要保留可重放结果，请同时保留导出目录。
 - `--verify` 额外保存每笔 INT32、各层输出和 KV，在生成后逐位对照同算法标量参考，另报相同前缀下原生数学库的 logits 误差与 ID 差异。正常推理不读回中间张量。
 
+### RTL 安静流式输出
+
+```bash
+make -s -C sw/ai story RUN=build/run128 BACKEND=rtl STREAM=1 TOKENS=8
+python3 sw/ai/infer.py --backend rtl --model sw/ai/build/run128/prompt0 \
+    --prompt 'Once upon a time' --tokens 8 --stream --verify
+```
+
+第一条读取交互提示词并采样，第二条贪心生成。两者都等 RTL 仿真完成预填充再显示第一个新 token。每步完成后立即解码新 ID，逐字符刷新终端。一个 BPE token 可以包含多个字符，跨 token 的 UTF-8 字符会等到字节齐全再显示。逐周期仿真时两个 token 之间可能间隔几十秒。字符默认间隔 25 毫秒，设置 `CHAR_DELAY_MS=0` 或 `--char-delay-ms 0` 即时显示。
+
+`-s` 关闭 Make 自己的输出，`STREAM=1` 启用 `--stream`。通过命令行或管道输入时，成功的标准输出只含完整文本和末尾换行，交互终端另显示输入提示。构建信息、执行日志和可选的校验报告分别保存在运行目录的 `build.log`、`run.log` 和 `verify.log`。RTL 仍生成 `perf.log`，最终结果仍写入 `result.json`。失败时查看标准错误和退出状态。流式输出在最终校验之前显示。用 `--fixture` 时输出空格分隔的生成 ID。将 `BACKEND` 设为 `sim` 可用指令模拟器快速预览。`infer` 和 `story` 均支持这些 Make 参数，省略 `STREAM` 保持原有显示方式。
+
 ### 贪心和采样
 
 `make -C sw/ai infer` 保留贪心解码。小模型有时会连续选择相同的片段。交互式续写可以试 `make -C sw/ai story`。它使用下列参数，换一个 `--seed` 可试另一条路径。
@@ -129,6 +141,16 @@ make -C sw/ai story RUN=build/run128
 - **前文匹配**　每篇各用自身和排序中上一篇的 32 个 token 作前缀，第一篇配最后一篇。两次都逐个输入真实下文。跳过交界处 8 个 token，比较接下来 40 个 token 的平均负对数似然。正确前缀损失更低计一次胜出。正的平均差值表示前文降低了预测损失。
 - **自由续写**　分别贪心生成和按 `story` 的固定参数采样 48 个 token。只统计首个 EOS 前的续写，取小写英文单词，保留词内直撇号。统计出现重复连续四词的篇数，以及所有四词窗口中超出首次出现的比例。四个单词可能跨越更多 BPE token。另统计至少出现一次句末标点的篇数，仅反映有无句界。
 - **人工复核**　查看 `build/run128/stories/pairs.jsonl` 中相同前缀的两份续写，检查人物、指代和事件因果。汇总在同目录的 `summary.json`。前文匹配和低重复率都无法单独证明逻辑连贯。
+
+### 角色与目标物对照
+
+```bash
+make -C sw/ai check-continuity
+```
+
+[对照脚本](evaluate_continuity.py)使用原版和扩训版导出权重、同一 BPE 与离线 W8A8 参考。在 8 个受控英文场景中各替换两个角色名和两件目标物，组合成 32 个等位置的提示词。每次只替换一处，接相同的提示短语，比较同一个正确名字或物品在两种前文下的整词负对数似然。另用种子 7、42、2026 分别从每个原提示词自由续写 48 个 token，参数同 `story`。统计 EOS 前的续写是否再次提到名字、物品以及两者。按小写完整英文单词精确匹配，保留词内直撇号。代词、所有格和同义词可能漏计。复现原词也不代表事件的因果关系正确。
+
+结果在 `build/run128/continuity/summary.json` 和 `pairs.jsonl`。可用 `BASE_RUN`、`RUN` 和 `DATA` 切换导出目录与语料。用另一词表时需先确认场景内的提示词长度和位置一致。
 
 ## RTL 联合生成
 

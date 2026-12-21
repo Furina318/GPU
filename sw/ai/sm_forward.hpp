@@ -300,6 +300,7 @@ inline void generate(const fs::path& dir, gpu::driver::CpPort& port,
         logits.write(reinterpret_cast<const char*>(values.data()),values.size()*sizeof(float));
         std::printf("Step %d id=%d GEMM=%u SM=%u cycles=%llu\n",i,id,forward.projections,
                     forward.launches,(unsigned long long)(ticks-start));
+        std::fflush(stdout);  // A pipe to the text frontend can be block-buffered.
     }
     if (record) forward.dump_cache(cache);
 }

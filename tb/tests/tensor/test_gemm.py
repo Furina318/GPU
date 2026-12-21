@@ -21,15 +21,18 @@ async def test_layout_stride_and_stalls(dut):
     dut.rst.value = 0
     # Row zero crosses a 4 KiB boundary for long K. Odd strides exercise
     # all lane offsets and both layout variants, across tile boundaries.
-    a, b, c = 0xff0, 0x3ff0, 0xa000
+    a, c = 0xff0, 0xa000
     cases = [(3, 5, 7, f, 2) for f in range(4)] + [
         (9, 11, 13, 0, 2), (11, 9, 17, 3, 2), (8, 16, 32, 2, 0),
         (1, 11, 24, 3, 0), (1, 8, 128, 2, 0), (1, 9, 520, 3, 0),
         (1, 8, 128, 2, 1), (1, 9, 17, 3, 1), (1, 7, 32, 3, 4),
         (1, 8, 8, 2, 0), (1, 8, 32, 0, 0), (8, 8, 124, 2, 0),
+        (1, 16, 128, 3, 0), (1, 17, 512, 2, 0), (1, 8, 24, 2, 4),
         (2, 3, 513, 1, 2), (2, 9, 517, 3, 3), (1, 1, 4096, 2, 0),
     ]
     for m, n, k, flags, padding in cases:
+        # Split the first pair of beats of the streamed eighth row at 4 KiB.
+        b = 0x4000 - 7*k - 4 if (m, n, k) == (1, 16, 128) else 0x3ff0
         transpose = bool(flags & 2)
         lda, ldb, ldc = k+padding, (k if transpose else n)+padding, n+1
         memory = bytearray([0xa5]*0xb000)
@@ -154,3 +157,34 @@ async def test_layout_stride_and_stalls(dut):
         dut.m_rlast.value = beat == 3
         await FallingEdge(dut.clk)
     assert int(dut.status.value) == 4 and int(dut.error.value) == 2
+
+    # Fail after the first vector has issued directly from the B burst.
+    # Drain the outstanding response without exposing partial sums to C.
+    dut.m_rvalid.value = 0
+    dut.cmd_valid.value = 1
+    await FallingEdge(dut.clk)
+    dut.cmd_valid.value = 0
+    for index, word in enumerate([0x1000, 0x2000, c, 0x80001, 16, 0, 0, 0x200] + [0]*6):
+        dut.cmd_wvalid.value = 1
+        dut.cmd_wdata.value = word
+        dut.cmd_wlast.value = index == 13
+        await FallingEdge(dut.clk)
+    dut.cmd_wvalid.value = dut.cmd_wlast.value = 0
+    for address, length in ((0x1000, 4), (0x2000, 32)):
+        for _ in range(12):
+            if dut.m_arvalid.value:
+                break
+            await FallingEdge(dut.clk)
+        assert dut.m_arvalid.value and int(dut.m_araddr.value) == address
+        assert int(dut.m_arlen.value) == length-1
+        await FallingEdge(dut.clk)
+        for beat in range(length):
+            assert int(dut.status.value) == 1 and dut.m_rready.value
+            assert not dut.m_awvalid.value and not dut.m_wvalid.value
+            dut.m_rvalid.value = 1
+            dut.m_rresp.value = 2 if beat == 30 else 0
+            dut.m_rlast.value = beat == length-1
+            await FallingEdge(dut.clk)
+        dut.m_rvalid.value = 0
+    assert int(dut.status.value) == 4 and int(dut.error.value) == 2
+    assert not dut.m_awvalid.value and not dut.m_wvalid.value

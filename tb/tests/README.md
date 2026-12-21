@@ -1,6 +1,6 @@
 # 测试目录
 
-以 [DUT 注册表](../harness/duts.py) 的 `essential` 为准。`make -C tb list` 显示所有配置，`make -C tb test` 选择默认集，`make -C tb test-all` 覆盖全部配置。默认集有 14 个 DUT、182 项测试，全量有 34 个 DUT、294 项测试。
+以 [DUT 注册表](../harness/duts.py) 的 `essential` 为准。`make -C tb list` 显示所有配置，`make -C tb test` 选择默认集，`make -C tb test-all` 覆盖全部配置。默认集有 14 个 DUT、183 项测试，全量有 34 个 DUT、295 项测试。
 
 | 目录 | 默认 DUT | 全量额外覆盖 |
 |---|---|---|
@@ -26,7 +26,7 @@ make -C tb dut DUT=soc_2d TEST=test_2d_error_clear_isolation
 
 ## TinyGPT 软件回归
 
-`make -C sw/ai bench-attention` 在 RTL 上对照五种注意力调度。`make -C sw/ai bench-ops` 固定双 SM 注意力，对照其余四个入口的四种调度，核对并行 LayerNorm 新增的行宽转换次数。加 `PRESET=v1` 验证 8 个 warp 的奇数行分工。`make -C sw/ai test-sm` 运行[完整前向测试](transformer/test_sm.py)，用增量解码和一次预填充对比完整 KV 与末行 logits，检查概率复用、多 warp、双 SM、按行和按列的 warp 数、固定种子采样、离线续写和逐项负对数似然、零行、ID 边界、超长请求及损坏轨迹。`make -C sw/ai check-sm-rtl-debug` 将同一镜像放到完整 SoC 上运行。用 `make -C sim/run-sim bench-gemv` [对照三组阵列参数](tensor/compare_gemv.py)。
+`make -C sw/ai test-prompt RUN=build/run128` 检查静默流式输出、跨 token 的 UTF-8 和校验日志。`make -C sw/ai bench-attention` 在 RTL 上对照五种注意力调度。`make -C sw/ai bench-ops` 固定双 SM 注意力，对照其余四个入口的四种调度，核对并行 LayerNorm 新增的行宽转换次数。加 `PRESET=v1` 验证 8 个 warp 的奇数行分工。`make -C sw/ai test-sm` 运行[完整前向测试](transformer/test_sm.py)，用增量解码和一次预填充对比完整 KV 与末行 logits，检查概率复用、多 warp、双 SM、按行和按列的 warp 数、固定种子采样、离线续写和逐项负对数似然、零行、ID 边界、超长请求及损坏轨迹。`make -C sw/ai check-sm-rtl-debug` 将同一镜像放到完整 SoC 上运行。用 `make -C sim/run-sim bench-gemv` [对照四组阵列参数](tensor/compare_gemv.py)。
 
 `make -C sim/simulator test-tinygpt` 运行 [C++ 逐层和命令环差分](transformer/test_tinygpt.cpp)与[独立 Python 复算](transformer/check_reference.py)。这两项使用固定测试权重，不计入 34 个 RTL DUT。数据格式见 [TinyGPT 软件参考](../../sw/ai/README.md)。
 
@@ -34,4 +34,4 @@ make -C tb dut DUT=soc_2d TEST=test_2d_error_clear_isolation
 
 按主要验证对象放置。核心回归覆盖从 4 个 warp 缩减到 1 个 warp 的连续启动。图形改动补跑 `make -C tb diff-2d`。性能断言优先检查增量或上界，复现实验用的绝对周期与配置一并保存。
 
-保留 [CP 命令分派](cp/test_cp.py) 和 [关闭 GEMM 的 SoC](gfx2d/test_soc_2d.py) 两条路径。[独立 GEMM](tensor/test_gemm.py) 验证随机反压、两种 B 布局、非整块、K 分段、跨 4 KiB、跨距和累加。[集成配置](tensor/test_soc_gemm.py) 检查写回、清错、复位、连续 65 次提交回卷和 SM 可见性。`make -C sim/run-sim bench-gemm` 另测 45 组形状。`make -C sw/ai check-rtl-debug` 以固定权重测试 SoC 联合生成。新增 DUT 的注册方法见 [测试指南](../README.md#adding-a-dut)。
+保留 [CP 命令分派](cp/test_cp.py) 和 [关闭 GEMM 的 SoC](gfx2d/test_soc_2d.py) 两条路径。[独立 GEMM](tensor/test_gemm.py) 验证第八列在两个数据拍之间跨页、发射后读错误、随机反压、两种 B 布局、非整块、K 分段、跨 4 KiB、跨距和累加。[集成配置](tensor/test_soc_gemm.py) 检查写回、清错、复位、连续 65 次提交回卷和 SM 可见性。`make -C sim/run-sim bench-gemm` 另测 45 组形状。`make -C sw/ai check-rtl-debug` 以固定权重测试 SoC 联合生成。新增 DUT 的注册方法见 [测试指南](../README.md#adding-a-dut)。

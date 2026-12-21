@@ -12,6 +12,11 @@ CASE ?= prompt0
 SIM := ../../sim/simulator
 RTL := ../../sim/run-sim
 MODEL ?= $(RUN)/$(CASE)
+BACKEND ?= sim
+STREAM ?= 0
+CHAR_DELAY_MS ?= 25
+INFER_FLAGS = --model "$(MODEL)" --backend "$(BACKEND)" $(if $(TOKENS),--tokens "$(TOKENS)") \
+              $(if $(filter 1,$(STREAM)),--stream --char-delay-ms "$(CHAR_DELAY_MS)")
 RTL_BUILD := build/ai
 RTL_BIN := $(RTL)/$(RTL_BUILD)/run_sim
 export CCACHE_DIR ?= $(abspath build/ccache)
@@ -20,6 +25,7 @@ export CCACHE_TEMPDIR ?= $(abspath build/ccache-tmp)
 .PHONY: help setup setup-infer fetch prepare train export check-qkv check-rtl check-rtl-debug
 help:
 	@echo 'Use setup-infer for dependencies, infer for greedy text, story for sampling, sim or rtl to build.'
+	@echo 'Stream text without build or device logs with make -s story BACKEND=rtl STREAM=1 TOKENS=8'
 	@echo 'Use test-sm or check-sm-rtl-debug without trained weights. See README.md.'
 
 $(PY):
@@ -83,16 +89,20 @@ rtl-model:
 	$(MAKE) -C $(RTL) all BUILD=$(RTL_BUILD) TRACE=off THREADS=2 OPT_FAST=-O3
 
 infer:
-	$(PYTHON) infer.py --model "$(MODEL)"
+	@$(PYTHON) infer.py $(INFER_FLAGS)
 
+story: TOKENS = 48
 story:
-	$(PYTHON) infer.py --model "$(MODEL)" --tokens 48 --temperature 0.55 --top-p 0.9 --no-repeat-ngram 4
+	@$(PYTHON) infer.py $(INFER_FLAGS) --temperature 0.55 --top-p 0.9 --no-repeat-ngram 4
 
-.PHONY: compare-stories
-compare-stories: RUN = build/run128
-compare-stories: DATA = build/data128
+.PHONY: compare-stories check-continuity
+compare-stories check-continuity: RUN = build/run128
+compare-stories check-continuity: DATA = build/data128
 compare-stories: sim
 	$(PY) evaluate_stories.py "$(DATA)" "$(BASE_RUN)" "$(RUN)"
+
+check-continuity: sim
+	$(PY) evaluate_continuity.py "$(DATA)" "$(BASE_RUN)" "$(RUN)"
 
 check-sm-debug: sim
 	$(MAKE) -C $(SIM) test-tinygpt

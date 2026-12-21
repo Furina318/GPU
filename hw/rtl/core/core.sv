@@ -529,7 +529,9 @@ module core import core_pkg::*; #(
                 .warp_active    (warp_run[W]),
                 .warp_id        (3'(W) + warp_base),
                 .dec            (dec_lat),
-                .eff_mask       (mask_lat),
+                // FPU/MDU issue and completion must visit exactly the lanes
+                // eligible for writeback. An empty predicate issues no tags.
+                .eff_mask       (wb_eff_mask),
                 .rs1_data       (rs1_d),
                 .rs2_data       (rs2_d),
                 .rs3_data       (rs3_d),

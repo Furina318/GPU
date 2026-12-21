@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -55,7 +56,7 @@ def request(args):
         elif args.prompt is not None:
             prompt = args.prompt
         else:
-            prompt = input("提示词 > ")
+            prompt = input("提示词 > " if not args.stream or sys.stdin.isatty() else "")
         if not prompt.strip():
             raise ValueError("提示词不能为空")
         ids = tokenizer.encode(prompt, add_special_tokens=False).ids
@@ -66,7 +67,54 @@ def request(args):
     return model, preset, ids, steps, tokenizer, prompt
 
 
+def run_logged(command, path, quiet):
+    if not quiet:
+        subprocess.run(command, check=True)
+        return
+    with path.open("w") as log:
+        if subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode:
+            raise ValueError(f"{command[0]} 执行失败，详见 {path}")
+
+
+def stream_tokens(lines, log, tokenizer, prompt_ids, steps, delay_ms):
+    # ByteLevel tokens can end halfway through UTF-8. Decode the bounded
+    # prefix together and hold back ambiguous trailing replacement characters.
+    def decode(ids):
+        if tokenizer is None:
+            return " ".join(map(str, ids))
+        return tokenizer.decode(prompt_ids + ids, skip_special_tokens=False)
+
+    generated = []
+    shown = decode(generated)
+    prefix_size = len(shown)
+    print(shown, end="", flush=True)
+    for line in lines:
+        log.write(line)
+        log.flush()
+        match = re.match(r"^Step (\d+) id=(\d+) ", line)
+        if not match:
+            continue
+        step, token = map(int, match.groups())
+        if step != len(generated) or step >= steps or token >= 1024:
+            raise ValueError("设备输出的步骤或 token ID 无效")
+        generated.append(token)
+        text = decode(generated)
+        if len(generated) < steps:
+            text = text[:prefix_size] + text[prefix_size:].rstrip("\ufffd")
+        if not text.startswith(shown):
+            raise ValueError("流式解码前缀发生变化")
+        for ch in text[len(shown):]:
+            print(ch, end="", flush=True)
+            if delay_ms:
+                time.sleep(delay_ms / 1000)
+        shown = text
+    print(flush=True)
+    return generated
+
+
 def run(args):
+    if not math.isfinite(args.char_delay_ms) or args.char_delay_ms < 0:
+        raise ValueError("char-delay-ms 应为有限非负数")
     if not math.isfinite(args.temperature) or args.temperature < 0:
         raise ValueError("temperature 应为有限非负数")
     if not 0 < args.top_p <= 1 or (args.temperature == 0 and args.top_p != 1):
@@ -74,11 +122,13 @@ def run(args):
     if not 0 <= args.seed < 2**32 or not 0 <= args.no_repeat_ngram <= 128:
         raise ValueError("seed 应为 32 位无符号数，no-repeat-ngram 范围为 0 到 128")
     model, preset, ids, steps, tokenizer, prompt = request(args)
-    if not args.no_build:
-        subprocess.run(["make", "-s", "--no-print-directory", "-C", HERE, args.backend], check=True)
     args.output.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=args.backend+"-", dir=args.output)).resolve()
-    print(f"本次目录 {directory}", flush=True)
+    if not args.no_build:
+        run_logged(["make", "-s", "--no-print-directory", "-C", HERE, args.backend],
+                   directory/"build.log", args.stream)
+    if not args.stream:
+        print(f"本次目录 {directory}", flush=True)
     (directory/"weights.f32").symlink_to(model/"weights.f32")
     shutil.copyfile(BUILD/"sm.bin", directory/"sm.bin")
     request_words = [preset, steps, "@"+args.attention, "+"+args.ops, *ids]
@@ -96,7 +146,17 @@ def run(args):
             command.append("--no-check")
     start = time.monotonic()
     with (directory/"run.log").open("w") as log:
-        if args.backend == "rtl":
+        if args.stream:
+            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True) as proc:
+                try:
+                    streamed = stream_tokens(proc.stdout, log, tokenizer, ids, steps, args.char_delay_ms)
+                except BaseException:
+                    proc.terminate()
+                    raise
+                if proc.wait():
+                    raise ValueError(f"{args.backend} 推理失败，详见 {directory/'run.log'}")
+        elif args.backend == "rtl":
             print("正在逐周期仿真，首个 token 需要等待完整预填充。", flush=True)
             with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
                 for line in proc.stdout:
@@ -111,11 +171,14 @@ def run(args):
     elapsed = time.monotonic()-start
     timing = profile(directory) if args.backend == "rtl" else None
     if args.verify:
-        subprocess.run([SIM, "check", directory], check=True)
+        run_logged([SIM, "check", directory], directory/"verify.log", args.stream)
     result = [int(v) for v in (directory/"device/ids.txt").read_text().split()]
     if len(result) != steps:
         raise ValueError("生成 ID 数量不符")
+    if args.stream and streamed != result:
+        raise ValueError(f"流式输出与设备 ID 不符，详见 {directory/'run.log'}")
     data = dict(backend=args.backend, attention=args.attention, ops=args.ops, sampling=sampling,
+                stream=args.stream, char_delay_ms=args.char_delay_ms if args.stream else 0,
                 model=str(model), prompt=prompt, input_ids=ids,
                 generated_ids=result, elapsed_seconds=elapsed, verified=args.verify)
     if timing:
@@ -123,8 +186,9 @@ def run(args):
     if tokenizer:
         data["continuation"] = tokenizer.decode(result, skip_special_tokens=False)
         data["text"] = tokenizer.decode(ids+result, skip_special_tokens=False)
-        print(data["text"])
-    else:
+        if not args.stream:
+            print(data["text"])
+    elif not args.stream:
         print("生成 ID", *result)
     (directory/"result.json").write_text(json.dumps(data, ensure_ascii=False, indent=2)+"\n")
 
@@ -149,6 +213,9 @@ def main():
     parser.add_argument("--backend", choices=("sim", "rtl"), default="sim",
                         help="sim 执行 SM 指令模拟器，rtl 执行逐周期 SoC 仿真")
     parser.add_argument("--verify", action="store_true", help="保存整数和中间状态，生成后与独立主机参考逐项核对")
+    parser.add_argument("--stream", action="store_true", help="逐步显示生成文本，日志保留在运行目录。固定样例显示 ID")
+    parser.add_argument("--char-delay-ms", type=float, default=25,
+                        help="流式显示时每个字符的间隔毫秒数，0 为立即显示，默认 25")
     parser.add_argument("--output", type=Path, default=BUILD/"inference", help="请求子目录的父目录")
     parser.add_argument("--no-build", action="store_true", help="使用已编译的镜像和后端")
     try:

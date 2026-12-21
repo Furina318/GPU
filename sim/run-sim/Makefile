@@ -175,19 +175,22 @@ bench: $(BIN) images
 .PHONY: bench-gemm bench-gemv
 # Same 64 multipliers and input capacity. Isolate DMA merging and GEMV.
 bench-gemm: $(BUILD)/gemm-sweep.csv
-bench-gemv: bench-gemm $(BUILD)/gemm-fixed.csv $(BUILD)/gemm-merged.csv
+bench-gemv: bench-gemm $(BUILD)/gemm-fixed.csv $(BUILD)/gemm-merged.csv $(BUILD)/gemm-vector.csv
 	python3 $(ROOT)/tb/tests/tensor/compare_gemv.py $(BUILD)
 
 $(BUILD)/gemm-fixed.csv: VECTOR=0
 $(BUILD)/gemm-fixed.csv: MERGE=0
 $(BUILD)/gemm-merged.csv: VECTOR=0
 $(BUILD)/gemm-merged.csv: MERGE=1
+$(BUILD)/gemm-vector.csv: VECTOR=1
+$(BUILD)/gemm-vector.csv: MERGE=1
 $(BUILD)/gemm-sweep.csv: VECTOR=1
 $(BUILD)/gemm-sweep.csv: MERGE=1
+$(BUILD)/gemm-sweep.csv: OVERLAP=1
 $(BUILD)/gemm-%.csv: $(ROOT)/hw/rtl/tensor/gemm_engine.sv $(ROOT)/tb/tests/tensor/bench_gemm.cpp perf.vlt Makefile
 	@mkdir -p $(BUILD)
 	$(VERILATOR) --cc --exe --build --top-module gemm_engine --Mdir $(BUILD)/gemm_$* \
-	    --build-jobs 2 -Wall -GENABLE_GEMV=$(VECTOR) -GMERGE_READS=$(MERGE) \
+	    --build-jobs 2 -Wall -GENABLE_GEMV=$(VECTOR) -GMERGE_READS=$(MERGE) -GOVERLAP_GEMV=$(or $(OVERLAP),0) \
 	    -CFLAGS "-O3 -std=c++17 -DVECTOR_MODE=$(VECTOR)" perf.vlt $(filter %.sv %.cpp,$^)
 	$(BUILD)/gemm_$*/Vgemm_engine >$@.tmp
 	mv $@.tmp $@

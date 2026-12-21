@@ -2,7 +2,8 @@
 // 每个 A/B bank 存一条最多 512 B 的向量。K 分段不改变 INT32 累加顺序。
 module gemm_engine #(
     parameter bit ENABLE_GEMV = 1,
-    parameter bit MERGE_READS = 1
+    parameter bit MERGE_READS = 1,
+    parameter bit OVERLAP_GEMV = 1
 ) (
     input  wire clk, rst,
     input  wire cmd_valid,
@@ -77,6 +78,12 @@ module gemm_engine #(
     wire [7:0] burst = bounded > 128 ? 8'd128 : bounded[7:0];
     wire [31:0] next_src = src + {16'b0, load_b ? ldb : lda};
     wire rd_fire = state == R && m_rvalid;
+    // The eighth transposed row completes each 8-column GEMV vector.
+    // Pair accepted beats, even across a burst or page split. The other
+    // seven banks and A are already resident. Short tiles use ISSUE.
+    wire stream_b = OVERLAP_GEMV && gemv && load_b && line_idx == 7;
+    wire stream_issue = rd_fire && stream_b && word_pos[0];
+    wire issue = state == ISSUE || stream_issue;
 
     // 默认 B[K,N] 的每一行取最多 8 字节，去掉起始偏移后分发至 8 个 bank。
     logic [95:0] packed_row;
@@ -84,6 +91,8 @@ module gemm_engine #(
     always_ff @(posedge clk) begin
         if (rd_fire && pack_normal)
             packed_row[{word_pos[1:0], 5'b0} +: 32] <= m_rdata;
+        else if (rd_fire && stream_b && !word_pos[0])
+            packed_row[31:0] <= m_rdata;
     end
 
     // 同步读，每个 bank 容量仍为 512 B。相邻两字共用同一读地址。
@@ -109,9 +118,12 @@ module gemm_engine #(
                 b_mem[line_idx[8:3]][{line_idx[2:0], 3'b0} +: 8] <= normal_row[i*8 +: 8];
                 b_offset <= 0;
             end
-            if (state == ISSUE) begin
+            if (issue) begin
                 a_word <= a_mem[ai[8:3]];
-                b_word <= b_mem[bi[8:3]];
+                // Bypass the bank being written. No read-during-write
+                // semantics are required of the inferred memory.
+                if (i == 7 && stream_issue) b_word <= {m_rdata, packed_row[31:0]};
+                else b_word <= b_mem[bi[8:3]];
                 a_sel <= ai[2:0];
                 b_sel <= bi[2:0];
             end
@@ -126,7 +138,7 @@ module gemm_engine #(
 
     logic mac_valid;
     logic [31:0] sums [0:63];
-    always_ff @(posedge clk) mac_valid <= !rst && state == ISSUE;
+    always_ff @(posedge clk) mac_valid <= !rst && issue;
     for (genvar j = 0; j < 8; j++) begin : pe_col
         wire signed [15:0] prod [0:7];
         wire signed [16:0] pairs [0:3];
@@ -245,6 +257,7 @@ module gemm_engine #(
                 end
                 R: if (m_rvalid) begin
                     rd_addr <= rd_addr + 4;
+                    if (stream_issue) k_issue <= issue_next[8:0];
                     if (merge && {1'b0, word_pos} + 8'd1 == line_words) begin
                         word_pos <= 0;
                         if (words_left != 1) line_idx <= line_idx + 1'b1;
@@ -269,7 +282,7 @@ module gemm_engine #(
                             line_idx <= 0;
                             src <= b_seg;
                             state <= LINE;
-                        end else state <= ISSUE;
+                        end else state <= stream_b ? DRAIN : ISSUE;
                     end
                 end
                 PACK_B: begin

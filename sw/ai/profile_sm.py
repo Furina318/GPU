@@ -8,6 +8,7 @@ import re
 
 
 ATTENTION_MODES = ("serial", "reuse", "multi", "heads", "dual")
+OP_MODES = ("single", "gelu", "multi", "dual")
 
 
 def attention_plan(mode, heads, rows, slots=4):
@@ -22,18 +23,27 @@ def attention_plan(mode, heads, rows, slots=4):
     raise ValueError(f"invalid attention mode {mode}")
 
 
-def step_plan(layers, heads, rows, mode, slots):
+def step_plan(layers, heads, rows, mode, slots, ops="single"):
+    width = {1: 32, 4: 128}[layers]
+    limit = {"single": 1, "gelu": 1, "multi": slots, "dual": slots*2}[ops]
+    row_warps = min(rows, limit)
+    channels = {"qkv": 3*width, "out": width, "up": 4*width, "down": width}
+
+    def groups(n, cap):
+        return max(w for w in range(1, cap+1) if n % (8*w) == 0)
+
     plan = [("embed", 1)]
     for layer in range(layers):
         for name in ("qkv", "out", "up", "down"):
             if name in ("qkv", "up"):
-                plan.append(("norm", 1))
-            plan.extend([("quant", 1), (f"blocks.{layer}.{name}", 0), ("post", 1)])
+                plan.append(("norm", row_warps))
+            plan.extend([("quant", row_warps), (f"blocks.{layer}.{name}", 0),
+                         ("post", groups(channels[name], limit))])
             if name == "qkv":
                 plan.extend(attention_plan(mode, heads, rows, slots))
             if name == "up":
-                plan.append(("gelu", 1))
-    plan.extend([("norm", 1), ("quant", 1), ("embedding", 0), ("post", 1)])
+                plan.append(("gelu", groups(rows*4*width, 2*slots if ops == "gelu" else limit)))
+    plan.extend([("norm", 1), ("quant", 1), ("embedding", 0), ("post", groups(1024, limit))])
     return plan
 
 
@@ -41,6 +51,9 @@ def profile(directory):
     preset, steps, *prompt = (directory / "sm-request.txt").read_text().split()
     legacy = not prompt[0].startswith("@")
     mode = "serial" if legacy else prompt.pop(0)[1:]
+    op_mode = prompt.pop(0)[1:] if prompt[0].startswith("+") else "single"
+    if op_mode not in OP_MODES:
+        raise ValueError("invalid operator mode")
     layers, heads = {"v1": (4, 4), "debug": (1, 2)}[preset]
     perf = (directory / "perf.log").read_text().split("=== RTL PERF")[-1]
     if "| tinygpt-sm |" not in perf or "| exit=0 " not in perf or "AXI vs RTL: OK" not in perf:
@@ -55,10 +68,10 @@ def profile(directory):
             bus, _, _, read, write, *_ = line.split()
             counters[bus[2:]].update(read_B=int(read), write_B=int(write))
     for sm in ("SM0", "SM1"):
-        expected = sm == "SM0" or mode in ("dual", "heads")
+        expected = sm == "SM0" or mode in ("dual", "heads") or op_mode in ("dual", "gelu")
         if sm not in counters or len(counters[sm]) != 4 or any(
                 bool(n) != expected for n in counters[sm].values()):
-            raise ValueError(f"{sm} activity, FP issue or traffic does not match {mode}")
+            raise ValueError(f"{sm} activity, FP issue or traffic does not match {mode}/{op_mode}")
     log = (directory / "run.log").read_text()
     load = int(re.search(r"Loaded SM image and model, cycles=(\d+)", log)[1])
     slots = re.search(r"warp_slots=(\d+)", log)
@@ -79,7 +92,7 @@ def profile(directory):
         # One testbench poke per new token. Logits are read with peek.
         cost = rows
         attn_ticks = 0
-        for name, warps in step_plan(layers, heads, rows, mode, slots):
+        for name, warps in step_plan(layers, heads, rows, mode, slots, op_mode):
             if index >= len(ops):
                 raise ValueError("truncated operation trace")
             op = ops[index]
@@ -109,7 +122,7 @@ def profile(directory):
                 prefill_cycles=cycles[0], decode_cycles=cycles[1:],
                 decode_mean_cycles=sum(cycles[1:])/(count-1) if count > 1 else None,
                 gemm_commands=projections, sm_launches=launches, sm_counters=counters,
-                attention_mode=mode, attention_cycles=sum(attention),
+                attention_mode=mode, op_mode=op_mode, attention_cycles=sum(attention),
                 attention_by_step=attention, token_write_cycles=position, operator_cycles=by_op)
 
 

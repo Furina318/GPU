@@ -16,12 +16,14 @@ namespace fs = std::filesystem;
 using Word = uint32_t;
 
 enum class AttentionMode { Serial, Reuse, Multi, Heads, Dual };
+enum class OpMode { Single, GeluOnly, Multi, Dual };
 
 struct Request {
     Config cfg;
     int steps;
     std::vector<int> ids;
     AttentionMode attention = AttentionMode::Serial;  // legacy requests
+    OpMode ops = OpMode::Single;
 
     explicit Request(const fs::path& dir) {
         std::ifstream f(dir/"sm-request.txt");
@@ -38,6 +40,13 @@ struct Request {
             else if (mode == "@heads") attention = AttentionMode::Heads;
             else if (mode == "@dual") attention = AttentionMode::Dual;
             else if (mode != "@serial") throw std::invalid_argument("invalid attention mode");
+            if (f >> std::ws && f.peek() == '+') {
+                f >> mode;
+                if (mode == "+gelu") ops = OpMode::GeluOnly;
+                else if (mode == "+multi") ops = OpMode::Multi;
+                else if (mode == "+dual") ops = OpMode::Dual;
+                else if (mode != "+single") throw std::invalid_argument("invalid operator mode");
+            }
         }
         while (f >> std::ws && !f.eof()) {
             int id;
@@ -75,6 +84,7 @@ class Forward {
     const Model& model;
     const Word d, hd, context;
     const AttentionMode mode;
+    const OpMode ops;
     const uint64_t budget;
     GemmLayout layout;
     Word next = base+0x100000, position;
@@ -117,8 +127,22 @@ class Forward {
         ++launches;
     }
 
-    bool dual_sm() const {
+    bool dual_attention() const {
         return mode == AttentionMode::Heads || mode == AttentionMode::Dual;
+    }
+
+    Word capacity(Op op) const {
+        if (ops == OpMode::Single || (ops == OpMode::GeluOnly && op != Gelu)) return 1;
+        return gpu::cfg::WARPS_PER_SM * (ops == OpMode::Multi ? 1 : 2);
+    }
+
+    // Each warp walks whole 32-byte groups. Choose a divisor so the next
+    // row starts at the same column, including debug's 96-channel QKV.
+    Word column_warps(Op op, Word cols) const {
+        if (!cols || cols % 8) throw std::invalid_argument("incomplete operator lane group");
+        Word warps = capacity(op);
+        while (cols % (8*warps)) --warps;
+        return warps;
     }
 
     void attend(Word layer_base, Word rows) {
@@ -127,8 +151,8 @@ class Forward {
         // Decode owns whole heads. Split prefill alternates query rows between
         // SMs, with a completed KV append before reading another warp's data.
         const bool split = mode == AttentionMode::Dual && rows > 1;
-        const Word slots = !parallel ? 1 : (dual_sm() && !split ? heads/2 : heads);
-        const Word warps = slots + (dual_sm() ? gpu::cfg::WARPS_PER_SM : 0);
+        const Word slots = !parallel ? 1 : (dual_attention() && !split ? heads/2 : heads);
+        const Word warps = slots + (dual_attention() ? gpu::cfg::WARPS_PER_SM : 0);
         const Word batch = parallel ? heads : 1;
         for (Word h=0; h<heads; h+=batch) {
             Word key = layer_base+4*h*context*hd;
@@ -143,19 +167,22 @@ class Forward {
     }
 
     void normalize(const Norm& norm, Word input, Word rows) {
-        launch(NormOp,{input,y,params.at(&norm.scale),params.at(&norm.bias),rows,d});
+        const Word warps = std::min(rows,capacity(NormOp));
+        launch(NormOp,{input,y,params.at(&norm.scale),params.at(&norm.bias),rows,d,warps},warps);
     }
 
     void project(const Linear& w, Word input, Word output, Word rows, Word residual=0) {
-        launch(Quant,{input,GemmLayout::a_addr,scales,rows,Word(w.k)});
+        const Word packers = std::min(rows,capacity(Quant));
+        launch(Quant,{input,GemmLayout::a_addr,scales,rows,Word(w.k),packers},packers);
         auto start = ticks;
         submit(layout.descriptor(w,rows));
         finish(w.name,start);
         ++projections;
         // Diagnostic readback is optional. No projection is computed on the host.
         if (integers.is_open()) dump(integers,GemmLayout::c_addr,rows*w.n);
+        const Word warps = column_warps(Post,w.n);
         launch(Post,{GemmLayout::c_addr,scales,params.at(&w.q.scales),
-                     w.bias.empty()?0:params.at(&w.bias),residual,output,rows,Word(w.n)});
+                     w.bias.empty()?0:params.at(&w.bias),residual,output,rows,Word(w.n),warps},warps);
     }
 
     void dump(std::ofstream& file, Word addr, Word count) {
@@ -168,16 +195,17 @@ class Forward {
 public:
     unsigned projections=0, launches=0;
     Forward(const fs::path& dir, const Model& m, gpu::driver::CpPort& p, uint64_t limit,
-            const uint64_t& cycles, std::ofstream& log, std::ofstream& raw, AttentionMode attention)
+            const uint64_t& cycles, std::ofstream& log, std::ofstream& raw, const Request& req)
         : port(p), gpu(p), model(m), d(m.cfg.width), hd(d/m.cfg.heads), context(m.cfg.context),
-          mode(attention), budget(limit), layout(m,[&p](Word a,Word v){p.poke(a,v);}),
+          mode(req.attention), ops(req.ops), budget(limit), layout(m,[&p](Word a,Word v){p.poke(a,v);}),
           trace(log), integers(raw), ticks(cycles) {
-        if ((dual_sm() && gpu::cfg::NUM_SM < 2) ||
+        const bool both = dual_attention() || capacity(Gelu) > gpu::cfg::WARPS_PER_SM;
+        if ((both && gpu::cfg::NUM_SM < 2) || gpu::cfg::WARPS_PER_SM > 4 ||
             (mode != AttentionMode::Serial && mode != AttentionMode::Reuse &&
              d/hd > gpu::cfg::WARPS_PER_SM))
-            throw std::invalid_argument("not enough SMs or warp slots for attention mode");
+            throw std::invalid_argument("unsupported SM or warp configuration for request");
         port.mmio_write(gpu::cfg::MMIO_TIMEOUT_CYCLES,Word(std::min<uint64_t>(limit,UINT32_MAX)));
-        if (!gpu.load_kernel((dir/"sm.bin").string(),gpu::cmd::IMG_BASE,dual_sm()?3:1,limit))
+        if (!gpu.load_kernel((dir/"sm.bin").string(),gpu::cmd::IMG_BASE,both?3:1,limit))
             throw std::runtime_error(gpu.error());
         // The constant prefix [0,64) holds launch arguments. Math constants
         // above it are loaded just once, in the order used by sm/*.inc.
@@ -215,7 +243,8 @@ public:
             project(b.out,y,x,rows,x);
             normalize(b.ln2,x,rows);
             project(b.up,y,work,rows);
-            launch(Gelu,{work,rows*4*d});
+            const Word warps = column_warps(Gelu, rows*4*d);
+            launch(Gelu,{work,rows*4*d,warps},warps);
             project(b.down,work,x,rows,x);
             if (layers.is_open()) dump(layers,x,rows*d);
             trace.flush();
@@ -259,7 +288,7 @@ inline void generate(const fs::path& dir, gpu::driver::CpPort& port,
     trace.open(output/"operations.tsv");
     trace << "position\top\tcycles\twarps\n";
     auto begin = ticks;
-    Forward forward(dir,model,port,budget,ticks,trace,raw,req.attention);
+    Forward forward(dir,model,port,budget,ticks,trace,raw,req);
     std::printf("Loaded SM image and model, cycles=%llu warp_slots=%u\n",
                 (unsigned long long)(ticks-begin),unsigned(gpu::cfg::WARPS_PER_SM));
     for (int i=0; i<req.steps; ++i) {

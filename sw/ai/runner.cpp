@@ -2,9 +2,38 @@
 #include "sim_port.hpp"
 #include "log.hpp"
 
+#include <iomanip>
 #include <iostream>
 
 using namespace tinygpt;
+
+// Offline quality evaluation only. Never write device/ or feed reference
+// results into the SM path. For scoring, stdin supplies the true suffix.
+static void reference(const sm::fs::path& dir, bool score) {
+    sm::Request req(dir);
+    const Model model=sm::read_model(dir,req.cfg);
+    Cache cache(req.cfg);
+    Sampler sampler(dir,req.ids);
+    std::cout << std::setprecision(12);
+    for (int i=0; i<req.steps; ++i) {
+        auto result=forward(model,cache,req.ids,host_gemm,Math::Shader);
+        int id;
+        if (score) {
+            if (!(std::cin >> id) || id < 0 || id >= req.cfg.vocab)
+                throw std::invalid_argument("expected a valid target ID for every step");
+            const double peak = result.logits[result.greedy()];
+            double sum = 0;
+            for (float x : result.logits) sum += std::exp(x-peak);
+            std::cout << std::log(sum) + peak - result.logits[id] << '\n';
+        } else {
+            id = sampler.pick(result.logits);
+            std::cout << id << '\n';
+        }
+        req.ids.assign(1,id);
+    }
+    if (score && std::cin >> std::ws && std::cin.peek() != EOF)
+        throw std::invalid_argument("extra target IDs");
+}
 
 // Run after the device has generated the entire request. No reference output
 // ever becomes an input to a shader, a matrix command or the sampler.
@@ -61,8 +90,12 @@ static void check(const sm::fs::path& dir) {
 }
 
 int main(int argc,char** argv) try {
-    if (argc != 3) throw std::invalid_argument("usage: tinygpt-run sim|record|check DIR");
+    if (argc != 3) throw std::invalid_argument("usage: tinygpt-run sim|record|check|reference|score DIR");
     const std::string mode = argv[1];
+    if (mode == "reference" || mode == "score") {
+        reference(argv[2],mode=="score");
+        return 0;
+    }
     if (mode == "check") {
         check(argv[2]);
         return 0;

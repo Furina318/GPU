@@ -1,7 +1,9 @@
 """Exercise the same image as the SoC, without a corpus or a Python ML stack."""
 import csv
+import math
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -22,9 +24,9 @@ class SmTest(unittest.TestCase):
         shutil.copyfile(SIM / "tinygpt/debug/weights.f32", self.weights)
         shutil.copyfile(ROOT / "sw/ai/build/sm.bin", self.case / "sm.bin")
 
-    def execute(self, mode, error=None):
+    def execute(self, mode, error=None, stdin=""):
         p = subprocess.run([SIM / "tinygpt-run", mode, self.case],
-                           text=True, capture_output=True)
+                           text=True, capture_output=True, input=stdin)
         if error:
             self.assertNotEqual(p.returncode, 0, p.stdout)
             self.assertIn(error, p.stderr)
@@ -32,8 +34,10 @@ class SmTest(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout
 
-    def record(self, steps, ids, mode="dual"):
+    def record(self, steps, ids, mode="dual", ops="dual"):
         flag = f"@{mode} " if mode else ""
+        if mode and ops:
+            flag += f"+{ops} "
         self.request.write_text(f"debug {steps} {flag}" + " ".join(map(str, ids)) + "\n")
         self.execute("record")
         self.assertIn(f"PASS {5 * steps} GEMM", self.execute("check"))
@@ -49,21 +53,47 @@ class SmTest(unittest.TestCase):
         if split:
             expected[:1] = [("append_kv",6), ("attention",6)]
         self.assertEqual(trace, expected)
+        first = [row for row in lines if row["position"] == "0"]
+        limit = {"dual": 8, "multi": 4}.get(ops, 1) if mode else 1
+        decode = [row for row in lines if row["position"] == str(len(ids))]
+        for rows, phase in [(len(ids), first), (1, decode)]:
+            if not phase:
+                break
+            def warps(name):
+                return [int(row["warps"]) for row in phase if row["op"] == name]
+            self.assertEqual(warps("norm"), [min(limit,rows)]*2+[1])
+            self.assertEqual(warps("quant"), [min(limit,rows)]*4+[1])
+            self.assertEqual(warps("post"), [min(limit,n) for n in (6,4,8,4,8)])
+            self.assertEqual(warps("gelu"), [8 if mode and ops == "gelu" else limit])
         return list(map(int, (self.output / "ids.txt").read_text().split()))
 
     def test_modes_and_odd_prefill(self):
         # Odd row counts, different context groups on the two SMs, and
         # positions either side of the eight-key normalization boundary.
         ids = [0, 100, 6, 1023, 27, 14, 55, 495, 3]
-        def capture(mode):
-            self.record(4, ids, mode)
+        def capture(mode, ops=None):
+            self.record(4, ids, mode, ops)
             return [(self.output / file).read_bytes() for file in
                     ("ids.txt", "results.i32", "hidden.f32", "kv.f32", "logits.f32")]
         ref = capture(None)
-        for mode in ("serial", "reuse", "multi", "heads", "dual"):
-            with self.subTest(mode=mode):
-                for a, b in zip(ref, capture(mode)):
-                    self.assertEqual(a, b, mode)
+        schedules = [(m, None) for m in ("serial", "reuse", "multi", "heads", "dual")]
+        schedules += [("dual", op) for op in ("single", "gelu", "multi", "dual")]
+        for mode, ops in schedules:
+            with self.subTest(mode=mode, ops=ops):
+                self.assertEqual(ref, capture(mode, ops))
+
+    def test_offline_generation_and_teacher_forcing(self):
+        generated = self.record(3, [1023, 0, 1])
+        self.assertEqual(list(map(int, self.execute("reference").split())), generated)
+        actual = self.execute("score", stdin=" ".join(map(str, generated)))
+        logits = (self.output / "logits.f32").read_bytes()
+        for target, scores, nll in zip(generated, struct.iter_unpack("<1024f", logits),
+                                       map(float, actual.split()), strict=True):
+            peak = max(scores)
+            expected = math.log(sum(math.exp(s-peak) for s in scores)) + peak - scores[target]
+            self.assertAlmostEqual(nll, expected, places=8)
+        self.execute("score", "valid target", "1 1024 2")
+        self.execute("score", "extra target", "1 2 3 4")
 
     def test_full_context_and_causality(self):
         ids = self.record(16, [1023])
@@ -107,6 +137,7 @@ class SmTest(unittest.TestCase):
             ("debug 1 1024", "invalid prompt"),
             ("debug 1 0 xyz", "invalid prompt"),
             ("debug 1 @unknown 0", "invalid attention"),
+            ("debug 1 @dual +unknown 0", "invalid operator"),
         ]:
             with self.subTest(data=data):
                 self.request.write_text(data)

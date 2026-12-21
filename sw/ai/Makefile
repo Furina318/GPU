@@ -4,7 +4,10 @@ VENV := build/venv
 PY := $(VENV)/bin/python
 DATA ?= build/data
 RUN ?= build/run
+BASE_RUN ?= build/run
 TRAIN_ARGS ?=
+FETCH_ARGS ?=
+PREPARE_ARGS ?=
 CASE ?= prompt0
 SIM := ../../sim/simulator
 RTL := ../../sim/run-sim
@@ -29,10 +32,10 @@ setup: $(PY)
 	$(PY) -m pip install --no-cache-dir -r requirements-cpu.txt
 
 fetch:
-	$(PYTHON) fetch_stories.py $(DATA)
+	$(PYTHON) fetch_stories.py $(DATA) $(FETCH_ARGS)
 
 prepare:
-	RAYON_NUM_THREADS=4 $(PY) prepare.py $(DATA)
+	RAYON_NUM_THREADS=4 $(PY) prepare.py $(DATA) $(PREPARE_ARGS)
 
 train:
 	$(PY) train.py $(DATA) $(RUN) $(TRAIN_ARGS)
@@ -80,10 +83,16 @@ rtl-model:
 	$(MAKE) -C $(RTL) all BUILD=$(RTL_BUILD) TRACE=off THREADS=2 OPT_FAST=-O3
 
 infer:
-	$(PYTHON) infer.py
+	$(PYTHON) infer.py --model "$(MODEL)"
 
 story:
-	$(PYTHON) infer.py --tokens 48 --temperature 0.55 --top-p 0.9 --no-repeat-ngram 4
+	$(PYTHON) infer.py --model "$(MODEL)" --tokens 48 --temperature 0.55 --top-p 0.9 --no-repeat-ngram 4
+
+.PHONY: compare-stories
+compare-stories: RUN = build/run128
+compare-stories: DATA = build/data128
+compare-stories: sim
+	$(PY) evaluate_stories.py "$(DATA)" "$(BASE_RUN)" "$(RUN)"
 
 check-sm-debug: sim
 	$(MAKE) -C $(SIM) test-tinygpt
@@ -102,11 +111,11 @@ test-sm: check-sm-debug
 test-prompt: sim
 	$(PYTHON) ../../tb/tests/transformer/test_prompt.py "$(MODEL)"
 
-.PHONY: bench-attention
+.PHONY: bench-attention bench-ops
 PRESET ?= debug
-bench-attention: rtl
+bench-attention bench-ops: rtl
 	$(MAKE) -C $(SIM) test-tinygpt
-	$(PYTHON) bench_attention.py --preset $(PRESET)
+	$(PYTHON) bench_attention.py --preset $(PRESET) $(if $(filter bench-ops,$@),--operators)
 
 check-sm: sim
 	@set -e; for name in prompt0 prompt1 prompt2; do \

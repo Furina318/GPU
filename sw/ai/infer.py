@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from profile_sm import ATTENTION_MODES, profile
+from profile_sm import ATTENTION_MODES, OP_MODES, profile
 
 HERE = Path(__file__).resolve().parent
 BUILD = HERE / "build"
@@ -81,7 +81,7 @@ def run(args):
     print(f"本次目录 {directory}", flush=True)
     (directory/"weights.f32").symlink_to(model/"weights.f32")
     shutil.copyfile(BUILD/"sm.bin", directory/"sm.bin")
-    request_words = [preset, steps, "@"+args.attention, *ids]
+    request_words = [preset, steps, "@"+args.attention, "+"+args.ops, *ids]
     (directory/"sm-request.txt").write_text(" ".join(map(str, request_words))+"\n")
     sampling = dict(temperature=args.temperature, top_p=args.top_p, seed=args.seed,
                     no_repeat_ngram=args.no_repeat_ngram)
@@ -115,7 +115,7 @@ def run(args):
     result = [int(v) for v in (directory/"device/ids.txt").read_text().split()]
     if len(result) != steps:
         raise ValueError("生成 ID 数量不符")
-    data = dict(backend=args.backend, attention=args.attention, sampling=sampling,
+    data = dict(backend=args.backend, attention=args.attention, ops=args.ops, sampling=sampling,
                 model=str(model), prompt=prompt, input_ids=ids,
                 generated_ids=result, elapsed_seconds=elapsed, verified=args.verify)
     if timing:
@@ -138,6 +138,8 @@ def main():
     parser.add_argument("--tokens", type=int, help="新 token 数，默认 16，debug 默认 2")
     parser.add_argument("--attention", choices=ATTENTION_MODES, default="dual",
                         help="注意力执行方式，默认双 SM 分头，预填充另按行分工")
+    parser.add_argument("--ops", choices=OP_MODES, default="dual",
+                        help="LayerNorm、激活量化、投影还原和 GELU 的并行方式")
     parser.add_argument("--temperature", type=float, default=0.0, help="温度，默认 0 为贪心解码")
     parser.add_argument("--top-p", type=float, default=1.0, help="按累计概率保留候选，需正温度")
     parser.add_argument("--seed", type=int, default=42, help="随机采样种子")

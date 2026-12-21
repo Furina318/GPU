@@ -57,8 +57,8 @@ embed_next:
 embed_end:
     exit
 
-; X, normalized, gamma, beta, rows, width
-; Stage raw then centered inputs in shared memory [32,544).
+; X, normalized, gamma, beta, rows, width, warps.
+; One warp per row. Each local slot owns 4 KiB, including sum8 scratch.
 norm:
     lui r31, CONST_BASE_HI
     ld.g r1, 0(r31)
@@ -69,14 +69,27 @@ norm:
     ld.g r6, 20(r31)
     ld.g r7, 76(r31)
     ld.g r8, 64(r31)
+    ld.g r25, 24(r31)
+    wmov r24, wid
+    andi r21, r24, 3
+    slli r21, r21, 12
+    sub r5, r5, r24
     tmov r9, tid
     slli r9, r9, 2
     add r1, r1, r9
     add r2, r2, r9
     i2f r10, r6
     slli r6, r6, 2
+    imad r1, r24, r6, r1
+    imad r2, r24, r6, r2
+    addi r26, r25, -1
+    mul r26, r26, r6
+    ; r9/r12 include the warp-private offset. Gamma and beta are shared
+    ; across rows, so subtract that offset from their bases once.
+    add r9, r9, r21
+    sub r3, r3, r21
+    sub r4, r4, r21
     add r11, r6, r9
-    mov r21, r0
 norm_row:
     mov r20, r0
     mov r12, r9
@@ -124,13 +137,15 @@ affine_loop:
     setp.ne p1, r12, r11
     @p1 br.simt affine_loop, norm_next
 norm_next:
-    addi r5, r5, -1
-    setp.ne p1, r5, r0
+    add r1, r1, r26
+    add r2, r2, r26
+    setp.ltu p1, r25, r5
+    sub r5, r5, r25
     @p1 br.simt norm_row, norm_end
 norm_end:
     exit
 
-; input, packed A, row scales, rows, K. K multiple of 32.
+; input, packed A, row scales, rows, K, warps. K multiple of 32.
 ; One writer per packed word. Adding 1.5*2^23 rounds to nearest even.
 quant:
     lui r31, CONST_BASE_HI
@@ -142,15 +157,31 @@ quant:
     ld.g r6, 80(r31)
     ld.g r7, 72(r31)
     ld.g r8, 64(r31)
+    ld.g r25, 20(r31)
+    wmov r24, wid
+    andi r21, r24, 3
+    slli r21, r21, 12
+    addi r22, r21, 32
+    sub r4, r4, r24
+    slli r11, r5, 2
+    imad r1, r24, r11, r1
+    imad r2, r24, r5, r2
+    slli r26, r24, 2
+    add r3, r3, r26
+    addi r26, r25, -1
+    mul r26, r26, r5
+    slli r27, r26, 2
+    slli r28, r25, 2
     tmov r9, tid
     slli r9, r9, 2
     add r1, r1, r9
     add r2, r2, r9
     slli r10, r9, 2
-    slli r11, r5, 2
+    setp.eq p3, r9, r0
+    add r9, r9, r21
+    add r10, r10, r21
     add r12, r9, r11
     add r13, r10, r11
-    setp.eq p3, r9, r0
 quant_row:
     mov r14, r9
     mov r15, r0
@@ -166,13 +197,12 @@ peak_loop:
     @p1 br.simt peak_loop, peak_reduce
 peak_reduce:
     st.s 0(r9), r15
-    mov r14, r0
+    mov r14, r21
 peak_lane:
     ld.s r16, 0(r14)
     fmax r15, r15, r16
     addi r14, r14, 4
-    slti r16, r14, 32
-    setp.ne p1, r16, r0
+    setp.ne p1, r14, r22
     @p1 br.simt peak_lane, quant_scale
 quant_scale:
     fdiv r15, r15, r6
@@ -208,14 +238,17 @@ pack_loop:
     setp.ne p1, r14, r13
     @p1 br.simt pack_loop, quant_next
 quant_next:
-    addi r3, r3, 4
-    addi r4, r4, -1
-    setp.ne p1, r4, r0
+    add r1, r1, r27
+    add r2, r2, r26
+    add r3, r3, r28
+    setp.ltu p1, r25, r4
+    sub r4, r4, r25
     @p1 br.simt quant_row, quant_end
 quant_end:
     exit
 
-; INT32 C, activation scales, weight scales, bias or 0, residual or 0, output, rows, N
+; INT32 C, activation scales, weight scales, bias or 0, residual or 0,
+; output, rows, N, warps. N is a multiple of 8 * warps.
 post:
     lui r31, CONST_BASE_HI
     ld.g r1, 0(r31)
@@ -228,8 +261,13 @@ post:
     ld.g r8, 28(r31)
     setp.ne p2, r4, r0
     setp.ne p3, r5, r0
+    ld.g r18, 32(r31)
+    slli r18, r18, 5
+    wmov r19, wid
+    slli r19, r19, 5
     tmov r9, tid
     slli r9, r9, 2
+    add r9, r9, r19
     add r1, r1, r9
     add r5, r5, r9
     add r6, r6, r9
@@ -251,10 +289,10 @@ post_group:
     @p2 fadd r14, r14, r16
     @p3 fadd r14, r14, r17
     st.g 0(r6), r14
-    addi r1, r1, 32
-    addi r5, r5, 32
-    addi r6, r6, 32
-    addi r11, r11, 32
+    add r1, r1, r18
+    add r5, r5, r18
+    add r6, r6, r18
+    add r11, r11, r18
     setp.ne p1, r11, r8
     @p1 br.simt post_group, post_next
 post_next:
@@ -265,7 +303,7 @@ post_next:
 post_end:
     exit
 
-; In-place GELU, count multiple of 8. tanh via exp(-2*abs(z)).
+; In-place GELU, count, warps. Count is a multiple of 8 * warps.
 gelu:
     lui r31, CONST_BASE_HI
     ld.g r1, 0(r31)
@@ -274,6 +312,12 @@ gelu:
     ld.g r4, 88(r31)
     ld.g r5, 68(r31)
     ld.g r6, 64(r31)
+    ld.g r12, 8(r31)
+    slli r12, r12, 3
+    slli r13, r12, 2
+    wmov r14, wid
+    slli r14, r14, 5
+    add r1, r1, r14
     tmov r7, tid
     slli r7, r7, 2
     add r1, r1, r7
@@ -296,8 +340,8 @@ gelu_loop:
     fmul r8, r5, r8
     fmul r8, r8, r10
     st.g 0(r1), r8
-    addi r1, r1, 32
-    addi r2, r2, -8
+    add r1, r1, r13
+    sub r2, r2, r12
     setp.ne p1, r2, r0
     @p1 br.simt gelu_loop, gelu_end
 gelu_end:

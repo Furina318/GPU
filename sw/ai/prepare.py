@@ -28,25 +28,34 @@ def stories(path, seen):
     return records
 
 
-def prepare(directory):
+def prepare(directory, reuse_tokenizer=None):
     source = json.loads((directory / "source.json").read_text())
     seen = set()
     splits = {}
-    for split in ("train", "valid"):
+    # When expanding a corpus, hold out all existing validation stories
+    # before deduplicating the additional training stories.
+    order = ("valid", "train") if reuse_tokenizer else ("train", "valid")
+    for split in order:
         path = directory / f"{split}.txt"
         if sha256(path.read_bytes()).hexdigest() != source[split]["sha256"]:
             raise ValueError(f"{split} checksum mismatch")
         splits[split] = stories(path, seen)
-    tokenizer = Tokenizer(models.BPE())
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tokenizer.decoder = decoders.ByteLevel()
-    trainer = trainers.BpeTrainer(vocab_size=VOCAB, special_tokens=[EOS], show_progress=False,
-                                  initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
-    tokenizer.train_from_iterator((s for _, _, s in splits["train"]), trainer=trainer)
+    if reuse_tokenizer:
+        tokenizer = Tokenizer.from_file(str(reuse_tokenizer))
+    else:
+        tokenizer = Tokenizer(models.BPE())
+        tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tokenizer.decoder = decoders.ByteLevel()
+        trainer = trainers.BpeTrainer(vocab_size=VOCAB, special_tokens=[EOS], show_progress=False,
+                                      initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
+        tokenizer.train_from_iterator((s for _, _, s in splits["train"]), trainer=trainer)
     eos = tokenizer.token_to_id(EOS)
     if tokenizer.get_vocab_size() != VOCAB or eos != 0:
         raise ValueError("need enough training text for 1024 entries including EOS=0")
-    tokenizer.save(str(directory / "tokenizer.json"))
+    if reuse_tokenizer:
+        (directory / "tokenizer.json").write_bytes(reuse_tokenizer.read_bytes())
+    else:
+        tokenizer.save(str(directory / "tokenizer.json"))
     tokenizer.model.save(str(directory))
     info = dict(source=source, eos=eos, vocab=VOCAB, tokenizers=tokenizers.__version__,
                 tokenizer_sha256=sha256((directory / "tokenizer.json").read_bytes()).hexdigest())
@@ -81,4 +90,6 @@ def prepare(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    prepare(parser.parse_args().directory)
+    parser.add_argument("--reuse-tokenizer", type=Path, help="freeze BPE and prioritize the validation split")
+    args = parser.parse_args()
+    prepare(args.directory, args.reuse_tokenizer)

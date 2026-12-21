@@ -11,7 +11,7 @@ python3 sw/ai/infer.py --prompt-file story.txt --tokens 8
 python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify
 ```
 
-已有导出模型但没有分词器依赖时，运行 `make -C sw/ai setup-infer`，只安装 tokenizers 及其依赖。第一条推理命令在当前检查点上生成 `Once upon a time, a little rabbit named Sally. She was very happy and she loved to play with her friends`。第二条会提示输入一行。多行和含 Shell 特殊字符的文本可直接放进 UTF-8 文件。输入由 [infer.py](infer.py) 交给训练时的 ByteLevel BPE。模型在英文故事上训练，适合续写短英文前缀。
+已有导出模型但没有分词器依赖时，运行 `make -C sw/ai setup-infer`，只安装 tokenizers 及其依赖。第一条推理命令在当前检查点上生成 `Once upon a time, a little rabbit named Sally. She was very happy and she loved to play with her friends`。第二条会提示输入一行。已有[扩训权重](#扩大语料并评估续写)时，用 `make -C sw/ai story RUN=build/run128` 交互采样，或用 `make -C sw/ai infer RUN=build/run128` 贪心生成。两条命令都可用 `MODEL=目录` 指定单个导出目录。多行和含 Shell 特殊字符的文本可直接放进 UTF-8 文件。输入由 [infer.py](infer.py) 交给训练时的 ByteLevel BPE。模型在英文故事上训练，适合续写短英文前缀。
 
 - 默认 `--backend sim` 运行 C++ 指令模拟器，执行与 RTL 相同的 SM 镜像和矩阵命令。第一次自动构建，后续增量构建。`--backend rtl` 使用 Verilator 逐周期运行整个 SoC，长请求可能需要数十分钟。可用 `--no-build` 复用已构建版本。
 - `--model DIR` 选择含 `manifest.json`、`weights.f32` 和 `tokenizer.json` 的导出目录。启动前核对文件哈希。文本模式可用训练环境中的 tokenizers。用 `--fixture` 读取导出的输入 ID，无需分词器。
@@ -42,6 +42,18 @@ make -C sw/ai bench-attention PRESET=v1   # 4 层，3 个输入和 2 个输出�
 ```
 
 两者均用固定测试权重，逐一运行五种模式的真实 RTL，核对相同的镜像、请求、INT32、逐层结果、KV、logits 和生成 ID。每次在 `build/attention/` 下新建目录。打开 `summary.csv` 比较各模式的注意力周期和完整请求周期。预填充和注意力总计已包括独立的 KV 写入。原目录可用 `python3 sw/ai/bench_attention.py --report DIR` 离线复验。
+
+### 其余算子模式
+
+默认 `--ops dual` 让两个 SM 分担 GELU、投影还原、激活量化和 LayerNorm。前两项按连续 8 个元素分组，后两项按行划分，详见[分工规则](sm/README.md#其余算子的分工)。`--ops single` 全部使用单 warp，`gelu` 只并行 GELU，`multi` 在 SM0 上并行四项。注意力由 `--attention` 单独控制。
+
+```bash
+make -C sw/ai bench-ops
+make -C sw/ai bench-ops PRESET=v1
+python3 sw/ai/infer.py --ops multi --attention dual --prompt 'Once upon a time' --verify
+```
+
+前两条使用固定测试权重，将注意力固定为 dual，检查四种调度的中间张量、ID、浮点请求和完整周期。结果在 `build/operators/<配置>-<随机后缀>/summary.csv`。这里的 prefill 和 decode 覆盖整步，`bench-attention` 对应两列只覆盖注意力与 KV。离线复查用 `python3 sw/ai/bench_attention.py --operators --report DIR`。
 
 ### 构建与 C 级回归
 
@@ -94,6 +106,29 @@ make -C sw/ai check-qkv
 [导出脚本](export.py)重新加载最佳权重，复核验证交叉熵。在相同验证位置比较 PyTorch FP32 和 W8A8 的困惑度及 Top-1 一致率，结果写进 `metrics.json`。另从最后一个选点标签所在故事之后开始，按相同方式评估其余故事。若还有完整窗口，结果保存在 `held_out`，并记录该部分在 `valid.u16` 中的起始 token。量化评估用 CPU FP32 乘整数值，最大累加绝对值不超过 `512 × 127²`，在 FP32 整数精确表示范围内。C++ 模拟器执行真正的 INT32 点积。
 
 `prompt0` 至 `prompt2` 各保存一组真实权重、输入、生成 ID、逐层张量、命令和校验和。逐步用同一前缀比较 PyTorch 和 C++ 的 FP32 logits，主机 W8A8 与模拟器各自生成 16 个新 ID。每一组的 `prefill.kmeta` 和 `decode.kmeta` 都引用首层实际 QKV 输入和期望输出。`check-qkv` 默认回放 `prompt0`，也可指定 `CASE=prompt1` 或 `CASE=prompt2`，结果在 `build/run/checks/`。
+
+### 扩大语料并评估续写
+
+先完成上面的初始训练和导出。以下命令另建数据和检查点目录，保留 `build/run` 供回归使用。
+
+```bash
+make -C sw/ai fetch DATA=build/data128 FETCH_ARGS='--train-mib 128'
+make -C sw/ai prepare DATA=build/data128 PREPARE_ARGS='--reuse-tokenizer build/data/tokenizer.json'
+make -C sw/ai train DATA=build/data128 RUN=build/run128 \
+    TRAIN_ARGS='--init-from build/run/best.pt --steps 2000 --lr 0.0008 --seed 42 --threads 4'
+make -C sw/ai export DATA=build/data128 RUN=build/run128
+make -C sw/ai check-sm RUN=build/run128
+make -C sw/ai compare-stories DATA=build/data128 BASE_RUN=build/run RUN=build/run128
+make -C sw/ai story RUN=build/run128
+```
+
+沿用原始词表和验证语料。复用分词器时先保留验证故事，随后去除训练集内重复及与验证集重合的故事。128 MiB 前缀得到 146,795 篇训练故事、42,506,577 个 token。训练从原最佳模型加载参数，检查词表哈希，重建 AdamW 并重新预热。先复测起始权重，把它作为第 0 步候选，再按同一验证规则选点。新训练的步数和 token 数从零累计。
+
+[续写评估](evaluate_stories.py)先核对验证流、分词器和导出权重哈希。只取选点区之后的完整故事，按前 32 个 ID 的小端 uint16 字节串的 SHA-256 排序。取 128 个不同前缀，要求后面至少有 48 个 ID、边界后有空格、前缀可分词往返。两个模型使用同一组输入和同一个 C++ W8A8 标量参考。该离线评估不执行 RTL，不写入设备结果。
+
+- **前文匹配**　每篇各用自身和排序中上一篇的 32 个 token 作前缀，第一篇配最后一篇。两次都逐个输入真实下文。跳过交界处 8 个 token，比较接下来 40 个 token 的平均负对数似然。正确前缀损失更低计一次胜出。正的平均差值表示前文降低了预测损失。
+- **自由续写**　分别贪心生成和按 `story` 的固定参数采样 48 个 token。只统计首个 EOS 前的续写，取小写英文单词，保留词内直撇号。统计出现重复连续四词的篇数，以及所有四词窗口中超出首次出现的比例。四个单词可能跨越更多 BPE token。另统计至少出现一次句末标点的篇数，仅反映有无句界。
+- **人工复核**　查看 `build/run128/stories/pairs.jsonl` 中相同前缀的两份续写，检查人物、指代和事件因果。汇总在同目录的 `summary.json`。前文匹配和低重复率都无法单独证明逻辑连贯。
 
 ## RTL 联合生成
 

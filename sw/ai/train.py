@@ -112,6 +112,17 @@ def train(args):
     check = smoke_check(train_set[:2])
     torch.manual_seed(args.seed)
     model = TinyGPT()
+    parent = None
+    if args.init_from:
+        if args.init_from.resolve() == (args.output / "best.pt").resolve():
+            raise ValueError("use a separate output directory for continued training")
+        ckpt = torch.load(args.init_from, map_location="cpu", weights_only=True)
+        if ckpt["tokenizer_sha256"] != info["tokenizer_sha256"]:
+            raise ValueError("initial checkpoint requires its original tokenizer")
+        model.load_state_dict(ckpt["model"])
+        parent = dict(path=str(args.init_from), step=ckpt["step"],
+                      sha256=hashlib.sha256(args.init_from.read_bytes()).hexdigest(),
+                      valid_ce=evaluate(model, valid))
     params = sum(p.numel() for p in model.parameters())
     if params != 940800:
         raise RuntimeError(f"wrong model size: {params}")
@@ -123,10 +134,22 @@ def train(args):
                   command=sys.argv, source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                   revision=subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
                                           text=True).stdout.strip(),
-                  dataset=info, valid_tokens=len(valid)*CONTEXT, baseline_ce=baseline, overfit=check)
+                  dataset=info, valid_tokens=len(valid)*CONTEXT, baseline_ce=baseline, overfit=check,
+                  initialized_from=parent)
     (args.output / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     print(f"params={params} unigram_ce={baseline:.5f} overfit={check}", flush=True)
+    def save_best(step, value):
+        torch.save(dict(model=model.state_dict(), step=step, valid_ce=value,
+                        tokenizer_sha256=info["tokenizer_sha256"]), args.output / "best.tmp")
+        (args.output / "best.tmp").replace(args.output / "best.pt")
+
     best = float("inf")
+    if parent:
+        # Reset AdamW and its schedule. Keep the starting weights if validation
+        # never improves during this new training run.
+        best = parent["valid_ce"]
+        save_best(0, best)
+        print(f"warm start valid_ce={best:.6f}", flush=True)
     start = time.perf_counter()
     warmup = min(60, max(1, args.steps // 10))
     offset = len(train_set)
@@ -151,9 +174,7 @@ def train(args):
                 record.update(valid_ce=value, valid_ppl=math.exp(value))
                 if value < best:
                     best = value
-                    torch.save(dict(model=model.state_dict(), step=step, valid_ce=best,
-                                    tokenizer_sha256=info["tokenizer_sha256"]), args.output / "best.tmp")
-                    (args.output / "best.tmp").replace(args.output / "best.pt")
+                    save_best(step, best)
             record["seconds"] = round(time.perf_counter()-start, 3)
             print(json.dumps(record), file=log, flush=True)
             if "valid_ce" in record or step % 20 == 0:
@@ -169,6 +190,7 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=1221)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--lr", type=float, default=0.0015)
+    parser.add_argument("--init-from", type=Path, help="load compatible weights with a fresh optimizer")
     args = parser.parse_args()
     if min(args.threads, args.batch, args.steps, args.lr) <= 0:
         parser.error("expected positive thread count, batch size, steps and learning rate")

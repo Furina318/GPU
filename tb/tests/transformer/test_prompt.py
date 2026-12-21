@@ -36,13 +36,16 @@ def check(model, out):
         raise AssertionError("stdin and command line differ")
     options = ["--prompt", "Once", "--tokens", "3", "--temperature", "0.8",
                "--top-p", "0.9", "--no-repeat-ngram", "4", "--seed", "42"]
-    a = generate(*options, "--attention", "serial")
+    a = generate(*options, "--attention", "serial", "--ops", "single")
     b = generate(*options, "--verify")
     if a["generated_ids"] != b["generated_ids"] or b["attention"] != "dual":
         raise AssertionError("seeded sampling differs across attention modes")
+    if (a["ops"], b["ops"]) != ("single", "dual"):
+        raise AssertionError("operator mode differs from request")
     generate("--prompt", "Once", "--temperature", "nan", error="temperature")
     generate("--prompt", "Once", "--top-p", "0.9", error="top-p")
     generate("--prompt", "Once", "--attention", "invalid", error="--attention")
+    generate("--prompt", "Once", "--ops", "invalid", error="--ops")
     generate("--prompt", "  ", error="提示词不能为空")
     generate("--prompt", " Once" * 129, error="不能超过")
     generate("--prompt", "Once", "--tokens", "0", error="生成数应为正")

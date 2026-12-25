@@ -118,7 +118,9 @@ module axi_ram_dual #(
     wire  [IDX_W-1:0] b_rd_idx = b_rd_addr[IDX_W+WORD_W-1:WORD_W] + IDX_W'(b_rd_beat);
     assign b_rvalid = b_rd_act;
     assign b_rdata  = mem[b_rd_idx];
-    assign b_rresp  = 2'b00;
+    // Detect an out-of-range beat before truncating to the physical RAM index.
+    wire [31:0] b_rd_word = (b_rd_addr >> WORD_W) + {24'd0,b_rd_beat};
+    assign b_rresp  = b_rd_word >= DEPTH_WORDS ? 2'b11 : 2'b00;
     assign b_rlast  = (b_rd_beat == b_rd_len);
 
     always_ff @(posedge clk) begin

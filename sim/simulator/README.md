@@ -77,7 +77,7 @@ si [n] / s [n]   单步 n 条(默认 1),每条打印反汇编与 pc/mask 变化
 c / continue     运行到结束 / 断点 / 错误(会自动推进 CP 命令流)
 u <addr>         运行到地址;  b <addr> 设断点;  bd/bc 删/清
 p [rN]           寄存器:8 个 lane 并排(或某个寄存器的 8 个 lane 值)
-w [n]            切换/列出 warp(含 pc、mask、栈深、退役条数、是否卡在 bar.sync)
+w [n]            切换/列出 warp(含 pc、mask、栈深、退役条数、是否卡在 bar.sync 或 bar.sm)
 l / lanes        active_mask 与 p1..p3 的逐 lane 视图
 st / stack       SIMT 栈(recov/fall/mask_full/mask_pending/pending)
 x <addr> [n]     看全局内存(自动标注所在区域);  xs 看共享内存
@@ -193,12 +193,12 @@ make gfx2d DEMO_ARGS="--frames 120 --ppm-dir /tmp/out"
   (v0.3 修过一个 bug:空 bank 也减 1,把单个 bank 的冲突抵消成 0)。
   它回答"指令数/占用槽/是否被 barrier 卡住",不回答"综合出来多少 MHz"。
 - **模型边界**　2D、3D 和 INT8 GEMM 都实际执行功能计算。未模拟对应的流水、DMA、缓存与写缓冲时序。FP16 和 GEMM 重量化仍未实现。
-- **架构错误一律硬停**(ISA §2.6): 非法指令、未对齐访存、发散下的 `bar.sync`、缺 `ipdom` 的发散、
+- **架构错误一律硬停**(ISA §2.6): 非法指令、未对齐访存、发散下的 `bar.sync` 或 `bar.sm`、缺 `ipdom` 的发散、
   队列/镜像校验失败 —— 全部报错并给出 `FAULT_PC` + 出错指令 + 现场寄存器,不静默继续。
 
 ## 8. 测试
 
-`make test` 先运行 `check-config`，再跑 `tests/doc_consistency_check.py` + `tests/isa_ref_check.py` + `tests/stack_model_check.py` + `tests/run_tests.py`(**127 项**, 其中第 ⑪/⑭ 节是 2D/3D 引擎与参考模型的逐像素对拍):
+`make test` 先运行 `check-config`，再跑 `tests/doc_consistency_check.py` + `tests/isa_ref_check.py` + `tests/stack_model_check.py` + `tests/run_tests.py`(**129 项**, 其中第 ⑪/⑭ 节是 2D/3D 引擎与参考模型的逐像素对拍):
 
 - **文档一致性**: `tests/isa_ref_check.py` —— ISA.md §5 的指令表 ↔ 汇编器 ↔ 译码器三方对照 + 位域往返
 - **正例**: clear/gouraud/matmul/abs/anim 结果校验 + 与独立参考模型逐元素比对(abs 是 §7.4 的逐 lane 条件内核,实测 4 次压栈/8 次收敛);

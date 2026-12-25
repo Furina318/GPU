@@ -1,6 +1,6 @@
 # SPEC.md —— SimpleGPU 系统规格与模块接口
 
-版本 0.31 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
+版本 0.33 · 关联文档:`ISA.md`(Shader 核)/ `CMDS.md`(命令集)/ `GFX.md`(2D/3D 引擎)· 变更记录见 [附录 A](#附录-a变更记录)
 
 > **读者指引**
 >
@@ -50,7 +50,7 @@
 |---|---|---|---|
 | **CP** | 命令环取指/校验/分发、依赖(信号量)、完成判定、超时与复位 | `CMDS.md` | `sim/simulator/src/cp.cpp` |
 | **SM ×2** | 取指/译码/发射(FGMT)、lane 数据通路、谓词、SIMT 栈、访存合并、共享内存、barrier、错误停机 | `ISA.md` | `sim/simulator/shader/{exec,inst,decode,regfie,trace}.cpp` |
-| **FPU**(在 SM 内) | RV32F 语义的加法/乘法/融合乘加/比较/转换,以及 `fdiv`/`fsqrt`;`fdiv`/`fsqrt` 复用 `fdiv.v`/`fsqrt.v`,逐 lane 串行、期间反压 | `ISA.md` §3.3/§5.2 | `shader/inst.cpp`(`fp_r`/`fp_fma`) |
+| **FPU**(在 SM 内) | RV32F 语义的加法/乘法/融合乘加/比较/转换,以及 `fdiv`/`fsqrt`;`fdiv`/`fsqrt` 复用 `fdiv.v`/`fsqrt.v`,默认每 SM 两个除法槽（可配四个）、一个开方槽。可选独立加减通路 | `ISA.md` §3.3/§5.2 | `shader/inst.cpp`(`fp_r`/`fp_fma`) |
 | **矩阵引擎** | `C = A×B (+C)`,INT8→INT32,重量化(待定) | `CMDS.md` §6.11 | [8×8 RTL](../hw/rtl/tensor/README.md) 和 `sim/simulator/src/cp.cpp` |
 | **2D 引擎** | 填充/位块传送/三角形光栅化/混合/ROP 写缓冲;RTL 最小版做 FILL/BLIT/DRAW/SET_REG/FLUSH(含目标读+混合) | `GFX.md` §1–§9 | `sim/simulator/2D-engine/gfx2d.cpp` + **独立 Python 参考模型** `sim/simulator/tests/gfx2d_ref.py`;RTL `hw/rtl/gfx2d/` |
 | **3D 引擎**（模型） | 齐次顶点 → 透视除法/视口/背面剔除/深度/透视校正；`0x1A–0x1C` | `GFX.md` §10 | `sim/simulator/3D-engine/gfx3d.cpp` + **独立 Python 参考模型** `sim/simulator/tests/gfx3d_ref.py`；RTL 未实现（§3.6） |
@@ -74,7 +74,7 @@
 | `0x8000_0000` 起 | — | 外部 DDR(上板) | 所有主口 |
 | 映射空洞 | — | 内核访问触发 RTL 的 `NO_MEM_REGION` | 模拟器可用 `--strict-mem` 检查未知区 |
 
-默认仿真 SoC 将 CP 和两个 SM 接到 32 位 A 口，2D 独占 64 位 B 口。两口共享 32 MiB RAM，`DDR_BASE` 对应局部偏移 16 MiB。验证地址时需同时检查全局区间和 [loc_addr](../sim/run-sim/rtl/gpu_system.sv) 转换后的物理范围。C++ 模型使用稀疏内存，严格检查默认帧缓冲的 8 MiB 窗口，RTL 则把 `FB_BASE` 到 `DDR_BASE` 之间的地址译成帧缓冲及驱动区。两者的容量检查不同。
+默认仿真 SoC 将 CP、两个 SM 和矩阵引擎接到 32 位 A 口。2D 与 GEMV 共享 64 位 B 口读通道。两口共享 32 MiB RAM，`DDR_BASE` 对应局部偏移 16 MiB。验证地址时需同时检查全局区间和 [loc_addr](../sim/run-sim/rtl/gpu_system.sv) 转换后的物理范围。C++ 模型使用稀疏内存，严格检查默认帧缓冲的 8 MiB 窗口，RTL 则把 `FB_BASE` 到 `DDR_BASE` 之间的地址译成帧缓冲及驱动区。两者的容量检查不同。
 
 - **帧缓冲尺寸/格式**:`FB_BASE` 可配置(复位 `0x1000_0000`);**尺寸与格式是 2D/3D 引擎各自的寄存器**
   (2D 的 `FB_WIDTH/HEIGHT/STRIDE/FORMAT` 经 `2D_SET_REG` 写,`GFX.md` §3;3D 的经 `3D_SET_REG` 写,
@@ -148,7 +148,7 @@
 1. **发射**:每周期从"就绪"的 warp 里挑 1 个发射(FGMT);每 SM 每周期 1 条 warp 指令 = 最多 8 条 lane 指令。
 2. **访存**:地址必须 4B 对齐(否则 `BAD_ALIGN`);被谓词屏蔽的 lane **不产生请求**;
    同地址合并为广播、连续地址合并为 burst(ISA §3.2 的四种情形)。
-3. **共享内存**:每 SM 16KB、8 bank × 32b;`bar.sync` 之前写入的数据对放行后的所有 lane 可见
+3. **共享内存**:每 SM 16KB、8 bank × 32b;`bar.sync` 或 `bar.sm` 之前写入的数据对本 SM 放行后的所有 lane 可见
    (由写合并缓冲的冲刷保证,§3.4)。
 4. **分支与栈**:`ipdom` 写 recov 寄存器,`br.simt` 用后清 valid;发散压 8 深栈,`PC == recov_pc` 时切路径(ISA §2.3.3)。
 5. **错误即停机**:ISA §2.6 的每条错误都置错误码 + `FAULT_PC` 并停止取指,不"尽力而为"。
@@ -165,6 +165,8 @@
 
 首版采用有符号 INT8 输入、INT32 输出，支持 `C_ACCUM` 和 `B_TRANSPOSED`。`REQUANT` 未实现，置位返回 `CMD_ERROR`。量化字段见 CMDS.md §6.11。跨引擎可见性依靠完成事件与 `FENCE`。
 
+**GEMV 供数**　默认启用 `WIDE_GEMV` 和 `PIPE_GEMV`。权重基址与行跨度按 8 B 对齐时使用 B 口读，满 8 列块的最后一列可每拍直接发射点积。单段、紧凑、整块、无累加并能确认权重与结果区域分离时，32 B 缓冲保存上一块输出，A 口写回与下一块 B 口读取并行。其余配置见[回退条件](../hw/rtl/tensor/README.md)。
+
 **顶层接线**　按引擎号选择头、载荷和 ready。GEMM 使用 `eng_err_clr[1]`，2D 使用 `[0]`。最后一笔写响应成功后置 DONE。失败时引擎报告错误，CP 进入 `ENGINE_FAULT`，不递增信号量。
 
 **推理路径**　[TinyGPT](TINYGPT.md) 经 CP 提交每层四个投影和末行词表投影。C 级由 SM 计算嵌入、归一化、激活量化、还原、残差、注意力与 GELU，KV 保存在 DDR。主机分词、加载、编排并从读回的 logits 采样。保留 B 级主机维护 KV 的对照入口。
@@ -173,8 +175,8 @@
 
 | 方向 | 端口 | 说明 |
 |---|---|---|
-| in | `master_req/rsp`(多主) | CP、SM0、SM1 和 GEMM 在 A 口仲裁，2D 走独立 B 口 |
-| — | 写合并缓冲 | 每 SM 一个(8 项 × 32B 行):`st.g` 先入缓冲、按行按字合并;写引擎空闲时按行写出,`exit`/`bar.sync` 等它排空且写通路回空闲才算可见。正在交给写引擎的那一项不再接受合并 |
+| in | `master_req/rsp`(多主) | CP、SM0、SM1 和 GEMM 在 A 口仲裁，2D 和 GEMV 共用 B 口读通道 |
+| — | 写合并缓冲 | 每 SM 一个(8 项 × 32B 行):`st.g` 先入缓冲、按行按字合并;写引擎空闲时按行写出,`exit`/`bar.sync`/`bar.sm` 等它排空且写通路回空闲才算可见。正在交给写引擎的那一项不再接受合并 |
 | — | 共享内存 / 指令 SRAM | 共享内存 16KB/SM;指令 SRAM 2×16KB/SM(双 bank)，[镜像装载限制](CMDS.md#64-load_kernel-与内核镜像头) 见命令手册。物理上 SM 私有(文件在 `hw/rtl/mem/`,由 SM 顶层实例化) |
 
 **契约**:
@@ -184,7 +186,7 @@
 3. 区域解码(MMIO 窗口 / 常量区 / 镜像区 / 信号量区 / 帧缓冲 / DDR)与"内核访问 MMIO = `MMIO_ACCESS` 错误"
    的判定口径见 `CMDS.md` §7.2/§8.2。
 
-4. 仿真系统的 32 位 AXI 仲裁器连接 CP、SM0、SM1、GEMM，2D 独占另一条 64 位端口。
+4. 仿真系统的 32 位 AXI 仲裁器连接 CP、SM0、SM1、GEMM，64 位 B 口写通道供 2D 使用，读通道在 2D 和 GEMV 间按突发轮转，直到 RLAST 握手才释放。
    读写各允许一笔事务。AR、AW 首次展示 VALID 后分别锁定主设备，直至各自握手。
    反压期间上游保持请求，仲裁器保持地址、ID、LEN、SIZE 和 BURST，READY 只转给对应主设备。
    新到达的 CP 请求在下一次仲裁时优先。读归属保持到 RLAST 握手，写归属保持到 B 握手。
@@ -227,7 +229,7 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 1. 顶点 `32B = 8×f32`；`vtx_addr` 4B 对齐（GFX §10.4.3），`vtx_count` 必须是 3 的倍数。
 2. 完成：`3D_STATUS.DONE=1` 且 `BUSY=0` 且 `ERROR=0`；无错 ⇒ `SEM[id] += 1` + `IRQ_3D_DONE`。
 3. 与 2D 一样**没有缓存一致性**；跨引擎可见性靠“完成 + `FENCE`”（`CMDS.md` §10.3）。
-4. **RTL 未实现**：`hw/rtl` 里没有 3D 引擎，CP 译码里 `0x1A–0x1C` 仍是保留区；`axi_arb` 当前连接 CP 和两个 SM，2D 独占 B 口。接入 3D 时需要重新规划读写带宽和仲裁（GFX §8）。
+4. **RTL 未实现**：`hw/rtl` 里没有 3D 引擎，CP 译码里 `0x1A–0x1C` 仍是保留区；`axi_arb` 当前连接 CP、两个 SM 和 GEMM，2D 与 GEMV 共用 B 口读通道。接入 3D 时需要重新规划读写带宽和仲裁（GFX §8）。
 5. **精度**：v1 是 FP32 确定性算法（GFX §10.10），参考模型与 C++ 模型逐位对拍；RTL 不能用
    double 中间量，也不能在未登记的情况下换成倒数近似。
 
@@ -242,7 +244,7 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 数据宽度 | 32b;访存只支持字对齐(byte/half 见 §7-5) | `ISA.md` §3.2、`ISA.md` §10 |
 | 错误语义 | 能用一个比较器换来的"报错即定位"一律换;**不静默继续** | `ISA.md` D14 |
 | 性能模型 | 每 SM 每周期 1 条(FGMT);发散块两条路径串行;2D/3D 像素流水为固定功能，取舍见 `GFX.md` §8 | `ISA.md` §8.1、`GFX.md` §8 |
-| 内存主口 | CP/SM 32b AXI4 + 2D 专用 64b AXI;更宽主口/多 outstanding 列入 §7-14 | 本文档 §3.4、`GFX.md` §8 |
+| 内存主口 | CP/SM/GEMM 32b AXI4 + 2D/GEMV 64b AXI;更宽主口/多 outstanding 列入 §7-14 | 本文档 §3.4、`GFX.md` §8 |
 | 完成语义 | 只有 `exit` 之后的 `SM_DONE` 才算完成(不能用"发射完毕"代替) | `ISA.md` §2.5 |
 
 **实测基线**：功能模拟器只用于验证发射模型与相对趋势，不作为签核数据；具体周期/像素数随实现
@@ -336,5 +338,7 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 | 28 | v0.29 | 记录单 MAC 实现、四主 AXI 仲裁、命令分派、写回与故障语义。 |
 | 29 | v0.30 | 记录固定 8×8 阵列、片上复用、突发边界与 TinyGPT 联合推理分工。 |
 | 30 | v0.31 | §3.3 增加 GEMV 切换条件、合并读取与 SM 前向的分工。 |
+| 31 | v0.32 | SM 内屏障、双除法槽和可选加减通路。 |
+| 32 | v0.33 | GEMV 宽读与写回重叠，B 口按突发共享，SM 可选四个除法槽。 |
 
 > 每条改动的理由与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

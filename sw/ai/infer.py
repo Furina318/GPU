@@ -13,12 +13,13 @@ import sys
 import tempfile
 import time
 
-from profile_sm import ATTENTION_MODES, OP_MODES, profile
+from profile_sm import ATTENTION_MODES, NORM_MODES, OP_MODES, profile
 
 HERE = Path(__file__).resolve().parent
 BUILD = HERE / "build"
 SIM = HERE.parent.parent / "sim/simulator/build/tinygpt-run"
 RTL = HERE.parent.parent / "sim/run-sim/build/ai/run_sim"
+RTL_ADD = RTL.parent.parent / "ai-add/run_sim"
 
 
 def tokenizer_for(model):
@@ -121,17 +122,25 @@ def run(args):
         raise ValueError("top-p 范围为 (0,1]，截断采样需指定正的 temperature")
     if not 0 <= args.seed < 2**32 or not 0 <= args.no_repeat_ngram <= 128:
         raise ValueError("seed 应为 32 位无符号数，no-repeat-ngram 范围为 0 到 128")
+    if (args.extra_fadd or args.div_slots != 2) and args.backend != "rtl":
+        raise ValueError("--extra-fadd 和非默认 --div-slots 需要 --backend rtl")
     model, preset, ids, steps, tokenizer, prompt = request(args)
+    if args.norm != "strict" and (preset != "v1" or args.ops not in ("fused", "columns")):
+        raise ValueError("tree 和 fast 只适用于 v1 的单行融合路径，请使用 --ops fused 或 columns")
     args.output.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix=args.backend+"-", dir=args.output)).resolve()
     if not args.no_build:
-        run_logged(["make", "-s", "--no-print-directory", "-C", HERE, args.backend],
+        run_logged(["make", "-s", "--no-print-directory", "-C", HERE, args.backend,
+                    f"EXTRA_FADD={int(args.extra_fadd)}", f"DIV_SLOTS={args.div_slots}"],
                    directory/"build.log", args.stream)
     if not args.stream:
         print(f"本次目录 {directory}", flush=True)
     (directory/"weights.f32").symlink_to(model/"weights.f32")
     shutil.copyfile(BUILD/"sm.bin", directory/"sm.bin")
-    request_words = [preset, steps, "@"+args.attention, "+"+args.ops, *ids]
+    request_words = [preset, steps, "@"+args.attention, "+"+args.ops]
+    if args.norm != "strict":
+        request_words.append("/"+args.norm)
+    request_words.extend(ids)
     (directory/"sm-request.txt").write_text(" ".join(map(str, request_words))+"\n")
     sampling = dict(temperature=args.temperature, top_p=args.top_p, seed=args.seed,
                     no_repeat_ngram=args.no_repeat_ngram)
@@ -140,7 +149,10 @@ def run(args):
     if args.backend == "sim":
         command = [SIM, "record" if args.verify else "sim", directory]
     else:
-        command = [RTL, "--tinygpt-sm", directory, "--max-cycles", "100000000",
+        binary = RTL_ADD if args.extra_fadd else RTL
+        if args.div_slots == 4:
+            binary = binary.parent.with_name(binary.parent.name + "-div4") / binary.name
+        command = [binary, "--tinygpt-sm", directory, "--max-cycles", "100000000",
                    "--perf-log", directory/"perf.log"]
         if not args.verify:
             command.append("--no-check")
@@ -177,7 +189,8 @@ def run(args):
         raise ValueError("生成 ID 数量不符")
     if args.stream and streamed != result:
         raise ValueError(f"流式输出与设备 ID 不符，详见 {directory/'run.log'}")
-    data = dict(backend=args.backend, attention=args.attention, ops=args.ops, sampling=sampling,
+    data = dict(backend=args.backend, attention=args.attention, ops=args.ops, norm=args.norm,
+                extra_fadd=args.extra_fadd, div_slots=args.div_slots, sampling=sampling,
                 stream=args.stream, char_delay_ms=args.char_delay_ms if args.stream else 0,
                 model=str(model), prompt=prompt, input_ids=ids,
                 generated_ids=result, elapsed_seconds=elapsed, verified=args.verify)
@@ -200,10 +213,16 @@ def main():
     source.add_argument("--prompt-file", type=Path, help="读取 UTF-8 文件，保留换行")
     source.add_argument("--fixture", action="store_true", help="使用模型目录中的固定输入 ID")
     parser.add_argument("--tokens", type=int, help="新 token 数，默认 16，debug 默认 2")
-    parser.add_argument("--attention", choices=ATTENTION_MODES, default="dual",
-                        help="注意力执行方式，默认双 SM 分头，预填充另按行分工")
-    parser.add_argument("--ops", choices=OP_MODES, default="dual",
-                        help="LayerNorm、激活量化、投影还原和 GELU 的并行方式")
+    parser.add_argument("--attention", choices=ATTENTION_MODES, default="history",
+                        help="默认双 SM 分头，v1 单行从第 17 个位置起拆分历史")
+    parser.add_argument("--norm", choices=NORM_MODES, default="strict",
+                        help="单行 LayerNorm，strict 按列累加，tree 单 warp 树形，fast 四 warp 树形")
+    parser.add_argument("--div-slots", type=int, choices=(2, 4), default=2,
+                        help="RTL 每个 SM 的 FP32 除法槽数量，默认 2")
+    parser.add_argument("--extra-fadd", action="store_true",
+                        help="在 RTL 中为每个 SM 增加一条独立的 FP32 加减通路")
+    parser.add_argument("--ops", choices=OP_MODES, default="columns",
+                        help="默认单行按列量化，fused 可回退按行量化")
     parser.add_argument("--temperature", type=float, default=0.0, help="温度，默认 0 为贪心解码")
     parser.add_argument("--top-p", type=float, default=1.0, help="按累计概率保留候选，需正温度")
     parser.add_argument("--seed", type=int, default=42, help="随机采样种子")

@@ -1,7 +1,8 @@
 `include "fpu_config.vh"
 
 module fpu #(
-    parameter ID_WIDTH = 5
+    parameter ID_WIDTH = 5,
+    parameter DIV_SLOTS = 2
 )(
 
     input  wire                clk        ,
@@ -221,45 +222,58 @@ module fpu #(
         .fflags         (fcvt_fflags )
     );
 
-    // 除法单元（单拍组合除法 + 下一拍锁存写回）
-    wire        fdiv_busy;
-    wire        fdiv_wb_valid;
-    wire [ID_WIDTH-1:0] fdiv_wb_id;
-    wire [31:0] fdiv_result;
-    wire [ 4:0] fdiv_fflags;
-
-    fdiv #(
-        .ID_WIDTH (ID_WIDTH)
-    ) u_fdiv (
-        .clk         (clk            ),
-        .rst         (rst            ),
-        .issue_valid (valid & ready & is_fdiv),
-        .issue_id    (fpu_id         ),
-        .op          (fpu_op         ),
-        .rm          (rm             ),
-        .s1_sign     (sign_a         ),
-        .s1_exp      (exp_a          ),
-        .s1_sig      (sig_a          ),
-        .s1_zero     (zero_a         ),
-        .s1_inf      (inf_a          ),
-        .s1_nan      (nan_a          ),
-        .s1_snan     (snan_a         ),
-        .s2_sign     (sign_b         ),
-        .s2_exp      (exp_b          ),
-        .s2_sig      (sig_b          ),
-        .s2_zero     (zero_b         ),
-        .s2_inf      (inf_b          ),
-        .s2_nan      (nan_b          ),
-        .s2_snan     (snan_b         ),
-        .flush       (flush          ),
-        .flush_id    (flush_id       ),
-        .busy_o      (fdiv_busy      ),
-        .wb_ack      (arb_grant[3]   ),
-        .wb_valid    (fdiv_wb_valid  ),
-        .wb_id       (fdiv_wb_id     ),
-        .wb_result   (fdiv_result    ),
-        .wb_fflags   (fdiv_fflags    )
-    );
+    // One request per clock. Each SRT divider holds its own tag and
+    // result until granted. DIV_SLOTS=1 restores the single-divider path.
+    localparam PORTS = 4 + DIV_SLOTS;
+    wire [DIV_SLOTS-1:0] fdiv_busy, fdiv_wb_valid;
+    wire [ID_WIDTH-1:0] fdiv_wb_id [0:DIV_SLOTS-1];
+    wire [31:0] fdiv_result [0:DIV_SLOTS-1];
+    wire [4:0] fdiv_fflags [0:DIV_SLOTS-1];
+    wire [DIV_SLOTS-1:0] div_select = ~fdiv_busy & (fdiv_busy + 1'b1);
+    wire [PORTS-1:0] arb_grant;
+    wire [PORTS*32-1:0] arb_data;
+    wire [PORTS*5-1:0] arb_fflags;
+    wire [PORTS*ID_WIDTH-1:0] arb_id;
+    genvar d;
+    generate
+        for (d = 0; d < DIV_SLOTS; d = d + 1) begin : g_div
+            fdiv #(
+                .ID_WIDTH (ID_WIDTH)
+            ) u_fdiv (
+                .clk         (clk            ),
+                .rst         (rst            ),
+                .issue_valid (valid & ready & is_fdiv & div_select[d]),
+                .issue_id    (fpu_id         ),
+                .op          (fpu_op         ),
+                .rm          (rm             ),
+                .s1_sign     (sign_a         ),
+                .s1_exp      (exp_a          ),
+                .s1_sig      (sig_a          ),
+                .s1_zero     (zero_a         ),
+                .s1_inf      (inf_a          ),
+                .s1_nan      (nan_a          ),
+                .s1_snan     (snan_a         ),
+                .s2_sign     (sign_b         ),
+                .s2_exp      (exp_b          ),
+                .s2_sig      (sig_b          ),
+                .s2_zero     (zero_b         ),
+                .s2_inf      (inf_b          ),
+                .s2_nan      (nan_b          ),
+                .s2_snan     (snan_b         ),
+                .flush       (flush          ),
+                .flush_id    (flush_id       ),
+                .busy_o      (fdiv_busy[d]      ),
+                .wb_ack      (arb_grant[3+d]   ),
+                .wb_valid    (fdiv_wb_valid[d]  ),
+                .wb_id       (fdiv_wb_id[d]     ),
+                .wb_result   (fdiv_result[d]    ),
+                .wb_fflags   (fdiv_fflags[d]    )
+            );
+            assign arb_data[32*(3+d) +: 32] = fdiv_result[d];
+            assign arb_fflags[5*(3+d) +: 5] = fdiv_fflags[d];
+            assign arb_id[ID_WIDTH*(3+d) +: ID_WIDTH] = fdiv_wb_id[d];
+        end
+    endgenerate
 
     // 平方根单元
     wire        fsqrt_busy;
@@ -286,7 +300,7 @@ module fpu #(
         .flush       (flush          ),
         .flush_id    (flush_id       ),
         .busy_o      (fsqrt_busy     ),
-        .wb_ack      (arb_grant[4]   ),
+        .wb_ack      (arb_grant[PORTS-1]   ),
         .wb_valid    (fsqrt_wb_valid ),
         .wb_id       (fsqrt_wb_id    ),
         .wb_result   (fsqrt_result   ),
@@ -367,35 +381,27 @@ module fpu #(
     wire fquick_wb_valid = qk_pend_valid;
     wire fcvt_wb_valid   = cv_pend_valid;
 
-    wire [4:0] arb_valid = {fsqrt_wb_valid, fdiv_wb_valid, fcvt_wb_valid, fquick_wb_valid, fma_wb_valid};
-
-    wire [5*32-1:0]        arb_data;
-    wire [5*5-1:0]         arb_fflags;
-    wire [5*ID_WIDTH-1:0]  arb_id;
+    wire [PORTS-1:0] arb_valid = {fsqrt_wb_valid, fdiv_wb_valid, fcvt_wb_valid, fquick_wb_valid, fma_wb_valid};
 
     assign arb_data[32*0 +: 32]   = fma_result;
     assign arb_data[32*1 +: 32]   = qk_pend_data;
     assign arb_data[32*2 +: 32]   = cv_pend_data;
-    assign arb_data[32*3 +: 32]   = fdiv_result;
-    assign arb_data[32*4 +: 32]   = fsqrt_result;
+    assign arb_data[32*(PORTS-1) +: 32]   = fsqrt_result;
 
     assign arb_fflags[5*0 +: 5] = fma_fflags;
     assign arb_fflags[5*1 +: 5] = qk_pend_fflags;
     assign arb_fflags[5*2 +: 5] = cv_pend_fflags;
-    assign arb_fflags[5*3 +: 5] = fdiv_fflags;
-    assign arb_fflags[5*4 +: 5] = fsqrt_fflags;
+    assign arb_fflags[5*(PORTS-1) +: 5] = fsqrt_fflags;
 
     assign arb_id[ID_WIDTH*0 +: ID_WIDTH] = fma_wb_id;
     assign arb_id[ID_WIDTH*1 +: ID_WIDTH] = qk_pend_id;
     assign arb_id[ID_WIDTH*2 +: ID_WIDTH] = cv_pend_id;
-    assign arb_id[ID_WIDTH*3 +: ID_WIDTH] = fdiv_wb_id;
-    assign arb_id[ID_WIDTH*4 +: ID_WIDTH] = fsqrt_wb_id;
+    assign arb_id[ID_WIDTH*(PORTS-1) +: ID_WIDTH] = fsqrt_wb_id;
 
     // 授予向量同时就是各写回源的确认信号: grant_o 只在 best_valid 时非零,
     // 所以 grant[i] 蕴含 wb_valid_o=1。
-    wire [4:0] arb_grant;
     fpu_arbiter #(
-        .NUM_PORTS  (5),
+        .NUM_PORTS  (PORTS),
         .ID_WIDTH   (ID_WIDTH),
         .DATA_WIDTH (32)
     ) u_fpu_arbiter (
@@ -415,7 +421,7 @@ module fpu #(
     wire op_is_div  = (fpu_op == `FDIV_S );
     wire op_is_sqrt = (fpu_op == `FSQRT_S);
 
-    assign ready = (~op_is_div  | ~fdiv_busy ) &
+    assign ready = (~op_is_div  | ~(&fdiv_busy)) &
                    (~op_is_sqrt | ~fsqrt_busy) &
                    ~fma_busy &
                    qk_free & cv_free;

@@ -64,9 +64,11 @@ Sums host_gemm(const Linear& w, const Quantized& a);
 // Native is the original libm baseline. Shader reproduces the SM polynomial
 // and operation order for offline differential tests only.
 enum class Math { Native, Shader };
+enum class NormOrder { Strict, Tree };  // Tree applies only to single 128-wide rows.
 float shader_exp(float x);
 float shader_tanh(float x);
 Result forward(const Model& model, Cache& cache, const std::vector<int>& ids,
-               const Gemm& gemm = {}, Math math = Math::Native);
+               const Gemm& gemm = {}, Math math = Math::Native,
+               NormOrder order = NormOrder::Strict);
 
 }  // namespace tinygpt

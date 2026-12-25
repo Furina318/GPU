@@ -15,8 +15,9 @@ namespace tinygpt::sm {
 namespace fs = std::filesystem;
 using Word = uint32_t;
 
-enum class AttentionMode { Serial, Reuse, Multi, Heads, Dual };
-enum class OpMode { Single, GeluOnly, Multi, Dual };
+enum class AttentionMode { Serial, Reuse, Multi, Heads, Dual, History };
+enum class OpMode { Single, GeluOnly, Multi, Dual, Fused, Columns };
+enum class NormMode { Strict, Tree, Fast };
 
 struct Request {
     Config cfg;
@@ -24,6 +25,11 @@ struct Request {
     std::vector<int> ids;
     AttentionMode attention = AttentionMode::Serial;  // legacy requests
     OpMode ops = OpMode::Single;
+    NormMode norm = NormMode::Strict;
+
+    NormOrder order() const {
+        return norm == NormMode::Strict ? NormOrder::Strict : NormOrder::Tree;
+    }
 
     explicit Request(const fs::path& dir) {
         std::ifstream f(dir/"sm-request.txt");
@@ -39,14 +45,26 @@ struct Request {
             else if (mode == "@multi") attention = AttentionMode::Multi;
             else if (mode == "@heads") attention = AttentionMode::Heads;
             else if (mode == "@dual") attention = AttentionMode::Dual;
+            else if (mode == "@history") attention = AttentionMode::History;
             else if (mode != "@serial") throw std::invalid_argument("invalid attention mode");
             if (f >> std::ws && f.peek() == '+') {
                 f >> mode;
                 if (mode == "+gelu") ops = OpMode::GeluOnly;
                 else if (mode == "+multi") ops = OpMode::Multi;
                 else if (mode == "+dual") ops = OpMode::Dual;
+                else if (mode == "+fused") ops = OpMode::Fused;
+                else if (mode == "+columns") ops = OpMode::Columns;
                 else if (mode != "+single") throw std::invalid_argument("invalid operator mode");
             }
+        }
+        if (f >> std::ws && f.peek() == '/') {
+            std::string mode;
+            f >> mode;
+            if (mode == "/fast") norm = NormMode::Fast;
+            else if (mode == "/tree") norm = NormMode::Tree;
+            else if (mode != "/strict") throw std::invalid_argument("invalid norm mode");
+            if (norm != NormMode::Strict && ((ops != OpMode::Fused && ops != OpMode::Columns) || cfg.width != 128))
+                throw std::invalid_argument("tree and fast LayerNorm require v1 and +fused or +columns");
         }
         while (f >> std::ws && !f.eof()) {
             int id;
@@ -78,13 +96,17 @@ class Forward {
     static constexpr Word kv = base+0x200000, x = base+0x300000, y = base+0x310000;
     static constexpr Word work = base+0x320000, scales = base+0x360000;
     static constexpr Word tokens = base+0x361000, logits = base+0x362000;
-    enum Op { Embed, NormOp, Quant, Post, Gelu, Attention, AppendKV };
+    // Four disjoint 128-position score rows, after the 1024 logits.
+    static constexpr Word scores = base+0x363000;
+    enum Op { Embed, NormOp, Quant, Post, Gelu, Attention, AppendKV, NormQuant,
+              ScoreHalf, GatherScores, NormTree, PeakGelu, QuantColumns };
     gpu::driver::CpPort& port;
     gpu::api::Gpu gpu;
     const Model& model;
     const Word d, hd, context;
     const AttentionMode mode;
     const OpMode ops;
+    const NormMode norm_mode;
     const uint64_t budget;
     GemmLayout layout;
     Word next = base+0x100000, position;
@@ -119,7 +141,8 @@ class Forward {
     }
 
     void launch(Op op, const std::vector<Word>& args, Word warps=1) {
-        const char* names[] = {"embed","norm","quant","post","gelu","attention","append_kv"};
+        const char* names[] = {"embed","norm","quant","post","gelu","attention","append_kv","norm_quant",
+                               "score_half","gather_scores","norm_tree","peak_gelu","quant_columns"};
         auto start = ticks;
         submit(gpu::cmd::params(0,args));
         submit(gpu::cmd::launch(gpu.image().entry_off + 4*op,warps,gpu.image().flags));
@@ -128,7 +151,8 @@ class Forward {
     }
 
     bool dual_attention() const {
-        return mode == AttentionMode::Heads || mode == AttentionMode::Dual;
+        return mode == AttentionMode::Heads || mode == AttentionMode::Dual ||
+               mode == AttentionMode::History;
     }
 
     Word capacity(Op op) const {
@@ -150,30 +174,60 @@ class Forward {
         const bool parallel = mode != AttentionMode::Serial && mode != AttentionMode::Reuse;
         // Decode owns whole heads. Split prefill alternates query rows between
         // SMs, with a completed KV append before reading another warp's data.
-        const bool split = mode == AttentionMode::Dual && rows > 1;
+        const bool split = (mode == AttentionMode::Dual || mode == AttentionMode::History) && rows > 1;
+        const bool history = mode == AttentionMode::History && rows == 1 &&
+                             heads == 4 && hd == 32 && length >= 16;
         const Word slots = !parallel ? 1 : (dual_attention() && !split ? heads/2 : heads);
         const Word warps = slots + (dual_attention() ? gpu::cfg::WARPS_PER_SM : 0);
         const Word batch = parallel ? heads : 1;
         for (Word h=0; h<heads; h+=batch) {
             Word key = layer_base+4*h*context*hd;
-            const std::vector<Word> args = {
+            std::vector<Word> args = {
                 work+4*h*hd, key, key+4*context*d, y+4*h*hd, Word(length), rows,
                 4*d, 4*hd, bits(1.f/std::sqrt(float(hd))), 4*context*hd,
                 slots, split ? 0 : slots, split, mode != AttentionMode::Serial,
                 gpu::cfg::WARPS_PER_SM};
             if (split) launch(AppendKV,args,warps);
-            launch(Attention,args,warps);
+            if (history) {
+                // Cut on a 32-byte boundary. Only the upper worker appends
+                // the new KV. A completed launch publishes both score ranges.
+                const Word cut = ((length+1+8)/16)*8;
+                args.push_back(scores);
+                auto parts = args;
+                parts[11] = cut;
+                launch(ScoreHalf,parts,2*heads);
+                launch(GatherScores,args,warps);
+            } else {
+                launch(Attention,args,warps);
+            }
         }
     }
 
-    void normalize(const Norm& norm, Word input, Word rows) {
-        const Word warps = std::min(rows,capacity(NormOp));
-        launch(NormOp,{input,y,params.at(&norm.scale),params.at(&norm.bias),rows,d,warps},warps);
+    // The eight local peaks live in the unused gap before the token buffer.
+    static constexpr Word peaks = scales + 2048;
+    bool columns(Word rows) const {
+        return ops == OpMode::Columns && d == 128 && rows == 1 && gpu::cfg::WARPS_PER_SM == 4;
     }
 
-    void project(const Linear& w, Word input, Word output, Word rows, Word residual=0) {
+    void project(const Linear& w, Word input, Word output, Word rows, Word residual=0,
+                 const Norm* norm=nullptr) {
         const Word packers = std::min(rows,capacity(Quant));
-        launch(Quant,{input,GemmLayout::a_addr,scales,rows,Word(w.k),packers},packers);
+        if (norm && (ops == OpMode::Fused || ops == OpMode::Columns) && rows == 1 && d == 128) {
+            const Word warps = norm_mode == NormMode::Fast ? 4 : 1;
+            const Op op = norm_mode == NormMode::Strict ? NormQuant : NormTree;
+            launch(op,{input,GemmLayout::a_addr,params.at(&norm->scale),
+                       params.at(&norm->bias),rows,d,warps,scales},warps);
+        } else {
+            if (norm) {
+                launch(NormOp,{input,y,params.at(&norm->scale),params.at(&norm->bias),
+                               rows,d,packers},packers);
+                input = y;
+            }
+            if (columns(rows) && !norm && (w.k == 128 || w.k == 512)) {
+                const Word warps = w.k == 512 ? 8 : 4;
+                launch(QuantColumns,{input,GemmLayout::a_addr,scales,Word(w.k),peaks},warps);
+            } else launch(Quant,{input,GemmLayout::a_addr,scales,rows,Word(w.k),packers},packers);
+        }
         auto start = ticks;
         submit(layout.descriptor(w,rows));
         finish(w.name,start);
@@ -197,10 +251,11 @@ public:
     Forward(const fs::path& dir, const Model& m, gpu::driver::CpPort& p, uint64_t limit,
             const uint64_t& cycles, std::ofstream& log, std::ofstream& raw, const Request& req)
         : port(p), gpu(p), model(m), d(m.cfg.width), hd(d/m.cfg.heads), context(m.cfg.context),
-          mode(req.attention), ops(req.ops), budget(limit), layout(m,[&p](Word a,Word v){p.poke(a,v);}),
+          mode(req.attention), ops(req.ops), norm_mode(req.norm), budget(limit), layout(m,[&p](Word a,Word v){p.poke(a,v);}),
           trace(log), integers(raw), ticks(cycles) {
         const bool both = dual_attention() || capacity(Gelu) > gpu::cfg::WARPS_PER_SM;
-        if ((both && gpu::cfg::NUM_SM < 2) || gpu::cfg::WARPS_PER_SM > 4 ||
+        if ((norm_mode == NormMode::Fast && gpu::cfg::WARPS_PER_SM != 4) ||
+            (both && gpu::cfg::NUM_SM < 2) || gpu::cfg::WARPS_PER_SM > 4 ||
             (mode != AttentionMode::Serial && mode != AttentionMode::Reuse &&
              d/hd > gpu::cfg::WARPS_PER_SM))
             throw std::invalid_argument("unsupported SM or warp configuration for request");
@@ -237,21 +292,19 @@ public:
                       position+4*d*length,x,rows,d});
         Word layer_base = kv;
         for (const auto& b : model.blocks) {
-            normalize(b.ln1,x,rows);
-            project(b.qkv,y,work,rows);
+            project(b.qkv,x,work,rows,0,&b.ln1);
             attend(layer_base,rows);
             project(b.out,y,x,rows,x);
-            normalize(b.ln2,x,rows);
-            project(b.up,y,work,rows);
+            project(b.up,x,work,rows,0,&b.ln2);
             const Word warps = column_warps(Gelu, rows*4*d);
-            launch(Gelu,{work,rows*4*d,warps},warps);
+            if (columns(rows)) launch(PeakGelu,{work,rows*4*d,warps,peaks},warps);
+            else launch(Gelu,{work,rows*4*d,warps},warps);
             project(b.down,work,x,rows,x);
             if (layers.is_open()) dump(layers,x,rows*d);
             trace.flush();
             layer_base += 8*context*d;
         }
-        normalize(model.final_norm,x+4*(rows-1)*d,1);
-        project(emb,y,logits,1);
+        project(emb,x+4*(rows-1)*d,logits,1,0,&model.final_norm);
         length += rows;
         Floats values(emb.n);
         for (int j=0; j<emb.n; ++j) {

@@ -344,7 +344,7 @@ bool Machine::step_warp(int wid) {
     if (!launched_)        { LogW("还没有内核在运行, 无法单步"); return false; }
     if (sm[smid].halted()) { LogW("warp %d 所在 SM%d 已因 %s 停机", wid, smid, sm_err_name(sm[smid].error)); return false; }
     if (!w.alive)          { LogW("warp %d 已 exit, 无法单步", wid); return false; }
-    if (w.stalled)         { LogW("warp %d 正在 bar.sync 等待(generation=%u), 无法单步", wid, sm[smid].generation); return false; }
+    if (w.stalled)         { LogW("warp %d 正在屏障处等待(generation=%u), 无法单步", wid, sm[smid].generation); return false; }
 
     uint32_t inst = 0;
     MemErr fe = MemErr::NONE;
@@ -416,7 +416,7 @@ void Machine::barrier_arrive(int smid, int wid) {
     SmState& s = sm[smid];
     ++s.arrived;
     ++stats.barriers;
-    LogD("warp %d 到达 bar.sync: SM%d arrived=%d/%d gen=%u", wid, smid, s.arrived, s.resident, s.generation);
+    LogD("warp %d 到达 SM 屏障: SM%d arrived=%d/%d gen=%u", wid, smid, s.arrived, s.resident, s.generation);
     if (s.arrived >= s.resident) {
         s.arrived = 0;
         ++s.generation;
@@ -424,7 +424,7 @@ void Machine::barrier_arrive(int smid, int wid) {
             Warp& w = warps[smid * WARPS_PER_SM + i];
             if (w.alive && w.stalled) {
                 w.stalled = false;
-                LogD("warp %d 从 bar.sync 释放(gen=%u)", w.wid, s.generation);
+                LogD("warp %d 从 SM 屏障释放(gen=%u)", w.wid, s.generation);
             }
         }
     } else {
@@ -444,7 +444,7 @@ bool Machine::barrier_deadlock(std::string* why) const {
         if (alive > 0 && stalled == alive) {
             if (why)
                 *why = "SM" + std::to_string(s) + ": " + std::to_string(alive) +
-                       " 个存活 warp 全部卡在 bar.sync, 但 barrier 要求常驻的 " +
+                       " 个存活 warp 全部卡在 bar.sync/bar.sm, 但 barrier 要求常驻的 " +
                        std::to_string(sm[s].resident) + " 个 warp 全部到达(现到 " +
                        std::to_string(sm[s].arrived) + ") —— 已 exit 的 warp 不会再到达";
             return true;
@@ -603,10 +603,10 @@ bool Machine::execute_one(Warp& w, const DecodedInst& d, uint32_t& next_pc, uint
         return true;
     }
 
-    // ── bar.sync(§2.4) ──
+    // ── bar.sync/bar.sm(§2.4) ──
     if (d.is_barrier) {
         if (w.active_mask != 0xFF || !w.stack.empty()) {
-            LogE("warp %d 在发散状态下执行 bar.sync(active_mask=0x%02x, 栈深 %d) ⇒ BAR_DIVERGENT"
+            LogE("warp %d 在发散状态下执行屏障指令(active_mask=0x%02x, 栈深 %d) ⇒ BAR_DIVERGENT"
                  "(死锁比报错难查一个数量级, 所以这里硬报错)", w.wid, w.active_mask, w.stack.top);
             sm_error(smid, SmErr::BAR_DIVERGENT, pc, w.wid);
             return false;

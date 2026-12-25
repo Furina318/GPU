@@ -13,7 +13,9 @@
 
 module core import core_pkg::*; #(
     parameter int WARPS = `WARPS_PER_SM,
-    parameter int LANES = `WARP_SIZE
+    parameter int LANES = `WARP_SIZE,
+    parameter bit EXTRA_FADD = 1'b0,
+    parameter int DIV_SLOTS = 2
 ) (
     input  wire                    clk            ,
     input  wire                    rst            ,
@@ -214,7 +216,11 @@ module core import core_pkg::*; #(
     logic                    fpu_any, fpu_rdy, fpu_out;
     logic [WARPS_W-1:0]      fpu_sel, fpu_ptr;
     logic [FPU_TAG_W-1:0]    fpu_id_o;
-    logic [4:0]              fpu_fflags_unused;
+    logic [WARPS-1:0]        main_req, add_req;
+    logic [WARPS_W-1:0]      add_sel;
+    logic                    add_out;
+    logic [FPU_TAG_W-1:0]    add_id_o;
+    logic [31:0]             add_result;
 
     // 共享端口的轮转仲裁: 从 ptr 之后开始, 找第一个请求者。
     // 取指口与 FPU 口共用这一段 —— 两处原本各写一份循环, 只差一个起始偏移。
@@ -229,10 +235,14 @@ module core import core_pkg::*; #(
         end
     endfunction
 
-    assign fpu_any = |f_req;
+    // Each warp waits for all lanes of one FP instruction before issuing
+    // another. Pinning the whole instruction to one port means the two
+    // writebacks can never target the same warp, even with variable latencies.
+    assign main_req = f_req & ~add_req;
+    assign fpu_any = |main_req;
     logic fpu_locked;
     logic [WARPS_W-1:0] fpu_hold;
-    assign fpu_sel = fpu_locked ? fpu_hold : rr_pick(f_req, fpu_ptr);
+    assign fpu_sel = fpu_locked ? fpu_hold : rr_pick(main_req, fpu_ptr);
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -257,7 +267,7 @@ module core import core_pkg::*; #(
         fpu_req_packed.src3 = f_src3[fpu_sel];
     end
 
-    fpu #(.ID_WIDTH(FPU_TAG_W)) u_fpu (
+    fpu #(.ID_WIDTH(FPU_TAG_W), .DIV_SLOTS(DIV_SLOTS)) u_fpu (
         .clk       (clk           ),
         .rst       (rst           ),
         .valid     (fpu_any       ),
@@ -270,6 +280,55 @@ module core import core_pkg::*; #(
         .fpu_id_o  (fpu_id_o      ),
         .fpu_rsp   (fpu_rsp_packed)
     );
+
+    // Optional independent FADD/FSUB port. Reuse the exact FMA rounding and
+    // special cases with fixed op (1 * a + (+/-b)). No writeback arbitration.
+    if (EXTRA_FADD) begin : g_fadd
+        logic [WARPS_W-1:0] ptr;
+        wire [31:0] a = f_src1[add_sel];
+        wire [31:0] b = f_src2[add_sel];
+        wire subtract = f_op[add_sel] == FPU_FSUB;
+        wire sign_a, zero_a, inf_a, nan_a, snan_a;
+        wire sign_b, zero_b, inf_b, nan_b, snan_b;
+        wire [8:0] exp_a, exp_b;
+        wire [23:0] sig_a, sig_b;
+
+        assign add_sel = rr_pick(add_req, ptr);
+        always_ff @(posedge clk) begin
+            if (rst) ptr <= WARPS_W'(WARPS-1);
+            else if (|add_req) ptr <= add_sel;
+        end
+
+        /* verilator lint_off PINCONNECTEMPTY */
+        fpu_decoder u_a (
+            .a(a), .sign(sign_a), .exp(exp_a), .sig(sig_a), .is_zero(zero_a),
+            .is_inf(inf_a), .is_nan(nan_a), .is_snan(snan_a),
+            .is_subnormal(), .is_normal(), .is_qnan()
+        );
+        fpu_decoder u_b (
+            .a(b), .sign(sign_b), .exp(exp_b), .sig(sig_b), .is_zero(zero_b),
+            .is_inf(inf_b), .is_nan(nan_b), .is_snan(snan_b),
+            .is_subnormal(), .is_normal(), .is_qnan()
+        );
+        fma_unit #(.ID_WIDTH(FPU_TAG_W)) u_add (
+            .clk(clk), .rst(rst), .issue_valid(|add_req), .issue_id(f_tag[add_sel]),
+            .op(FPU_FADD), .rm(f_rm[add_sel]),
+            .s1_sign(sign_a), .s1_exp(exp_a), .s1_sig(sig_a), .s1_zero(zero_a),
+            .s1_inf(inf_a), .s1_nan(nan_a), .s1_snan(snan_a),
+            .s2_sign(sign_b ^ subtract), .s2_exp(exp_b), .s2_sig(sig_b), .s2_zero(zero_b),
+            .s2_inf(inf_b), .s2_nan(nan_b), .s2_snan(snan_b),
+            .s3_sign(1'b0), .s3_exp('0), .s3_sig('0), .s3_zero(1'b1),
+            .s3_inf(1'b0), .s3_nan(1'b0), .s3_snan(1'b0),
+            .flush(1'b0), .flush_id('0), .wb_ack(1'b1), .busy_o(),
+            .wb_valid(add_out), .wb_id(add_id_o), .wb_result(add_result), .wb_fflags()
+        );
+        /* verilator lint_on PINCONNECTEMPTY */
+    end else begin : g_no_fadd
+        assign add_sel = '0;
+        assign add_out = 1'b0;
+        assign add_id_o = '0;
+        assign add_result = '0;
+    end
 
     assign f_result = fpu_rsp_packed.result;
     /* verilator lint_off UNUSEDSIGNAL */
@@ -516,10 +575,14 @@ module core import core_pkg::*; #(
             end
 
             // FPU 的发起许可与结果路由(每个 warp 一份)
-            assign f_ready[W]    = fpu_any && fpu_rdy && (fpu_sel == WARPS_W'(W));
-            assign f_rsp[W]      = fpu_out &&
-                                   (fpu_id_o[FPU_LANE_W +: WARPS_W] == WARPS_W'(W));
-            assign f_rsp_lane[W] = fpu_id_o[FPU_LANE_W-1:0];
+            assign add_req[W] = EXTRA_FADD && (W % 2 == 1) && f_req[W] &&
+                                (f_op[W] == FPU_FADD || f_op[W] == FPU_FSUB);
+            wire add_return = add_out && (add_id_o[FPU_LANE_W +: WARPS_W] == WARPS_W'(W));
+            wire main_return = fpu_out && (fpu_id_o[FPU_LANE_W +: WARPS_W] == WARPS_W'(W));
+            assign f_ready[W] = (add_req[W] && add_sel == WARPS_W'(W)) ||
+                                (fpu_any && fpu_rdy && fpu_sel == WARPS_W'(W));
+            assign f_rsp[W] = add_return || main_return;
+            assign f_rsp_lane[W] = add_return ? add_id_o[FPU_LANE_W-1:0] : fpu_id_o[FPU_LANE_W-1:0];
             assign f_tag[W]      = {WARPS_W'(W), f_lane[W]};
 
             // ---------------- exu ----------------
@@ -574,7 +637,7 @@ module core import core_pkg::*; #(
                 .fpu_ready      (f_ready[W]),
                 .fpu_rsp_valid  (f_rsp[W]),
                 .fpu_rsp_lane   (f_rsp_lane[W]),
-                .fpu_result     (f_result),
+                .fpu_result     (add_return ? add_result : f_result),
                 .exu_err        (x_exu_err),
                 .exu_err_code   (x_exu_err_code),
                 .exu_busy       (x_exu_busy)

@@ -1,5 +1,14 @@
 ROOT      := $(abspath ../..)
-BUILD     := build
+ifeq ($(EXTRA_FADD),1)
+  BUILD := build/extra-add
+  ADD_FLAGS := "-GEXTRA_FADD=1'b1"
+else
+  BUILD := build
+endif
+ifeq ($(DIV_SLOTS),4)
+  BUILD := $(BUILD)-div4
+  ADD_FLAGS += -GDIV_SLOTS=4
+endif
 VERILATOR := verilator
 CXX       ?= g++
 CXXFLAGS  ?= -O3 -std=c++17
@@ -94,14 +103,14 @@ $(BIN): $(GPU_HEADER) $(GPU_DEFINES) rtl/gpu_system.sv tb_main.cpp $(ROOT)/sw/ai
         $(wildcard $(ROOT)/sw/driver/*.h) $(wildcard $(ROOT)/sw/api/*.h) \
         $(wildcard $(ROOT)/sw/demo/*.h)
 	@mkdir -p $(BUILD)
-	$(VERILATOR) --cc --exe --build $(VERILATOR_FLAGS) \
+	$(VERILATOR) --cc --exe --build $(VERILATOR_FLAGS) $(ADD_FLAGS) \
 	    --top-module gpu_system $(RTL_INC) \
 	    --Mdir $(OBJ_DIR) -o $(abspath $(BIN)) \
 	    perf.vlt $(SRCS) tb_main.cpp $(ROOT)/sw/ai/tinygpt.cpp \
 	    -CFLAGS "$(CXXFLAGS) $(DEFS) -I$(ROOT)/sw" -LDFLAGS "$(LDFLAGS)"
 
 lint: $(GPU_HEADER)
-	$(VERILATOR) --lint-only -Wall --top-module gpu_system $(RTL_INC) $(SRCS)
+	$(VERILATOR) --lint-only -Wall $(ADD_FLAGS) --top-module gpu_system $(RTL_INC) $(SRCS)
 
 images:
 	$(MAKE) -C $(ROOT)/sim/simulator images
@@ -143,10 +152,11 @@ demo-headless: $(BIN)
 	$(RUN) --image anim --warps $(WARPS) --w $(W) --h $(H) \
 	    --box $(BOX) $(if $(FRAMES),--frames $(FRAMES),--frames 60) $(ARGS)
 
+# Named images also resolve from the repository root for nested AI builds.
 check: $(BIN) images
 	@fail=0; for k in clear gouraud abs anim matmul; do \
 		printf '%-10s ' $$k; \
-		if $(RUN) --image $$k --quiet >build/$$k.log 2>&1; then \
+		if (cd "$(ROOT)" && $(RUN) --image $$k --quiet) >build/$$k.log 2>&1; then \
 			echo "校验通过"; \
 		else \
 			echo "✗ 失败(退出码 $$?), 详见 build/$$k.log"; fail=1; \
@@ -175,7 +185,7 @@ bench: $(BIN) images
 .PHONY: bench-gemm bench-gemv
 # Same 64 multipliers and input capacity. Isolate DMA merging and GEMV.
 bench-gemm: $(BUILD)/gemm-sweep.csv
-bench-gemv: bench-gemm $(BUILD)/gemm-fixed.csv $(BUILD)/gemm-merged.csv $(BUILD)/gemm-vector.csv
+bench-gemv: bench-gemm $(BUILD)/gemm-fixed.csv $(BUILD)/gemm-merged.csv $(BUILD)/gemm-vector.csv $(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv
 	python3 $(ROOT)/tb/tests/tensor/compare_gemv.py $(BUILD)
 
 $(BUILD)/gemm-fixed.csv: VECTOR=0
@@ -184,13 +194,18 @@ $(BUILD)/gemm-merged.csv: VECTOR=0
 $(BUILD)/gemm-merged.csv: MERGE=1
 $(BUILD)/gemm-vector.csv: VECTOR=1
 $(BUILD)/gemm-vector.csv: MERGE=1
+$(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv: VECTOR=1
+$(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv: MERGE=1
+$(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv: OVERLAP=1
+$(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv: WIDE=1
+$(BUILD)/gemm-pipe.csv: PIPE=1
 $(BUILD)/gemm-sweep.csv: VECTOR=1
 $(BUILD)/gemm-sweep.csv: MERGE=1
 $(BUILD)/gemm-sweep.csv: OVERLAP=1
 $(BUILD)/gemm-%.csv: $(ROOT)/hw/rtl/tensor/gemm_engine.sv $(ROOT)/tb/tests/tensor/bench_gemm.cpp perf.vlt Makefile
 	@mkdir -p $(BUILD)
 	$(VERILATOR) --cc --exe --build --top-module gemm_engine --Mdir $(BUILD)/gemm_$* \
-	    --build-jobs 2 -Wall -GENABLE_GEMV=$(VECTOR) -GMERGE_READS=$(MERGE) -GOVERLAP_GEMV=$(or $(OVERLAP),0) \
+	    --build-jobs 2 -Wall -GENABLE_GEMV=$(VECTOR) -GMERGE_READS=$(MERGE) -GOVERLAP_GEMV=$(or $(OVERLAP),0) -GWIDE_GEMV=$(or $(WIDE),0) -GPIPE_GEMV=$(or $(PIPE),0) \
 	    -CFLAGS "-O3 -std=c++17 -DVECTOR_MODE=$(VECTOR)" perf.vlt $(filter %.sv %.cpp,$^)
 	$(BUILD)/gemm_$*/Vgemm_engine >$@.tmp
 	mv $@.tmp $@

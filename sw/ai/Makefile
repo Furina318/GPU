@@ -15,9 +15,13 @@ MODEL ?= $(RUN)/$(CASE)
 BACKEND ?= sim
 STREAM ?= 0
 CHAR_DELAY_MS ?= 25
-INFER_FLAGS = --model "$(MODEL)" --backend "$(BACKEND)" $(if $(TOKENS),--tokens "$(TOKENS)") \
+OPS ?= columns
+NORM ?= strict
+DIV_SLOTS ?= 2
+NORM_FLAGS = --ops $(OPS) --norm $(NORM) --div-slots $(DIV_SLOTS) $(if $(filter 1,$(EXTRA_FADD)),--extra-fadd)
+INFER_FLAGS = $(NORM_FLAGS) --model "$(MODEL)" --backend "$(BACKEND)" $(if $(TOKENS),--tokens "$(TOKENS)") \
               $(if $(filter 1,$(STREAM)),--stream --char-delay-ms "$(CHAR_DELAY_MS)")
-RTL_BUILD := build/ai
+RTL_BUILD := build/ai$(if $(filter 1,$(EXTRA_FADD)),-add)$(if $(filter 4,$(DIV_SLOTS)),-div4)
 RTL_BIN := $(RTL)/$(RTL_BUILD)/run_sim
 export CCACHE_DIR ?= $(abspath build/ccache)
 export CCACHE_TEMPDIR ?= $(abspath build/ccache-tmp)
@@ -72,8 +76,8 @@ check-rtl-debug:
 
 .PHONY: sm sim
 sm: build/sm.bin
-# Every shared region is warp-private. No barrier or single-SM requirement.
-build/sm.bin: sm/tinygpt.S Makefile sm/exp.inc sm/sum8.inc ../assembly.py ../gpu_config.py ../../hw/rtl/defines.vh
+# norm_tree and 128-column quantization synchronize within one SM.
+build/sm.bin: sm/tinygpt.S Makefile $(wildcard sm/*.inc) ../assembly.py ../gpu_config.py ../../hw/rtl/defines.vh
 	@mkdir -p build
 	cpp -P -x assembler-with-cpp $< >build/tinygpt.S
 	$(PYTHON) ../assembly.py build/tinygpt.S --format image -o $@
@@ -86,7 +90,7 @@ sim: sm
 rtl: sim rtl-model
 rtl-model:
 	@mkdir -p "$(CCACHE_DIR)" "$(CCACHE_TEMPDIR)"
-	$(MAKE) -C $(RTL) all BUILD=$(RTL_BUILD) TRACE=off THREADS=2 OPT_FAST=-O3
+	$(MAKE) -C $(RTL) all BUILD=$(RTL_BUILD) DIV_SLOTS=$(DIV_SLOTS) TRACE=off THREADS=2 OPT_FAST=-O3
 
 infer:
 	@$(PYTHON) infer.py $(INFER_FLAGS)
@@ -110,10 +114,10 @@ check-sm-debug: sim
 
 check-sm-rtl-debug: rtl
 	$(MAKE) -C $(SIM) test-tinygpt
-	$(PYTHON) infer.py --no-build --fixture --verify --model $(SIM)/build/tinygpt/debug --backend rtl
+	$(PYTHON) infer.py --no-build --fixture --verify --model $(SIM)/build/tinygpt/debug --backend rtl $(NORM_FLAGS)
 
 check-sm-rtl: rtl
-	$(PYTHON) infer.py --no-build --fixture --verify --backend rtl --model "$(MODEL)"
+	$(PYTHON) infer.py --no-build --fixture --verify --backend rtl --model "$(MODEL)" $(NORM_FLAGS)
 
 test-sm: check-sm-debug
 	$(PYTHON) ../../tb/tests/transformer/test_sm.py
@@ -125,9 +129,33 @@ test-prompt: sim
 PRESET ?= debug
 bench-attention bench-ops: rtl
 	$(MAKE) -C $(SIM) test-tinygpt
-	$(PYTHON) bench_attention.py --preset $(PRESET) $(if $(filter bench-ops,$@),--operators)
+	$(PYTHON) bench_attention.py --rtl $(RTL_BIN) --preset $(PRESET) $(if $(filter bench-ops,$@),--operators)
 
 check-sm: sim
 	@set -e; for name in prompt0 prompt1 prompt2; do \
-	    $(PYTHON) infer.py --no-build --fixture --verify --model "$(RUN)/$$name"; \
+	    $(PYTHON) infer.py --no-build --fixture --verify --model "$(RUN)/$$name" --ops $(OPS) --norm $(NORM); \
 	done
+
+.PHONY: bench-warp bench-warp-rtl
+bench-warp: sim
+bench-warp-rtl: rtl
+bench-warp bench-warp-rtl:
+	$(PYTHON) bench_warp.py --model "$(MODEL)" $(if $(filter bench-warp-rtl,$@),--rtl $(RTL_BIN))
+
+.PHONY: bench-history
+bench-history: rtl
+	$(PYTHON) bench_history.py --rtl $(RTL_BIN)
+
+.PHONY: bench-norm
+bench-norm: rtl
+	$(PYTHON) bench_norm.py --rtl $(RTL_BIN)
+
+.PHONY: rtl-add bench-norm-add
+rtl-add:
+	$(MAKE) rtl-model EXTRA_FADD=1
+bench-norm-add: sim rtl-add
+	$(PYTHON) bench_norm.py --rtl $(RTL)/build/ai-add$(if $(filter 4,$(DIV_SLOTS)),-div4)/run_sim
+
+.PHONY: bench-quant
+bench-quant: rtl
+	$(PYTHON) bench_quant.py --rtl $(RTL_BIN)

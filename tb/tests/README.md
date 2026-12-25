@@ -1,13 +1,13 @@
 # 测试目录
 
-以 [DUT 注册表](../harness/duts.py) 的 `essential` 为准。`make -C tb list` 显示所有配置，`make -C tb test` 选择默认集，`make -C tb test-all` 覆盖全部配置。默认集有 14 个 DUT、183 项测试，全量有 34 个 DUT、295 项测试。
+以 [DUT 注册表](../harness/duts.py) 的 `essential` 为准。`make -C tb list` 显示所有配置，`make -C tb test` 选择默认集，`make -C tb test-all` 覆盖全部配置。默认集有 14 个 DUT、188 项测试，全量有 36 个 DUT、335 项测试。
 
 | 目录 | 默认 DUT | 全量额外覆盖 |
 |---|---|---|
-| [core](core/) | core、fetch、simt_stack | fetch_imem、simt_stack_ovf |
+| [core](core/) | core、fetch、simt_stack | core_fadd、fetch_imem、simt_stack_ovf |
 | [mem](mem/) | global_mem、lsu、shared_mem、axi_arb、axi_arb_stall | instr_mem、lsu_coalescer、lsu_scheduler、wcb、mem_map、cp_adapter、global_mem_axi、axi_width_up、axi_arb_four |
 | [cp](cp/) | cp、cmd_cache | crc32_word |
-| [fpu](fpu/) | fpu、fcvt | fpu_decoder、fpu_arbiter、fpu_arbiter_5 |
+| [fpu](fpu/) | fpu、fcvt | fpu_decoder、fpu_arbiter、fpu_arbiter_5、fpu_arbiter_6 |
 | [gfx2d](gfx2d/) | gfx2d、gfx2d_rop64 | gfx2d64、gfx2d_interp、soc_2d |
 | [tensor](tensor/) | — | gemm、soc_gemm |
 
@@ -34,4 +34,4 @@ make -C tb dut DUT=soc_2d TEST=test_2d_error_clear_isolation
 
 按主要验证对象放置。核心回归覆盖从 4 个 warp 缩减到 1 个 warp 的连续启动。图形改动补跑 `make -C tb diff-2d`。性能断言优先检查增量或上界，复现实验用的绝对周期与配置一并保存。
 
-保留 [CP 命令分派](cp/test_cp.py) 和 [关闭 GEMM 的 SoC](gfx2d/test_soc_2d.py) 两条路径。[独立 GEMM](tensor/test_gemm.py) 验证第八列在两个数据拍之间跨页、发射后读错误、随机反压、两种 B 布局、非整块、K 分段、跨 4 KiB、跨距和累加。[集成配置](tensor/test_soc_gemm.py) 检查写回、清错、复位、连续 65 次提交回卷和 SM 可见性。`make -C sim/run-sim bench-gemm` 另测 45 组形状。`make -C sw/ai check-rtl-debug` 以固定权重测试 SoC 联合生成。新增 DUT 的注册方法见 [测试指南](../README.md#adding-a-dut)。
+保留 [CP 命令分派](cp/test_cp.py) 和 [关闭 GEMM 的 SoC](gfx2d/test_soc_2d.py) 两条路径。[独立 GEMM](tensor/test_gemm.py) 验证 64 位读和 32 位回退、读写并行故障、第八列在两个数据拍之间跨页、发射后读错误、随机反压、两种 B 布局、非整块、K 分段、跨 4 KiB、跨距和累加。[集成配置](tensor/test_soc_gemm.py) 检查 64 位权重读取、与异步 BLIT 同时读取、越界响应、写回、清错、复位、连续 65 次提交回卷和 SM 可见性。`make -C sim/run-sim bench-gemm` 另测 45 组形状。`make -C sw/ai check-rtl-debug` 以固定权重测试 SoC 联合生成。新增 DUT 的注册方法见 [测试指南](../README.md#adding-a-dut)。

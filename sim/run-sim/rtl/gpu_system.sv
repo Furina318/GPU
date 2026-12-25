@@ -12,7 +12,11 @@ endfunction
 
 module gpu_system #(
     parameter int DDR_WORDS = 1 << 23,
-    parameter bit HAS_GEMM = 1'b1
+    parameter bit HAS_GEMM = 1'b1,
+    parameter bit EXTRA_FADD = 1'b0,
+    parameter int DIV_SLOTS = 2,
+    parameter bit WIDE_GEMV = 1'b1,
+    parameter bit PIPE_GEMV = 1'b1
 ) (
     input  wire clk,
     input  wire rst,
@@ -224,7 +228,7 @@ module gpu_system #(
     wire [3:0] sm0_warps = cp_launch_warps > `WARPS_PER_SM ? 4'(`WARPS_PER_SM) : cp_launch_warps;
     wire [3:0] sm1_warps = cp_launch_warps - sm0_warps;
 
-    core u_core0 (
+    core #(.EXTRA_FADD(EXTRA_FADD), .DIV_SLOTS(DIV_SLOTS)) u_core0 (
         .err_clr        (cp_sm_err_clr[0]),
         .clk            (clk                  ), 
         .rst(fabric_rst),
@@ -263,7 +267,7 @@ module gpu_system #(
         .mem_busy       (sm_core_busy[0]      )
     );
 
-    core u_core1 (
+    core #(.EXTRA_FADD(EXTRA_FADD), .DIV_SLOTS(DIV_SLOTS)) u_core1 (
         .err_clr        (cp_sm_err_clr[1]),
         .clk            (clk                  ), 
         .rst(fabric_rst),
@@ -341,7 +345,7 @@ module gpu_system #(
     logic [3:0][1:0]   a_arburst, a_awburst, a_rresp, a_bresp;
     logic [3:0][3:0]   a_wstrb;
 
-    // 2D 专用 64-bit 通道
+    // 2D 的 64-bit 通道
     logic        d_arvalid, d_arready, d_rvalid, d_rready, d_rlast;
     logic        d_awvalid, d_awready, d_wvalid, d_wready, d_wlast;
     logic        d_bvalid, d_bready;
@@ -513,21 +517,35 @@ module gpu_system #(
     assign a_awburst[3] = 2'b01;
     assign a_wstrb[3] = 4'hf;
     assign a_wlast[3] = 1'b1;
-    gemm_engine u_gemm (
+    // Compact GEMV weights use 8 B beats on the B read channel. All
+    // other GEMM reads and every C write remain on the 32-bit A port.
+    wire g_arvalid, g_arwide, g_rready;
+    wire [31:0] g_araddr;
+    wire [7:0] g_arlen;
+    wire v_arvalid = g_arvalid && g_arwide;
+    wire v_arready, v_rvalid;
+    wire v_rready = g_rready && g_arwide;
+    assign a_arvalid[3] = g_arvalid && !g_arwide;
+    assign a_araddr[3] = g_araddr;
+    assign a_arlen[3] = g_arlen;
+    assign a_rready[3] = g_rready && !g_arwide;
+    gemm_engine #(.WIDE_GEMV(WIDE_GEMV), .PIPE_GEMV(PIPE_GEMV)) u_gemm (
         .clk(clk), .rst(fabric_rst),
         .cmd_valid(cp_eng_valid && select_gemm), .cmd_ready(gemm_ready),
         .cmd_wvalid(cp_eng_wvalid && select_gemm),
         .cmd_wdata(cp_eng_wdata), .cmd_wlast(cp_eng_wlast),
         .err_clr(cp_eng_err_clr[1]), .status(gemm_status), .error(gemm_error),
-        .m_arvalid(a_arvalid[3]), .m_arready(a_arready[3]), .m_araddr(a_araddr[3]), .m_arlen(a_arlen[3]),
-        .m_rvalid(a_rvalid[3]), .m_rready(a_rready[3]), .m_rdata(a_rdata[3]),
-        .m_rresp(a_rresp[3]), .m_rlast(a_rlast[3]),
+        .m_arvalid(g_arvalid), .m_arready(g_arwide ? v_arready : a_arready[3]),
+        .m_araddr(g_araddr), .m_arlen(g_arlen), .m_arwide(g_arwide),
+        .m_rvalid(g_arwide ? v_rvalid : a_rvalid[3]), .m_rready(g_rready),
+        .m_rdata(g_arwide ? d_rdata : {32'b0,a_rdata[3]}),
+        .m_rresp(g_arwide ? d_rresp : a_rresp[3]), .m_rlast(g_arwide ? d_rlast : a_rlast[3]),
         .m_awvalid(a_awvalid[3]), .m_awready(a_awready[3]), .m_awaddr(a_awaddr[3]),
         .m_wvalid(a_wvalid[3]), .m_wready(a_wready[3]), .m_wdata(a_wdata[3]),
         .m_bvalid(a_bvalid[3]), .m_bready(a_bready[3]), .m_bresp(a_bresp[3])
     );
 
-    // 2D 独占 RAM 的 64 位 B 口。
+    // 2D 独占 B 口写通道，与 GEMV 共享读通道。
 
     gfx2d #(.DATA_W(64)) u_gfx2d (
         .clk         (clk             ),
@@ -598,7 +616,28 @@ module gpu_system #(
 
     wire [31:0] ddr_araddr = loc_addr(m_araddr[31:0]);
     wire [31:0] ddr_awaddr = loc_addr(m_awaddr[31:0]);
-    wire [31:0] ddr_daraddr = loc_addr(d_araddr);
+    // One outstanding burst on B. Round robin on ties, keep the owner
+    // through RLAST. Backpressure on one reader cannot consume the other's data.
+    logic b_owner_gemv, b_read_busy;
+    wire b_arready, b_rvalid;
+    wire select_v = v_arvalid && (!d_arvalid || !b_owner_gemv);
+    wire b_arvalid = !b_read_busy && (v_arvalid || d_arvalid);
+    wire [7:0] b_arlen = select_v ? g_arlen : d_arlen;
+    wire [31:0] ddr_daraddr = loc_addr(select_v ? g_araddr : d_araddr);
+    wire b_rready = b_owner_gemv ? v_rready : d_rready;
+    assign d_arready = !b_read_busy && !select_v && b_arready;
+    assign v_arready = !b_read_busy && select_v && b_arready;
+    assign d_rvalid = b_rvalid && !b_owner_gemv;
+    assign v_rvalid = b_rvalid && b_owner_gemv;
+    always_ff @(posedge clk) begin
+        if (fabric_rst) begin
+            b_owner_gemv <= 0;
+            b_read_busy <= 0;
+        end else if (b_arvalid && b_arready) begin
+            b_owner_gemv <= select_v;
+            b_read_busy <= 1;
+        end else if (b_rvalid && b_rready && d_rlast) b_read_busy <= 0;
+    end
     wire [31:0] ddr_dawaddr = loc_addr(d_awaddr);
     wire [31:0] ddr_haaddr = loc_addr(ram_addr);
 
@@ -611,8 +650,8 @@ module gpu_system #(
         .a_awlen(m_awlen), .a_wvalid(m_wvalid), .a_wready(m_wready),
         .a_wdata(m_wdata), .a_wstrb(m_wstrb), .a_wlast(m_wlast),
         .a_bvalid(m_bvalid), .a_bready(m_bready), .a_bresp(m_bresp),
-        .b_arvalid(d_arvalid), .b_arready(d_arready), .b_araddr(ddr_daraddr),
-        .b_arlen(d_arlen), .b_rvalid(d_rvalid), .b_rready(d_rready),
+        .b_arvalid(b_arvalid), .b_arready(b_arready), .b_araddr(ddr_daraddr),
+        .b_arlen(b_arlen), .b_rvalid(b_rvalid), .b_rready(b_rready),
         .b_rdata(d_rdata), .b_rresp(d_rresp), .b_rlast(d_rlast),
         .b_awvalid(d_awvalid), .b_awready(d_awready), .b_awaddr(ddr_dawaddr),
         .b_awlen(d_awlen), .b_wvalid(d_wvalid), .b_wready(d_wready),
@@ -624,7 +663,7 @@ module gpu_system #(
         .host_rdata(ram_rdata)
     );
 
-    // Count each response once. A includes CP traffic, B is GFX2D only.
+    // Count each response once. A includes CP traffic, B reads include GFX2D and GEMV.
     always_ff @(posedge clk) begin
         if (fabric_rst) begin
             ctr_a_rd_bytes <= '0;
@@ -634,7 +673,7 @@ module gpu_system #(
         end else begin
             if (m_rvalid && m_rready) ctr_a_rd_bytes <= ctr_a_rd_bytes + 32'd4;
             if (m_wvalid && m_wready) ctr_a_wr_bytes <= ctr_a_wr_bytes + $countones(m_wstrb);
-            if (d_rvalid && d_rready) ctr_b_rd_bytes <= ctr_b_rd_bytes + 32'd8;
+            if (b_rvalid && b_rready) ctr_b_rd_bytes <= ctr_b_rd_bytes + 32'd8;
             if (d_wvalid && d_wready) ctr_b_wr_bytes <= ctr_b_wr_bytes + $countones(d_wstrb);
         end
     end

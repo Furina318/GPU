@@ -1,5 +1,5 @@
-// Standalone, cycle-stepped RTL sweep. Model the A port with one AR followed
-// by one 32-bit beat per clock, and independent AW, W, B cycles. No CP/SM.
+// Standalone, cycle-stepped RTL sweep. One AR followed by one 32-bit A or
+// 64-bit B beat per clock, and independent AW, W, B cycles. No CP/SM.
 #include "Vgemm_engine.h"
 #include "Vgemm_engine___024root.h"
 #include "verilated.h"
@@ -61,7 +61,7 @@ static void run(Vgemm_engine& dut, Shape shape, unsigned m, std::mt19937& rng) {
     dut.cmd_wvalid = dut.cmd_wlast = 0;
 
     unsigned rd = 0, beats = 0, reads = 0, writes = 0, bursts = 0;
-    unsigned dest = 0;
+    unsigned dest = 0, width = 4;
     bool pending_w = false, pending_b = false;
     while (dut.status == 1) {
         require(++clocks < 5000000, "engine timeout");
@@ -69,9 +69,9 @@ static void run(Vgemm_engine& dut, Shape shape, unsigned m, std::mt19937& rng) {
         dut.m_rvalid = beats != 0;
         dut.m_rlast = beats == 1;
         if (beats) {
-            require(rd+4 <= data.size(), "read outside A and B");
-            uint32_t word = 0;
-            for (unsigned j = 0; j < 4; ++j) word |= uint32_t(uint8_t(data[rd+j])) << (8*j);
+            require(rd+width <= data.size(), "read outside A and B");
+            uint64_t word = 0;
+            for (unsigned j = 0; j < width; ++j) word |= uint64_t(uint8_t(data[rd+j])) << (8*j);
             dut.m_rdata = word;
         }
         dut.m_awready = !pending_w && !pending_b;
@@ -83,11 +83,13 @@ static void run(Vgemm_engine& dut, Shape shape, unsigned m, std::mt19937& rng) {
         if (dut.m_arvalid && dut.m_arready) {
             rd = dut.m_araddr;
             beats = 1 + dut.m_arlen;
-            require(rd % 4 == 0 && rd % 4096 + beats*4 <= 4096, "bad burst");
+            width = dut.m_arwide ? 8 : 4;
+            require(width == 4 || (m == 1 && rd >= b && rd < c), "wide request outside GEMV weights");
+            require(rd % width == 0 && beats <= 128 && rd % 4096 + beats*width <= 4096, "bad burst");
             ++bursts;
         } else if (dut.m_rvalid && dut.m_rready) {
-            rd += 4;
-            reads += 4;
+            rd += width;
+            reads += width;
             --beats;
         }
         if (dut.m_awvalid && dut.m_awready) {

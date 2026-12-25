@@ -23,7 +23,7 @@
 
 ## 1. 范围与职责
 
-**与推理实验的边界**　现有 2D 使用独立 64 位 B 口，与 32 位 A 口共享 RAM。新增矩阵 DMA 后须复跑 `make -C tb diff-2d` 和 `make -C sim/run-sim check`，检查 32/64 位 DRAW、纯 2D 和混合帧。3D demo 的顶点与深度缓冲也使用 DDR 起始段。按 [TinyGPT 任务布局](TINYGPT.md#5-rtl-接入与内存预算) 实验时分开运行，暂不保证图形与推理同时驻留。
+**与推理实验的边界**　2D 独占 64 位 B 口的写通道。读通道与 GEMV 按突发轮转，直到 RLAST 握手才切换。A、B 两口共享 RAM。修改矩阵 DMA 后用 `make -C tb diff-2d` 和 `make -C sim/run-sim check` 检查 32/64 位 DRAW、纯 2D 和混合帧。`make -C tb dut DUT=soc_gemm` 还会验证异步 BLIT 与 GEMV 并发时的结果和流量。3D demo 的顶点与深度缓冲也使用 DDR 起始段。按 [TinyGPT 任务布局](TINYGPT.md#5-rtl-接入与内存预算) 实验时分开运行，暂不保证图形与推理同时驻留。
 
 2D 引擎是**固定功能**单元,把图元变成帧缓冲里的像素。它只做三件事,但必须做对:
 
@@ -490,7 +490,7 @@ BLIT 整行路径每次消费 32 B 源行时即可请求下一块。当前转换
 | 系统 | 驱动 → CP → 2D → 读回帧缓冲 | `shader→2D` 用例(`gouraud` → `2D_DRAW`)与**清单用例 `sw/tests/gfx2d_ops/`**: `SET_REG`+`FILL`+`BLIT`(COLKEY/FLIP)+scissor+`FLUSH`,两个后端逐字一致;`sw/tests/hybrid_frame/` 在同一条命令流里混排 2D 与 shader 内核 |
 | 边界 | 格式与舍入 | ARGB8888/RGB565、颜色键、翻转、裁剪框、`SRC_OVER` 混合、五类引擎错误都各有断言 |
 
-**RTL 最小版(v1)**:`2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH` 已实现，32 位和 64 位配置各有 52 个 cocotb 用例（ARGB8888 整字、RGB565 半字 strobe、ARGB↔RGB565、翻转、颜色键、非紧凑 stride、scissor、FILL/BLIT 任意宽度/非对齐行快路径、目标读 + `BLEND_MODE` 0/1/2、DRAW 常量/渐变三角形、重叠拒绝、错误码、空 FLUSH）；FILL/BLIT/DRAW 支持 AXI4 源读与目标读。RTL 已作为独立 64-bit AXI master 接入 `sim/run-sim`（CP、两个 SM 和 GEMM 共用 32 位仲裁器，双口共享 DDR）；CP→2D 的真实 FILL/BLIT/DRAW 端到端 smoke 已覆盖（`soc_2d`，3 个用例），当前验证是 DUT 直连 + CP→2D smoke + `sw/tests/gfx2d_ops/` 清单用例 + 全系统构建/内核回归。
+**RTL 最小版(v1)**:`2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH` 已实现，32 位和 64 位配置各有 52 个 cocotb 用例（ARGB8888 整字、RGB565 半字 strobe、ARGB↔RGB565、翻转、颜色键、非紧凑 stride、scissor、FILL/BLIT 任意宽度/非对齐行快路径、目标读 + `BLEND_MODE` 0/1/2、DRAW 常量/渐变三角形、重叠拒绝、错误码、空 FLUSH）；FILL/BLIT/DRAW 支持 AXI4 源读与目标读。RTL 已作为独立 64-bit AXI master 接入 `sim/run-sim`（CP、两个 SM 和 GEMM 共用 32 位仲裁器，2D 与 GEMV 共用 64 位读通道，双口共享 DDR）；CP→2D 的真实 FILL/BLIT/DRAW 端到端 smoke 已覆盖（`soc_2d`，3 个用例），当前验证是 DUT 直连 + CP→2D smoke + `sw/tests/gfx2d_ops/` 清单用例 + 全系统构建/内核回归。
 
 **未实现(v2)**:纹理路径(`TEX_*` 寄存器可写但引擎不用)、带 uv 的顶点格式、`0x15–0x17` 三条保留命令
 (收到即报 `BAD_PARAM`,**不假装成功**)。CP 对 `0x10–0x17` 只做 CMDS §2.4 的长度校验(GFX.md §4 的固定长度),
@@ -879,7 +879,7 @@ setup(每三角形一次): invA = 1 / A
 | P2 | 纹理与 uv | 2D 的 `TEX_*` 与 3D 都需要新顶点格式/纹理单元 |
 | P2 | 层次 Z / tile buffer | 高 overdraw 场景；需要 tile 元数据 |
 | P2 | 反向 Z / 深度函数 / 正面朝向 / MSAA | 寄存器空间 `0x44–0xFF`；MSAA 另需 resolve |
-| P2 | 加宽 AXI / 多 outstanding | 高分辨率/高帧率目标；`axi_arb` 当前 4 主口(CP/SM0/SM1/GEMM) + 2D 独立 64-bit 通道，3D 落地后可复用一个 32-bit 主口 |
+| P2 | 加宽 AXI / 多 outstanding | 高分辨率/高帧率目标；`axi_arb` 当前 4 主口(CP/SM0/SM1/GEMM) + 2D 与 GEMV 共用的 64-bit 读通道，3D 落地后可复用一个 32-bit 主口 |
 | P2 | CP 流水线 / 多引擎并发 | CMDS §13-5；3D_DRAW 会挡住 2D HUD |
 
 ### 10.10 精度契约(3D，FP32 确定性)

@@ -1,9 +1,11 @@
-// 8×8 外积与 8 路点积共用乘法器。CP 已检查 word2..15，DMA 最多一个在途事务。
+// 8×8 外积与 8 路点积共用乘法器。CP 已检查 word2..15，DMA 最多各一个在途读、写事务。
 // 每个 A/B bank 存一条最多 512 B 的向量。K 分段不改变 INT32 累加顺序。
 module gemm_engine #(
     parameter bit ENABLE_GEMV = 1,
     parameter bit MERGE_READS = 1,
-    parameter bit OVERLAP_GEMV = 1
+    parameter bit OVERLAP_GEMV = 1,
+    parameter bit WIDE_GEMV = 1,
+    parameter bit PIPE_GEMV = 1
 ) (
     input  wire clk, rst,
     input  wire cmd_valid,
@@ -21,7 +23,8 @@ module gemm_engine #(
     output wire [7:0] m_arlen,
     output wire m_rready,
     input  wire m_rvalid,
-    input  wire [31:0] m_rdata,
+    output wire m_arwide,   // 8 B beats on port B, otherwise 4 B on A
+    input  wire [63:0] m_rdata,
     input  wire [1:0] m_rresp,
     input  wire m_rlast,
 
@@ -38,7 +41,7 @@ module gemm_engine #(
 
     typedef enum logic [4:0] {
         IDLE, PAYLOAD, INIT, TILE, SEGMENT, LINE, AR, R, PACK_B,
-        ISSUE, DRAIN, C_AR, C_R, WRITE, RESPONSE
+        ISSUE, DRAIN, C_AR, C_R, WRITE, RESPONSE, PUSH, READ_FAULT
     } state_t;
     state_t state;
     localparam logic [7:0] BAD_DESC = 1, READ_ERROR = 2, WRITE_ERROR = 3;
@@ -75,14 +78,21 @@ module gemm_engine #(
     wire [7:0] line_words = 8'((line_size + {8'b0, src[1:0]} + 10'd3) >> 2);
     wire [10:0] page_words = 11'd1024 - {1'b0, rd_addr[11:2]};
     wire [10:0] bounded = words_left > page_words ? page_words : words_left;
-    wire [7:0] burst = bounded > 128 ? 8'd128 : bounded[7:0];
+    // Addresses and line counters remain in 32-bit words. A wide beat
+    // always covers one complete, aligned bank word, including at 4 KiB.
+    wire wide_b = WIDE_GEMV && gemv && load_b && !b_seg[2] && !ldb[2];
+    wire [7:0] step_words = wide_b ? 8'd2 : 8'd1;
+    wire [10:0] beats = wide_b ? bounded >> 1 : bounded;
+    wire [7:0] burst = beats > 128 ? 8'd128 : beats[7:0];
+    wire line_done = words_left == {3'b0, step_words};
+    assign m_arwide = wide_b && (state == AR || state == R);
     wire [31:0] next_src = src + {16'b0, load_b ? ldb : lda};
     wire rd_fire = state == R && m_rvalid;
     // The eighth transposed row completes each 8-column GEMV vector.
     // Pair accepted beats, even across a burst or page split. The other
     // seven banks and A are already resident. Short tiles use ISSUE.
     wire stream_b = OVERLAP_GEMV && gemv && load_b && line_idx == 7;
-    wire stream_issue = rd_fire && stream_b && word_pos[0];
+    wire stream_issue = rd_fire && stream_b && (wide_b || word_pos[0]);
     wire issue = state == ISSUE || stream_issue;
 
     // 默认 B[K,N] 的每一行取最多 8 字节，去掉起始偏移后分发至 8 个 bank。
@@ -90,9 +100,9 @@ module gemm_engine #(
     wire [63:0] normal_row = packed_row[{2'b0, src[1:0], 3'b0} +: 64];
     always_ff @(posedge clk) begin
         if (rd_fire && pack_normal)
-            packed_row[{word_pos[1:0], 5'b0} +: 32] <= m_rdata;
+            packed_row[{word_pos[1:0], 5'b0} +: 32] <= m_rdata[31:0];
         else if (rd_fire && stream_b && !word_pos[0])
-            packed_row[31:0] <= m_rdata;
+            packed_row[31:0] <= m_rdata[31:0];
     end
 
     // 同步读，每个 bank 容量仍为 512 B。相邻两字共用同一读地址。
@@ -108,11 +118,12 @@ module gemm_engine #(
         wire [8:0] bi = k_issue + {7'b0, b_offset};
         always_ff @(posedge clk) begin
             if (rd_fire && line_idx == i && !load_b) begin
-                a_mem[word_pos[6:1]][{word_pos[0], 5'b0} +: 32] <= m_rdata;
+                a_mem[word_pos[6:1]][{word_pos[0], 5'b0} +: 32] <= m_rdata[31:0];
                 a_offset <= src[1:0];
             end
             if (rd_fire && line_idx == i && load_b && transposed) begin
-                b_mem[word_pos[6:1]][{word_pos[0], 5'b0} +: 32] <= m_rdata;
+                if (wide_b) b_mem[word_pos[6:1]] <= m_rdata;
+                else b_mem[word_pos[6:1]][{word_pos[0], 5'b0} +: 32] <= m_rdata[31:0];
                 b_offset <= src[1:0];
             end else if (state == PACK_B) begin
                 b_mem[line_idx[8:3]][{line_idx[2:0], 3'b0} +: 8] <= normal_row[i*8 +: 8];
@@ -122,7 +133,8 @@ module gemm_engine #(
                 a_word <= a_mem[ai[8:3]];
                 // Bypass the bank being written. No read-during-write
                 // semantics are required of the inferred memory.
-                if (i == 7 && stream_issue) b_word <= {m_rdata, packed_row[31:0]};
+                if (i == 7 && stream_issue) b_word <= wide_b ? m_rdata :
+                                                        {m_rdata[31:0], packed_row[31:0]};
                 else b_word <= b_mem[bi[8:3]];
                 a_sel <= ai[2:0];
                 b_sel <= bi[2:0];
@@ -176,25 +188,63 @@ module gemm_engine #(
     assign m_araddr = state == C_AR ? c_ptr : rd_addr;
     assign m_arlen = state == C_AR ? 0 : burst - 8'd1;
     assign m_rready = state == R || state == C_R;
-    assign m_awvalid = state == WRITE && !aw_sent;
+    // One completed 8-column tile can drain on A while B feeds the next.
+    // Only pipeline dense single-segment rows. Bound the B extent without
+    // a new multiplier, conservatively rounding other K values up to 512.
+    wire [32:0] b_end = {1'b0,b_base} + (depth == 128 ? {10'b0,cols,7'b0} : {8'b0,cols,9'b0});
+    wire [32:0] c_end = {1'b0,c_base} + {15'b0,cols,2'b0};
+    wire pipe_tile = PIPE_GEMV && wide_b && !accumulate && depth <= 512 &&
+                     ldb == depth && cols[2:0] == 0 &&
+                     (b_end <= {1'b0,c_base} || c_end <= {1'b0,b_base});
+    logic wb_active, wb_response, wb_failed;
+    logic [31:0] wb_data [0:7];
+    wire writing = state == WRITE || (wb_active && !wb_response);
+    assign m_awvalid = writing && !aw_sent;
     assign m_awaddr = c_ptr;
-    assign m_wvalid = state == WRITE && !w_sent;
-    assign m_wdata = sums[{wi,wj}] + old_c;
-    assign m_bready = state == RESPONSE;
+    assign m_wvalid = writing && !w_sent;
+    assign m_wdata = wb_active ? wb_data[wj] : sums[{wi,wj}] + old_c;
+    assign m_bready = state == RESPONSE || (wb_active && wb_response);
 
     always_ff @(posedge clk) begin
         if (rst) begin
             state <= IDLE;
+            wb_active <= 0;
+            wb_response <= 0;
+            wb_failed <= 0;
             done <= 0;
             error <= 0;
             aw_sent <= 0;
             w_sent <= 0;
         end else begin
             if (err_clr) error <= 0;
+            // Shared AW/W/B handshakes. While the background writer runs,
+            // the foreground only accesses A/B scratch and accumulators.
+            if (writing) begin
+                if (m_awready) aw_sent <= 1;
+                if (m_wready) w_sent <= 1;
+                if ((aw_sent || m_awready) && (w_sent || m_wready)) begin
+                    if (wb_active) wb_response <= 1;
+                    else state <= RESPONSE;
+                end
+            end
+            if (m_bready && m_bvalid) begin
+                aw_sent <= 0;
+                w_sent <= 0;
+                if (wb_active) begin
+                    wb_response <= 0;
+                    if (m_bresp != 0) wb_failed <= 1;
+                    if (wj == 7 || m_bresp != 0) wb_active <= 0;
+                    else begin
+                        wj <= wj + 1'b1;
+                        c_ptr <= c_ptr + 4;
+                    end
+                end
+            end
             case (state)
                 IDLE: if (cmd_valid) begin
                     done <= 0;
                     error <= 0;
+                    wb_failed <= 0;
                     word_idx <= 2;
                     bad_desc <= 0;
                     state <= PAYLOAD;
@@ -256,22 +306,29 @@ module gemm_engine #(
                     state <= R;
                 end
                 R: if (m_rvalid) begin
-                    rd_addr <= rd_addr + 4;
+                    rd_addr <= rd_addr + (wide_b ? 8 : 4);
                     if (stream_issue) k_issue <= issue_next[8:0];
-                    if (merge && {1'b0, word_pos} + 8'd1 == line_words) begin
+                    if (merge && {1'b0, word_pos} + step_words == line_words) begin
                         word_pos <= 0;
-                        if (words_left != 1) line_idx <= line_idx + 1'b1;
-                    end else word_pos <= word_pos + 1'b1;
-                    words_left <= words_left - 1'b1;
+                        if (!line_done) line_idx <= line_idx + 1'b1;
+                    end else word_pos <= word_pos + step_words[6:0];
+                    words_left <= words_left - {3'b0, step_words};
                     beats_left <= beats_left - 1'b1;
                     // 非末拍错误也要继续接收，释放仲裁器持有的读通道。
                     if (m_rresp != 0) read_failed <= 1;
                     if (m_rlast != (beats_left == 1) ||
                         (m_rlast && (read_failed || m_rresp != 0))) begin
-                        error <= READ_ERROR;
+                        if (wb_active) state <= READ_FAULT;
+                        else begin
+                            error <= wb_failed ? WRITE_ERROR : READ_ERROR;
+                            state <= IDLE;
+                        end
+                    end else if (m_rlast && wb_failed) begin
+                        // Finish the accepted burst even if C failed earlier.
+                        error <= WRITE_ERROR;
                         state <= IDLE;
                     end else if (m_rlast) begin
-                        if (words_left != 1) state <= AR;
+                        if (!line_done) state <= AR;
                         else if (pack_normal) state <= PACK_B;
                         else if (line_idx + 10'd1 < {6'b0, load_b ? tn : tm}) begin
                             src <= next_src;
@@ -299,6 +356,8 @@ module gemm_engine #(
                     a_seg <= a_seg + {22'b0, tk};
                     b_seg <= transposed ? b_seg + {22'b0, tk} : src;
                     state <= SEGMENT;
+                end else if (pipe_tile) begin
+                    state <= PUSH;
                 end else begin
                     c_ptr <= c_tile;
                     c_row <= c_tile;
@@ -307,25 +366,42 @@ module gemm_engine #(
                     old_c <= 0;
                     state <= accumulate ? C_AR : WRITE;
                 end
+                READ_FAULT: if (!wb_active) begin
+                    error <= wb_failed ? WRITE_ERROR : READ_ERROR;
+                    state <= IDLE;
+                end
+                // DRAIN committed the last dot8. Hold the completed tile
+                // until the preceding tile has received its last B response.
+                PUSH: if (!wb_active) begin
+                    c_ptr <= c_tile;
+                    wi <= 0;
+                    wj <= 0;
+                    old_c <= 0;
+                    if (wb_failed) begin
+                        error <= WRITE_ERROR;
+                        state <= IDLE;
+                    end else if (last_n) state <= WRITE;
+                    else begin
+                        for (int j = 0; j < 8; j++) wb_data[j] <= sums[j];
+                        wb_active <= 1;
+                        cols_left <= cols_left - 8;
+                        c_tile <= c_tile + 32;
+                        b_tile <= b_tile + {13'b0, ldb, 3'b0};
+                        state <= TILE;
+                    end
+                end
                 C_AR: if (m_arready) state <= C_R;
                 C_R: if (m_rvalid) begin
                     if (m_rresp != 0 || !m_rlast) begin
                         error <= READ_ERROR;
                         state <= IDLE;
                     end else begin
-                        old_c <= m_rdata;
+                        old_c <= m_rdata[31:0];
                         state <= WRITE;
                     end
                 end
-                WRITE: begin
-                    if (m_awready) aw_sent <= 1;
-                    if (m_wready) w_sent <= 1;
-                    if ((aw_sent || m_awready) && (w_sent || m_wready))
-                        state <= RESPONSE;
-                end
+                WRITE: ; // Handled by the common write channel above.
                 RESPONSE: if (m_bvalid) begin
-                    aw_sent <= 0;
-                    w_sent <= 0;
                     if (m_bresp != 0) begin
                         error <= WRITE_ERROR;
                         state <= IDLE;

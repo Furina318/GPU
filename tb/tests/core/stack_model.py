@@ -269,7 +269,7 @@ class MiniWarp:
                 self.rf[rd] = [lane for lane in range(self.lanes)]
             elif funct3 == 0b100:                                # wmov rd, wid
                 self.rf[rd] = [self.wid] * self.lanes
-            elif funct3 in (0b001, 0b010):                       # bar.sync / exit
+            elif funct3 in (0b001, 0b010, 0b101):                # barriers / exit
                 pass
             else:
                 raise NotImplementedError(f"保留的控制指令 funct3={funct3}")
@@ -346,7 +346,7 @@ def run_kernel(words: dict[int, int], entry: int, *, lanes: int = LANES, depth: 
         elif op == OP_CTRL and ((inst >> 12) & 0x7) == 0b010:      # exit
             trace.finished = True
             break
-        elif op == OP_CTRL and ((inst >> 12) & 0x7) == 0b001:      # bar.sync
+        elif op == OP_CTRL and ((inst >> 12) & 0x7) in (0b001, 0b101):  # barriers
             if model.mask != model.full_mask or not model.empty:
                 trace.errors.append(("BAR_DIVERGENT", pc))        # ISA §2.4 / §2.6
                 break

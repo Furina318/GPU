@@ -186,7 +186,35 @@ uint8_t effective_mask(const Warp& w, const DecodedInst& d) {
 }
 
 // warp 级执行
+// Snapshot before committing any lane. In-place exchanges and seeded
+// reductions must also work when the first participating lane is not lane 0.
+static void exec_collective(Warp& w, const DecodedInst& d) {
+    const uint8_t mask = effective_mask(w, d);
+    if (!mask || !d.rd) return;
+    uint32_t result[WARP_SIZE] = {};
+    if (d.funct4 < 2) {
+        uint32_t acc = R(w.rf, __builtin_ctz(mask), d.rs2);
+        for (int i = 0; i < WARP_SIZE; ++i)
+            if ((mask >> i) & 1)
+                acc = fp_r(d.funct4 ? 4 : 0, acc, R(w.rf, i, d.rs1));
+        for (auto& value : result) value = acc;
+    } else {
+        for (unsigned i = 0; i < WARP_SIZE; ++i) {
+            if (!((mask >> i) & 1)) continue;
+            const uint64_t arg = R(w.rf, i, d.rs2);
+            const uint64_t src = d.funct4 == 2 ? arg : d.funct4 == 3 ? i + arg : i ^ arg;
+            result[i] = R(w.rf, src < WARP_SIZE && ((mask >> src) & 1) ? src : i, d.rs1);
+        }
+    }
+    for (int i = 0; i < WARP_SIZE; ++i)
+        if ((mask >> i) & 1) R(w.rf, i, d.rd) = result[i];
+}
+
 bool exec_alu(Warp& w, const DecodedInst& d) {
+    if ((d.raw & 0x7F) == OP_R && d.funct3 == 0b010) {
+        exec_collective(w, d);
+        return true;
+    }
     const uint32_t op = d.raw & 0x7F;
     const bool is_int_r = (op == OP_R  && d.funct3 == 0b000);
     const bool is_i_imm = (op == OP_IMM);

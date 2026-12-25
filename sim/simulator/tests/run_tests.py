@@ -81,7 +81,7 @@ def main():
         ok, msg = assemble(os.path.join(REPO, "sw/kernels", k + ".S"), os.path.join(OUT, k + ".bin"))
         check("汇编 sw/kernels/%s.S" % k, ok, msg)
     for f in ("nested7", "spin", "err_align", "err_bar_div", "err_deadlock", "err_recov", "err_mmio",
-              "sh_conflict", "sh_noconflict", "sh_twobank"):
+              "sh_conflict", "sh_noconflict", "sh_twobank", "bar_sm"):
         ok, msg = assemble(os.path.join(HERE, f + ".S"), os.path.join(OUT, f + ".bin"))
         check("汇编 tests/%s.S" % f, ok, msg)
 
@@ -142,6 +142,16 @@ def main():
     print("\n== 反例: CP / 镜像校验 (CMDS §4.1/§6.4/§8.1) ==")
     rc, out = run([os.path.join(OUT, "matmul.bin"), "--warps", "5", "--no-check"])
     check("LAUNCH_REJECT: barrier 内核 + 5 warp", rc == 1 and "LAUNCH_REJECT" in out, out[-300:])
+
+    dump = os.path.join(OUT, "bar_sm.txt")
+    rc, out = run([os.path.join(OUT, "bar_sm.bin"), "--warps", "6", "--no-check",
+                   "--dump", "0x80001000,48," + dump])
+    values = []
+    if rc == 0:
+        with open(dump) as f:
+            values = [int(line.split()[1], 16) for line in f]
+    check("bar.sm 独立同步 SM0 的 4 个 warp 和 SM1 的 2 个 warp",
+          rc == 0 and values == [i ^ 8 for i in range(48)], out[-300:])
 
     bad = corrupt_crc(os.path.join(OUT, "clear.bin"), os.path.join(OUT, "badcrc.bin"))
     rc, out = run([bad, "--no-check"])

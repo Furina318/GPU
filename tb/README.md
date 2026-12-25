@@ -226,8 +226,8 @@ model follows RISC-V (every NaN-producing arithmetic op returns the canonical
 
 ## 5. What is covered
 
-The full Verilator suite runs 295 tests across 34 DUT configurations.
-The default suite runs 183 tests across 14 configurations.
+The full Verilator suite runs 335 tests across 36 DUT configurations.
+The default suite runs 188 tests across 14 configurations.
 
 | DUT | tests | coverage |
 |---|---|---|

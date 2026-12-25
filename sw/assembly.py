@@ -25,9 +25,9 @@ OP_LD, OP_ST = 0b0000011, 0b0100011
 OP_IMM, OP_LUI, OP_R = 0b0010011, 0b0110111, 0b0110011
 OP_R4, OP_SETP, OP_CTRL, OP_IPDOM, OP_BR = 0b1010011, 0b0001011, 0b0101011, 0b1010111, 0b1100011
 
-F3_INT, F3_FP = 0b000, 0b001
+F3_INT, F3_FP, F3_WARP = 0b000, 0b001, 0b010
 F3_FMA_FP, F3_FMA_INT = 0b000, 0b001
-F3_BAR, F3_EXIT, F3_TMOV, F3_WMOV = 0b001, 0b010, 0b011, 0b100
+F3_BAR, F3_EXIT, F3_TMOV, F3_WMOV, F3_BAR_SM = 1, 2, 3, 4, 5
 
 INT_ALU = {'add': 0b0000, 'sub': 0b0001, 'and': 0b0010, 'or': 0b0011, 'xor': 0b0100,
            'sll': 0b0101, 'srl': 0b0110, 'sra': 0b0111, 'slt': 0b1000, 'sltu': 0b1001,
@@ -35,6 +35,8 @@ INT_ALU = {'add': 0b0000, 'sub': 0b0001, 'and': 0b0010, 'or': 0b0011, 'xor': 0b0
 FP_ALU = {'fadd': 0b0000, 'fsub': 0b0001, 'fmul': 0b0010, 'fmin': 0b0011,
           'fmax': 0b0100, 'f2i': 0b0101, 'i2f': 0b0110,
           'fdiv': 0b0111, 'fsqrt': 0b1000}
+WARP_ALU = {'reduce.add.f32': 0, 'reduce.max.f32': 1, 'shfl.idx': 2,
+            'shfl.down': 3, 'shfl.xor': 4}
 FP_UNARY = frozenset({'f2i', 'i2f', 'fsqrt'})
 FMA = {'fma.f32': 0b00, 'fmsub.f32': 0b01, 'fnmsub.f32': 0b10, 'fnmadd.f32': 0b11}
 IMM_ALU = {'addi': 0b000, 'slli': 0b001, 'slti': 0b010, 'sltiu': 0b011,
@@ -49,7 +51,7 @@ PRED = {'@p0': 0b000, '@p1': 0b001, '@p2': 0b010, '@p3': 0b011,
         '@!p0': 0b100, '@!p1': 0b101, '@!p2': 0b110, '@!p3': 0b111}
 
 NO_PRED = frozenset(FMA) | {'imad', 'lui', 'ipdom'}   # 无谓词字段 (ISA §4.2)
-MUST_P0 = frozenset({'exit', 'bar.sync'})             # 必须均匀 (ISA §2.4/§2.5)
+MUST_P0 = frozenset({'exit', 'bar.sync', 'bar.sm'})             # 必须均匀 (ISA §2.4/§2.5)
 UNIFORM = frozenset({'@p0', '@!p0'})                  # 可证明不发散
 
 HW, _, _ = read_config()
@@ -63,6 +65,7 @@ FLAG_NAMES = {FLAG_BARRIER: 'USES_BARRIER', FLAG_SHARED: 'USES_SHARED',
 IMG_MAGIC, IMG_HDR_BYTES = HW['IMG_MAGIC'], HW['IMG_HDR_BYTES']
 
 INT_REV = {v: k for k, v in INT_ALU.items()}
+WARP_REV = {v: k for k, v in WARP_ALU.items()}
 FP_REV = {v: k for k, v in FP_ALU.items()}
 FMA_REV = {v: k for k, v in FMA.items()}
 IMM_REV = {v: k for k, v in IMM_ALU.items() if k != 'srai'}
@@ -292,6 +295,11 @@ class Assembler:
             return enc_r(pred, INT_ALU[mn], parse_reg(ops[2]), parse_reg(ops[1]), F3_INT,
                          parse_reg(ops[0]))
 
+        if mn in WARP_ALU:
+            self.check_arity(ops, 3, mn)
+            return enc_r(pred, WARP_ALU[mn], parse_reg(ops[2]), parse_reg(ops[1]), F3_WARP,
+                         parse_reg(ops[0]))
+
         if mn in FP_ALU:
             if mn in FP_UNARY:
                 self.check_arity(ops, 2, mn)
@@ -351,8 +359,9 @@ class Assembler:
             return enc_setp(pred, cond, parse_reg(ops[2]), parse_reg(ops[1]), family,
                             parse_pdest(ops[0]))
 
-        if mn == 'bar.sync':
-            return enc_i(pred, 0, 0, F3_BAR, 0, OP_CTRL)
+        if mn in ('bar.sync', 'bar.sm'):
+            self.check_arity(ops, 0, mn)
+            return enc_i(pred, 0, 0, F3_BAR if mn == 'bar.sync' else F3_BAR_SM, 0, OP_CTRL)
         if mn == 'exit':
             return enc_i(pred, 0, 0, F3_EXIT, 0, OP_CTRL)
         if mn in ('tmov', 'wmov'):
@@ -388,6 +397,7 @@ class Assembler:
     # ── 内核 flags 推导 (CMDS.md §5) 与镜像 (CMDS.md §6.4) ──
     def flags(self, extra: int = 0) -> int:
         mns = {i.mnemonic for i in self.instrs}
+        # bar.sm only orders independent SM-local groups. bar.sync is kernel-wide.
         f = FLAG_BARRIER if 'bar.sync' in mns else 0
         if f and ({'ld.s', 'st.s'} & mns):
             f |= FLAG_SHARED
@@ -431,7 +441,7 @@ def disasm_body(code: int, pc: int) -> str:
 
     if op == OP_R:
         f4 = ((code >> 29) & 7) << 1 | ((code >> 25) & 1)
-        mn = INT_REV.get(f4) if f3 == F3_INT else FP_REV.get(f4) if f3 == F3_FP else None
+        mn = {F3_INT: INT_REV, F3_FP: FP_REV, F3_WARP: WARP_REV}.get(f3, {}).get(f4)
         if mn == 'fsqrt':
             body = f"{mn} r{rd}, r{rs1}"
         else:
@@ -473,7 +483,7 @@ def disasm_body(code: int, pc: int) -> str:
         else:
             body = f"illegal setp cond={cond} fam={fam} p{pd}"
     elif op == OP_CTRL:
-        body = {F3_BAR: 'bar.sync', F3_EXIT: 'exit',
+        body = {F3_BAR: 'bar.sync', F3_BAR_SM: 'bar.sm', F3_EXIT: 'exit',
                 F3_TMOV: f'tmov r{rd}, tid', F3_WMOV: f'wmov r{rd}, wid'}.get(
                     f3, f'illegal ctrl f3={f3}')
     else:

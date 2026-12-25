@@ -7,44 +7,84 @@ from pathlib import Path
 import re
 
 
-ATTENTION_MODES = ("serial", "reuse", "multi", "heads", "dual")
-OP_MODES = ("single", "gelu", "multi", "dual")
+ATTENTION_MODES = ("serial", "reuse", "multi", "heads", "dual", "history")
+NORM_MODES = ("strict", "tree", "fast")
+OP_MODES = ("single", "gelu", "multi", "dual", "fused", "columns")
 
 
-def attention_plan(mode, heads, rows, slots=4):
+def attention_plan(mode, heads, rows, slots=4, position=0):
     if mode in ("serial", "reuse"):
         return [("attention", 1)] * heads
     if mode == "multi":
         return [("attention", heads)]
-    if mode == "dual" and rows > 1:
+    if mode == "history" and heads == 4 and rows == 1 and position >= 16:
+        return [("score_half", 2*heads), ("gather_scores", slots + heads//2)]
+    if mode in ("dual", "history") and rows > 1:
         return [("append_kv", slots + heads), ("attention", slots + heads)]
-    if mode in ("dual", "heads"):
+    if mode in ("dual", "heads", "history"):
         return [("attention", slots + heads//2)]
     raise ValueError(f"invalid attention mode {mode}")
 
 
-def step_plan(layers, heads, rows, mode, slots, ops="single"):
+def step_plan(layers, heads, rows, mode, slots, ops="single", position=0, norm="strict"):
     width = {1: 32, 4: 128}[layers]
-    limit = {"single": 1, "gelu": 1, "multi": slots, "dual": slots*2}[ops]
+    limit = {"single": 1, "gelu": 1, "multi": slots, "dual": slots*2, "fused": slots*2, "columns": slots*2}[ops]
+    columns = ops == "columns" and width == 128 and rows == 1 and slots == 4
     row_warps = min(rows, limit)
     channels = {"qkv": 3*width, "out": width, "up": 4*width, "down": width}
 
     def groups(n, cap):
         return max(w for w in range(1, cap+1) if n % (8*w) == 0)
 
+    def norm_pack(n):
+        if ops in ("fused", "columns") and width == 128 and n == 1:
+            if norm != "strict":
+                return [("norm_tree", 4 if norm == "fast" else 1)]
+            return [("norm_quant", 1)]
+        return [("norm", min(n, limit)), ("quant", min(n, limit))]
+
     plan = [("embed", 1)]
     for layer in range(layers):
         for name in ("qkv", "out", "up", "down"):
             if name in ("qkv", "up"):
-                plan.append(("norm", row_warps))
-            plan.extend([("quant", row_warps), (f"blocks.{layer}.{name}", 0),
+                plan.extend(norm_pack(rows))
+            elif columns:
+                plan.append(("quant_columns", 8 if name == "down" else 4))
+            else:
+                plan.append(("quant", row_warps))
+            plan.extend([(f"blocks.{layer}.{name}", 0),
                          ("post", groups(channels[name], limit))])
             if name == "qkv":
-                plan.extend(attention_plan(mode, heads, rows, slots))
+                plan.extend(attention_plan(mode, heads, rows, slots, position))
             if name == "up":
-                plan.append(("gelu", groups(rows*4*width, 2*slots if ops == "gelu" else limit)))
-    plan.extend([("norm", 1), ("quant", 1), ("embedding", 0), ("post", groups(1024, limit))])
+                plan.append(("peak_gelu" if columns else "gelu", groups(rows*4*width, 2*slots if ops == "gelu" else limit)))
+    plan.extend(norm_pack(1))
+    plan.extend([("embedding", 0), ("post", groups(1024, limit))])
     return plan
+
+
+def sm_counters(perf):
+    """Barrier and FP wait count warp cycles, while LSU and active count SM cycles."""
+    counters = {}
+    for line in perf.splitlines():
+        if line.startswith(("SM0 ", "SM1 ")):
+            sm, cycles, _, warps, bar, lsu, fp, _, wait, *_ = line.split()
+            counters[sm] = dict(active=int(cycles), warp_cycles=int(warps), barrier=int(bar),
+                                lsu=int(lsu), fp_issue=int(fp), fp_wait=int(wait))
+        elif line.startswith(("A/SM0 ", "A/SM1 ")):
+            bus, _, _, read, write, *_ = line.split()
+            counters[bus[2:]].update(read_B=int(read), write_B=int(write))
+    return counters
+
+
+def matrix_bytes(layers, width, rows):
+    """Bytes transferred by the compact qkv/out/up/down and last-row head."""
+    # Each 8-row tile reloads the 12*d*d weight bytes once per layer.
+    # A inputs total 7*d, and the four C outputs total 9*d INT32s per row.
+    tiles = (rows + 7) // 8
+    reads = layers * (rows*7*width + tiles*12*width*width) + 1025*width
+    writes = 4 * (layers*rows*9*width + 1024)
+    return reads, writes
 
 
 def profile(directory):
@@ -52,6 +92,9 @@ def profile(directory):
     legacy = not prompt[0].startswith("@")
     mode = "serial" if legacy else prompt.pop(0)[1:]
     op_mode = prompt.pop(0)[1:] if prompt[0].startswith("+") else "single"
+    norm = prompt.pop(0)[1:] if prompt[0].startswith("/") else "strict"
+    if norm not in NORM_MODES or (norm != "strict" and (preset != "v1" or op_mode not in ("fused", "columns"))):
+        raise ValueError("invalid LayerNorm mode")
     if op_mode not in OP_MODES:
         raise ValueError("invalid operator mode")
     layers, heads = {"v1": (4, 4), "debug": (1, 2)}[preset]
@@ -59,18 +102,17 @@ def profile(directory):
     if "| tinygpt-sm |" not in perf or "| exit=0 " not in perf or "AXI vs RTL: OK" not in perf:
         raise ValueError("RTL status or AXI counters failed")
     total, setup, work = map(int, re.search(r"cycles: total=(\d+) setup=(\d+) work=(\d+)", perf).groups())
-    counters = {}
+    counters = sm_counters(perf)
+    gemm_ports = {}
     for line in perf.splitlines():
-        if line.startswith(("SM0 ", "SM1 ")):
-            sm, cycles, _, _, _, _, fp, *_ = line.split()
-            counters[sm] = {"active": int(cycles), "fp_issue": int(fp)}
-        elif line.startswith(("A/SM0 ", "A/SM1 ")):
-            bus, _, _, read, write, *_ = line.split()
-            counters[bus[2:]].update(read_B=int(read), write_B=int(write))
+        if line.startswith(("A/GEMM ", "B/GEMV ")):
+            port, ar, aw, rd, wr, *_ = line.split()
+            gemm_ports[port] = dict(ar=int(ar), aw=int(aw), read_B=int(rd), write_B=int(wr))
     for sm in ("SM0", "SM1"):
-        expected = sm == "SM0" or mode in ("dual", "heads") or op_mode in ("dual", "gelu")
-        if sm not in counters or len(counters[sm]) != 4 or any(
-                bool(n) != expected for n in counters[sm].values()):
+        expected = sm == "SM0" or mode in ("dual", "heads", "history") or op_mode in ("dual", "gelu", "fused", "columns")
+        stats = counters.get(sm, {})
+        if any(key not in stats or bool(stats[key]) != expected
+               for key in ("active", "fp_issue", "read_B", "write_B")):
             raise ValueError(f"{sm} activity, FP issue or traffic does not match {mode}/{op_mode}")
     log = (directory / "run.log").read_text()
     load = int(re.search(r"Loaded SM image and model, cycles=(\d+)", log)[1])
@@ -92,7 +134,7 @@ def profile(directory):
         # One testbench poke per new token. Logits are read with peek.
         cost = rows
         attn_ticks = 0
-        for name, warps in step_plan(layers, heads, rows, mode, slots, op_mode):
+        for name, warps in step_plan(layers, heads, rows, mode, slots, op_mode, position, norm):
             if index >= len(ops):
                 raise ValueError("truncated operation trace")
             op = ops[index]
@@ -106,7 +148,7 @@ def profile(directory):
             launches += int(warps > 0)
             projections += int(warps == 0)
             by_op[name if warps else "gemm"] += ticks
-            if name in ("attention", "append_kv"):
+            if name in ("attention", "append_kv", "score_half", "gather_scores"):
                 attn_ticks += ticks
             cost += ticks
         if (step, token, gemm, sm) != (i, int(ids[i]), projections, launches):
@@ -118,11 +160,20 @@ def profile(directory):
         position += rows
     if index != len(ops) or total != setup + work or work != load + sum(cycles):
         raise ValueError("unaccounted RTL operations or cycles")
+    if "B/GEMV" in gemm_ports:
+        width = {1: 32, 4: 128}[layers]
+        prefill = matrix_bytes(layers, width, len(prompt))
+        decode = matrix_bytes(layers, width, 1)
+        for i, key in enumerate(("read_B", "write_B")):
+            expected = prefill[i] + (count-1)*decode[i]
+            if sum(port[key] for port in gemm_ports.values()) != expected:
+                raise ValueError(f"matrix DMA {key} mismatch, expected {expected}")
     return dict(total_cycles=total, setup_cycles=setup, load_cycles=load,
                 prefill_cycles=cycles[0], decode_cycles=cycles[1:],
                 decode_mean_cycles=sum(cycles[1:])/(count-1) if count > 1 else None,
                 gemm_commands=projections, sm_launches=launches, sm_counters=counters,
-                attention_mode=mode, op_mode=op_mode, attention_cycles=sum(attention),
+                gemm_ports=gemm_ports,
+                attention_mode=mode, op_mode=op_mode, norm_mode=norm, attention_cycles=sum(attention),
                 attention_by_step=attention, token_write_cycles=position, operator_cycles=by_op)
 
 

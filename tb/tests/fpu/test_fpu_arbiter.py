@@ -7,7 +7,7 @@ request by instruction id.
 
 The DUT is purely combinational, so no clock is involved.  All test code reads
 the bus widths off the ports, which lets the same tests cover both the 4-port
-default configuration and the 5-port instance used inside ``fpu``.
+default configuration and the 5- and 6-port instances used inside ``fpu``.
 """
 
 from __future__ import annotations

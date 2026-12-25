@@ -1,10 +1,7 @@
 """End-to-end tests for the ``fpu`` top level (``hw/rtl/fpu/fpu.v``).
 
-The DUT exposes one in-order issue port with a single-cycle accept (``ready`` is
-tied high) and a tagged write-back port.  Single-cycle units (everything except
-FMA, FDIV and FSQRT) answer combinationally in the issuing cycle; the longer
-units answer a few cycles later, carrying the instruction id through so results
-can be matched.
+The DUT exposes one ready/valid issue port and a tagged write-back port.
+The two FDIV slots can overlap, and all units share the result arbiter.
 
 Every expected value comes from :mod:`harness.lib.fp32`, an exact
 :class:`~fractions.Fraction`-based IEEE-754 binary32 model -- including the
@@ -666,9 +663,14 @@ async def test_flush_cancels_writeback(dut):
     tag = agent.alloc_tag()
     txn = FpuTxn(op=R.OP_FDIV_S, src1=R.f2b(1.0), src2=R.f2b(3.0), tag=tag,
                  note="flushed divide")
+    # An older division in the other slot must survive the flush.
+    older = FpuTxn(op=R.OP_FDIV_S, src1=R.f2b(5.0), src2=R.f2b(7.0), tag=(tag-1) & 31)
+    await agent.send(older)
     agent.forget(tag)
     await agent.send(txn)
     await agent.flush(tag)
+    result = await agent.wait_result(older.tag, RESULT_TIMEOUT_NS)
+    assert result == R.op_div(older.src1, older.src2)
 
     # Give the pipeline plenty of cycles to (wrongly) produce the result.
     from cocotb.triggers import RisingEdge
@@ -687,8 +689,10 @@ async def test_flush_cancels_writeback(dut):
     await agent.stop()
 
 
-def _expected_single_cycle(op: int, a: int, b: int) -> int:
-    """Reference result for the single-cycle ops used in the burst tests."""
+def _expected_burst(op: int, a: int, b: int) -> int:
+    """Reference result for the ops used in the burst tests."""
+    if op == R.OP_FDIV_S:
+        return R.op_div(a, b)[0]
     if op == R.OP_FADD_S:
         return R.op_add(a, b, R.RNE)[0]
     if op == R.OP_FMUL_S:
@@ -721,7 +725,7 @@ async def _burst(dut, agent: FpuAgent, ops: list[int], rng: random.Random):
     cycles = 0
     for idx, op in enumerate(ops):
         a, b = spike(rng), spike(rng)
-        batch.append((op, a, b, _expected_single_cycle(op, a, b)))
+        batch.append((op, a, b, _expected_burst(op, a, b)))
         agent.forget(idx)
 
         # Present the op (the very first iteration arrives from a falling edge).
@@ -738,6 +742,22 @@ async def _burst(dut, agent: FpuAgent, ops: list[int], rng: random.Random):
         await FallingEdge(d.clk)
         d.valid.value = 0
     return batch, cycles
+
+
+@cocotb.test()
+async def test_back_to_back_dividers(dut):
+    """Two independent SRT slots must sustain a pair per 15-cycle interval."""
+    agent = FpuAgent(dut, CLK_NS)
+    await agent.start()
+    ops = [R.OP_FDIV_S] * 16
+    batch, cycles = await _burst(dut, agent, ops, random.Random(BASE_SEED + 0xd17))
+    for tag, (_, a, b, expected) in enumerate(batch):
+        result, flags = await agent.wait_result(tag, RESULT_TIMEOUT_NS)
+        assert (result, flags) == (expected, R.op_div(a, b)[1])
+    dut._log.info("FDIV burst accepted %d requests in %d cycles", len(ops), cycles)
+    assert sorted(tag for tag, _, _ in agent.observed) == list(range(len(ops)))
+    assert cycles <= 7*15 + 2
+    await agent.stop()
 
 
 @cocotb.test()
@@ -954,17 +974,18 @@ async def test_multi_cycle_backpressure(dut):
         sb.check(got, exp_res, f"div burst #{idx} result")
         sb.check_flags(flags, exp_flags, f"div burst #{idx} fflags")
 
-    # Per-op ready: while the divider is busy a second divide must be refused,
-    # but an unrelated op must still be accepted (that is the point of making
-    # ready depend on the opcode rather than being a single global gate).
-    txn = FpuTxn(op=R.OP_FDIV_S, src1=R.f2b(1.0), src2=R.f2b(7.0), note="ready probe")
-    agent.forget(txn.tag)
-    txn.tag = agent.alloc_tag()
-    await agent.send(txn)
-
-    dut.req.value = agent.pack_req(R.OP_FDIV_S)
-    await Timer(1, unit="ns")
-    sb.check_int(int(dut.ready.value), 0, "ready must be low for FDIV while busy")
+    # Both independent slots accept work. A third FDIV must stall while
+    # unrelated operations remain eligible for issue.
+    probes = []
+    for i in (1, 2):
+        txn = FpuTxn(op=R.OP_FDIV_S, src1=R.f2b(float(i)), src2=R.f2b(7.0),
+                     tag=agent.alloc_tag(), note="ready probe")
+        agent.forget(txn.tag)
+        await agent.send(txn)
+        probes.append(txn)
+        dut.req.value = agent.pack_req(R.OP_FDIV_S)
+        await Timer(1, unit="ns")
+        sb.check_int(int(dut.ready.value), int(i == 1), f"FDIV ready after {i} requests")
 
     dut.req.value = agent.pack_req(R.OP_FSQRT_S)
     await Timer(1, unit="ns")
@@ -978,10 +999,11 @@ async def test_multi_cycle_backpressure(dut):
     await Timer(1, unit="ns")
     sb.check_int(int(dut.ready.value), 1, "ready must stay high for FMUL")
 
-    # The probe divide must still complete on its own tag.
-    got, _flags = await agent.wait_result(txn.tag, RESULT_TIMEOUT_NS)
-    exp_res, _ = R.op_div(R.f2b(1.0), R.f2b(7.0))
-    sb.check(got, exp_res, "the in-flight divide must still complete")
+    for probe in probes:
+        got, flags = await agent.wait_result(probe.tag, RESULT_TIMEOUT_NS)
+        expected, exp_flags = R.op_div(probe.src1, probe.src2)
+        sb.check(got, expected, "in-flight divide tag")
+        sb.check_flags(flags, exp_flags, "in-flight divide flags")
 
     sb.log_summary(dut)
     sb.report()

@@ -108,6 +108,7 @@ public:
     // 处理队列: run_kernels=false 时遇到 LAUNCH 就停下(内核交给调试器单步)
     int  process(bool run_kernels, std::string* err);
     bool launch_pending() const { return launch_pending_; }
+    void set_stats_hook(std::function<void(const RunStats&)> f) { stats_hook_ = std::move(f); }
     void set_launch_hook(std::function<void()> f) { launch_hook_ = std::move(f); }
     bool finish_launch(std::string* err);      // 内核跑完后的收尾 + 继续处理后续命令
 
@@ -199,6 +200,7 @@ private:
     std::vector<CmdInfo> history_;
 
     std::function<void()> launch_hook_;
+    std::function<void(const RunStats&)> stats_hook_;
     Gfx2D      gfx_;                 // 2D 引擎(GFX.md): 与 machine_.fb_base/fb_size 共享帧缓冲几何
     Gfx3D      gfx3_;                // 3D 引擎(GFX.md §10): 同一块帧缓冲 + 独立深度缓冲
     bool       gemm_busy_ = false, gemm_done_ = false;

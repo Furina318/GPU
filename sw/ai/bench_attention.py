@@ -10,7 +10,7 @@ from infer import BUILD, RTL, SIM
 from profile_sm import ATTENTION_MODES, OP_MODES, profile
 
 
-def run(preset, operators):
+def run(preset, operators, rtl=RTL):
     parent = BUILD / ("operators" if operators else "attention")
     parent.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix=preset+"-", dir=parent))
@@ -26,13 +26,19 @@ def run(preset, operators):
         (d/"sm-request.txt").write_text(f"{preset} 2 {flags} {ids}\n")
         print(f"Running {mode}", flush=True)
         with (d/"run.log").open("w") as log:
-            subprocess.run([RTL, "--tinygpt-sm", d, "--max-cycles", "100000000",
+            subprocess.run([rtl, "--tinygpt-sm", d, "--max-cycles", "100000000",
                             "--perf-log", d/"perf.log"], stdout=log, check=True)
     return root
 
 
 def compare(root, operators):
     modes = OP_MODES if operators else ATTENTION_MODES
+    # Older reports predate the fused and history modes.
+    if (root / "summary.csv").exists() and not (root / modes[-1]).is_dir():
+        with (root / "summary.csv").open() as stream:
+            old = tuple(row["mode"] for row in csv.DictReader(stream))
+            if old and old == modes[:len(old)]:
+                modes = old
     base = root / modes[0]
     request = (base/"sm-request.txt").read_text()
     rows = []
@@ -57,21 +63,35 @@ def compare(root, operators):
                          sm1_active=p["sm_counters"]["SM1"]["active"],
                          fp_issue=sum(sm["fp_issue"] for sm in p["sm_counters"].values())))
         if operators:
-            rows[-1].update({key: p["operator_cycles"][key] for key in ("norm", "quant", "post", "gelu")})
+            cycles = p["operator_cycles"]
+            rows[-1].update({key: cycles[key] for key in ("norm", "norm_quant", "quant", "post", "gelu")})
+            rows[-1]["quant"] += cycles["quant_columns"]
+            rows[-1]["gelu"] += cycles["peak_gelu"]
     if operators:
         # Each extra prefill LayerNorm warp converts width to float once
         # (eight lanes). Both norms in each block do this, final norm doesn't.
         layers = 4 if request.startswith("v1 ") else 1
         prefill_rows = p["token_write_cycles"] - 1
         for row in rows:
-            slots = {"multi": 4, "dual": 8}.get(row["mode"], 1)
+            slots = {"multi": 4, "dual": 8, "fused": 8, "columns": 8}.get(row["mode"], 1)
             extra = 8 * 2 * layers * (min(prefill_rows, slots)-1)
+            if layers == 4 and row["mode"] == "columns":
+                # Per decode layer, K128 adds 8 peak comparisons and 3 scale
+                # divisions. K512 adds 120 comparisons and 7 scale divisions.
+                extra += layers * (8 + 3 + 120 + 7)
             if row["fp_issue"] - rows[0]["fp_issue"] != extra:
-                raise ValueError("unexpected FPU issue count after parallel LayerNorm")
+                raise ValueError(f"unexpected FPU issue count for {row['mode']}")
     elif request.startswith("v1 "):
         # For 32-wide heads the only FP issue delta is fewer vector divides.
-        # One instruction uses eight scalar FPU requests, across 4 x 4 heads.
-        saved = 8 * 4 * 4 * sum(4*n - (n+7)//8 for n in range(1, p["token_write_cycles"]+1))
+        # Serial computes 32 divides per position. Reuse computes one,
+        # including in the last partially occupied group of each head.
+        lengths = range(1, p["token_write_cycles"]+1)
+        saved = 4 * 4 * sum(31*n for n in lengths)
+        if (root/"summary.csv").exists():
+            # Legacy attention images also divided all padded lanes.
+            old_saved = 8*4*4*sum(4*n - (n+7)//8 for n in lengths)
+            if rows[0]["fp_issue"] - rows[1]["fp_issue"] == old_saved:
+                saved = old_saved
         if any(rows[0]["fp_issue"] - row["fp_issue"] != saved for row in rows[1:]):
             raise ValueError("unexpected v1 FPU request count after probability reuse")
     if (rows[-1]["total"] >= rows[0]["total"]
@@ -88,9 +108,10 @@ def compare(root, operators):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rtl", type=Path, default=RTL)
     parser.add_argument("--operators", action="store_true", help="vary operators with attention fixed at dual")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--preset", choices=("debug", "v1"), default="debug")
     source.add_argument("--report", type=Path, help="recheck a previous benchmark directory")
     args = parser.parse_args()
-    compare(args.report or run(args.preset, args.operators), args.operators)
+    compare(args.report or run(args.preset, args.operators, args.rtl), args.operators)

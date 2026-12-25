@@ -606,6 +606,7 @@ bool CommandProcessor::complete_launch(std::string* err) {
     if (!machine_.launched()) return true;
 
     const StopReason st = machine_.run(timeout_cycles_);
+    if (stats_hook_) stats_hook_(machine_.stats);
     const RunStats& s = machine_.stats;
     LogI("LAUNCH 完成判定: %s; %llu 周期, %llu 条指令(%llu warp-指令), IPC(SM)≈%.2f",
          st.name(), (unsigned long long)s.cycles, (unsigned long long)s.issued,

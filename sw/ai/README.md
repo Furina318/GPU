@@ -46,18 +46,18 @@ python3 sw/ai/infer.py --prompt 'Once upon a time, a little rabbit' \
 
 ### 注意力模式
 
-默认 `--attention dual` 在两个 SM 上分配注意力。多行预填充让两个 SM 交替负责奇偶行，单步解码让每个 SM 负责一半的头。需要定位差异时可按 `serial`、`reuse`、`multi`、`heads`、`dual` 的顺序测试[概率复用和并行调度](sm/README.md#注意力分工)。指令模拟器能对拍数值，周期由 RTL 给出。
+默认 `--attention history` 在两个 SM 上分配注意力。多行预填充交替负责奇偶行，短前缀单步解码按头分工。v1 单行解码从第 17 个位置起，每头用两个 warp 分段计算 QK。需要定位差异时可按 `serial`、`reuse`、`multi`、`heads`、`dual`、`history` 的顺序测试[概率复用和并行调度](sm/README.md#注意力分工)。指令模拟器能对拍数值，周期由 RTL 给出。
 
 ```bash
 make -C sw/ai bench-attention             # debug 模型，4 个输入和 2 个输出
 make -C sw/ai bench-attention PRESET=v1   # 4 层，3 个输入和 2 个输出，耗时较长
 ```
 
-两者均用固定测试权重，逐一运行五种模式的真实 RTL，核对相同的镜像、请求、INT32、逐层结果、KV、logits 和生成 ID。每次在 `build/attention/` 下新建目录。打开 `summary.csv` 比较各模式的注意力周期和完整请求周期。预填充和注意力总计已包括独立的 KV 写入。原目录可用 `python3 sw/ai/bench_attention.py --report DIR` 离线复验。
+两者均用固定测试权重，逐一运行六种模式的真实 RTL，核对相同的镜像、请求、INT32、逐层结果、KV、logits 和生成 ID。每次在 `build/attention/` 下新建目录。打开 `summary.csv` 比较各模式的注意力周期和完整请求周期。预填充和注意力总计已包括独立的 KV 写入。原目录可用 `python3 sw/ai/bench_attention.py --report DIR` 离线复验。
 
 ### 其余算子模式
 
-默认 `--ops dual` 让两个 SM 分担 GELU、投影还原、激活量化和 LayerNorm。前两项按连续 8 个元素分组，后两项按行划分，详见[分工规则](sm/README.md#其余算子的分工)。`--ops single` 全部使用单 warp，`gelu` 只并行 GELU，`multi` 在 SM0 上并行四项。注意力由 `--attention` 单独控制。
+默认 `--ops columns` 保留单行 LayerNorm 与量化融合。v1 单行的两次独立量化改为按列分工，注意力输出用一个 SM 的四个 warp，FFN 下投影用两个 SM 的八个 warp。选择 `--ops fused` 可回到按行量化。多行预填充和 debug 沿用原有分工，详见[分工规则](sm/README.md#其余算子的分工)。`--ops single` 全部使用单 warp，`gelu` 只并行 GELU，`multi` 在 SM0 上并行四项。注意力由 `--attention` 单独控制。
 
 ```bash
 make -C sw/ai bench-ops
@@ -65,7 +65,43 @@ make -C sw/ai bench-ops PRESET=v1
 python3 sw/ai/infer.py --ops multi --attention dual --prompt 'Once upon a time' --verify
 ```
 
-前两条使用固定测试权重，将注意力固定为 dual，检查四种调度的中间张量、ID、浮点请求和完整周期。结果在 `build/operators/<配置>-<随机后缀>/summary.csv`。这里的 prefill 和 decode 覆盖整步，`bench-attention` 对应两列只覆盖注意力与 KV。离线复查用 `python3 sw/ai/bench_attention.py --operators --report DIR`。
+前两条使用固定测试权重，将注意力固定为 dual，检查六种调度的中间张量、ID、浮点请求和完整周期。结果在 `build/operators/<配置>-<随机后缀>/summary.csv`。这里的 prefill 和 decode 覆盖整步，`bench-attention` 对应两列只覆盖注意力与 KV。离线复查用 `python3 sw/ai/bench_attention.py --operators --report DIR`。
+
+### 量化与除法吞吐
+
+```bash
+make -C sw/ai bench-quant
+make -C sw/ai bench-quant DIV_SLOTS=4
+python3 sw/ai/infer.py --backend rtl --fixture --tokens 2 --verify --div-slots 4
+```
+
+RTL 默认每 SM 两个除法槽。`--div-slots 4` 使用独立的 `ai-div4` 构建，与附加加法器组合时使用 `ai-add-div4`。激活仍逐元素执行 FP32 除法和最近偶数舍入。独立测试核对随机值、全零、半整数和每个生产者提供最大值的情况。`build/quant-*/summary.csv` 中的 cycles 只计量化内核的 SM 活动时间。512 列测试预置八个峰值，完整请求需同时统计 `peak_gelu` 和 `quant_columns`。从仓库根目录执行 `python3 sw/ai/profile_sm.py 运行目录`，`gemm_ports` 分开记录 32 位与 64 位流量。
+
+### 单行 LayerNorm
+
+`--norm strict` 默认从左到右累加，兼容旧请求。`--norm tree` 用一个 warp 执行固定的求和树。`--norm fast` 让同一 SM 的四个 warp 各处理 32 列，执行同一棵树。后两种模式要求 v1 以及 `--ops fused` 或 `--ops columns`，仅改变单行 128 列的融合调用。多行预填充保留按行并行，词表投影前的末行可以使用 fast。详见[归约次序和共享区布局](sm/README.md#单行树形归约)。
+
+`--verify` 使用所选顺序逐位检查 INT32、隐藏状态、KV、logits 和生成 ID。两种树形模式应相同。相对 strict，舍入差异可能改变长序列生成结果。要求复现旧记录时请保留 strict。
+
+```bash
+make -C sw/ai check-sm NORM=fast
+make -C sw/ai bench-norm
+make -C sw/ai bench-norm-add
+python3 sw/ai/infer.py --backend rtl --fixture --tokens 2 --norm fast --verify
+python3 sw/ai/infer.py --backend rtl --fixture --tokens 2 --norm fast --verify --extra-fadd
+```
+
+标准与附加加法器的 RTL 构建分别保存在 `sim/run-sim/build/ai` 和 `ai-add`。`--extra-fadd` 或 `make -C sw/ai infer BACKEND=rtl NORM=fast EXTRA_FADD=1` 为每个 SM 增加一条 FP32 加减通路。该选项独立于归约顺序，默认关闭。两个 bench 目标无需训练权重，将 8 组输入的全行打包结果、比例和性能计数保存在 `build/norm-*/`，汇总见 `summary.csv`。完整请求的分项周期保存在运行目录内的 `result.json`。
+
+### Warp 归约对照
+
+```bash
+make -C sw/ai bench-warp       # C++ 指令模拟器，默认用 build/run/prompt0 的 16+2 请求
+make -C sw/ai bench-warp-rtl   # 同一 RTL 比较两种归约的算子周期
+make -C sw/ai bench-history    # 单层注意力，17、32、64、128 个位置
+```
+
+前两项固定 `@dual +dual`，用 `TINYAI_SHARED_REDUCE` 切回共享区归约，对拍 INT32、隐藏层、KV、logits 和 ID。没有训练权重时先执行 `make -C sim/simulator test-tinygpt`，然后追加 `MODEL=../../sim/simulator/build/tinygpt/v1`。第三项独立构造输入，包含历史首位置和新增 KV，统计两次启动及额外镜像加载开销。
 
 ### 构建与 C 级回归
 

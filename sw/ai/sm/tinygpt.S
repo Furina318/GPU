@@ -1,4 +1,4 @@
-; Single resident SGK1 image. All shared workspaces are private to a warp.
+; Single resident SGK1 image. SM-local barriers only.
 ; The entry table must match Op in sm_forward.hpp. All offsets are bytes.
 j embed
 j norm
@@ -7,6 +7,12 @@ j post
 j gelu
 j attention
 j append_kv
+j norm_quant
+j score_half
+j gather_scores
+j norm_tree
+j peak_gelu
+j quant_columns
 
 ; ids, embedding INT8, embedding scales, position, X, rows, width
 embed:
@@ -59,7 +65,12 @@ embed_end:
 
 ; X, normalized, gamma, beta, rows, width, warps.
 ; One warp per row. Each local slot owns 4 KiB, including sum8 scratch.
+norm_quant:
+    addi r30, r0, 1
+    j norm_begin
 norm:
+    mov r30, r0
+norm_begin:
     lui r31, CONST_BASE_HI
     ld.g r1, 0(r31)
     ld.g r2, 4(r31)
@@ -97,16 +108,24 @@ norm_row:
 mean_loop:
     ld.g r13, 0(r1)
     st.s 32(r12), r13
+#ifdef TINYAI_SHARED_REDUCE
     st.s 0(r9), r13
 #include "sum8.inc"
+#else
+    reduce.add.f32 r20, r13, r20
+#endif
     addi r1, r1, 32
     addi r12, r12, 32
     setp.ne p1, r12, r11
     @p1 br.simt mean_loop, variance
 variance:
     @p3 fdiv r14, r20, r10
+#ifdef TINYAI_SHARED_REDUCE
     @p3 st.s 0(r21), r14
     ld.s r14, 0(r21)
+#else
+    shfl.idx r14, r14, r0
+#endif
     mov r20, r0
     mov r12, r9
 var_loop:
@@ -114,8 +133,12 @@ var_loop:
     fsub r13, r13, r14
     st.s 32(r12), r13
     fmul r15, r13, r13
+#ifdef TINYAI_SHARED_REDUCE
     st.s 0(r9), r15
 #include "sum8.inc"
+#else
+    reduce.add.f32 r20, r15, r20
+#endif
     addi r12, r12, 32
     setp.ne p1, r12, r11
     @p1 br.simt var_loop, affine
@@ -124,18 +147,17 @@ affine:
     @p3 fadd r14, r14, r7
     @p3 fsqrt r14, r14
     @p3 fdiv r14, r8, r14
+#ifdef TINYAI_SHARED_REDUCE
     @p3 st.s 0(r21), r14
     ld.s r14, 0(r21)
+#else
+    shfl.idx r14, r14, r0
+#endif
     mov r12, r9
+    setp.ne p1, r30, r0
+    @p1 br.simt affine_pack, norm_end
 affine_loop:
-    add r15, r3, r12
-    add r16, r4, r12
-    ld.g r17, 0(r15)
-    ld.g r18, 0(r16)
-    ld.s r13, 32(r12)
-    fmul r13, r13, r14
-    fmul r13, r13, r17
-    fadd r13, r13, r18
+#include "affine.inc"
     st.g 0(r2), r13
     addi r2, r2, 32
     addi r12, r12, 32
@@ -149,6 +171,32 @@ norm_next:
     @p1 br.simt norm_row, norm_end
 norm_end:
     exit
+
+; Single 128-channel row. Keep the affine output in this warp's scratch,
+; accumulate abs maxima and reuse the exact quantization/packing path.
+; Argument 1 is packed A and argument 7 is the scale destination.
+affine_pack:
+    mov r22, r0
+affine_pack_loop:
+#include "affine.inc"
+    st.s 32(r12), r13
+    slli r13, r13, 1
+    srli r13, r13, 1
+    fmax r22, r22, r13
+    addi r12, r12, 32
+    setp.ne p1, r12, r11
+    @p1 br.simt affine_pack_loop, affine_peak
+affine_peak:
+    mov r15, r22
+    ld.g r3, 28(r31)
+    mov r4, r25
+    slli r10, r9, 2
+    add r13, r10, r6
+    ld.g r6, 80(r31)
+    ld.g r7, 72(r31)
+    mov r27, r0
+    mov r28, r0
+    j peak_reduce
 
 ; input, packed A, row scales, rows, K, warps. K multiple of 32.
 ; One writer per packed word. Adding 1.5*2^23 rounds to nearest even.
@@ -200,6 +248,7 @@ peak_loop:
     setp.ne p1, r14, r12
     @p1 br.simt peak_loop, peak_reduce
 peak_reduce:
+#ifdef TINYAI_SHARED_REDUCE
     ; Lane zero already holds the first partial maximum.
     st.s 0(r9), r15
     ld.s r16, 4(r21)
@@ -216,35 +265,26 @@ peak_reduce:
     @p3 fmax r15, r15, r16
     ld.s r16, 28(r21)
     @p3 fmax r15, r15, r16
+#else
+    reduce.max.f32 r15, r15, r0
+#endif
     @p3 fdiv r15, r15, r6
     setp.feq p1, r15, r0
     @p1 mov r15, r8
     @p3 st.g 0(r3), r15
+#ifdef TINYAI_SHARED_REDUCE
     @p3 st.s 0(r21), r15
     ld.s r15, 0(r21)
+#else
+    shfl.idx r15, r15, r0
+#endif
     mov r14, r10
 pack_loop:
     ld.s r16, 32(r14)
     ld.s r17, 36(r14)
     ld.s r18, 40(r14)
     ld.s r19, 44(r14)
-    fdiv r16, r16, r15
-    fdiv r17, r17, r15
-    fdiv r18, r18, r15
-    fdiv r19, r19, r15
-    fadd r16, r16, r7
-    fadd r17, r17, r7
-    fadd r18, r18, r7
-    fadd r19, r19, r7
-    andi r16, r16, 255
-    andi r17, r17, 255
-    andi r18, r18, 255
-    slli r17, r17, 8
-    slli r18, r18, 16
-    slli r19, r19, 24
-    or r16, r16, r17
-    or r18, r18, r19
-    or r16, r16, r18
+#include "pack.inc"
     st.g 0(r2), r16
     addi r2, r2, 32
     addi r14, r14, 128
@@ -368,52 +408,30 @@ post_end:
 
 ; In-place GELU, count, warps. Count is a multiple of 8 * warps.
 gelu:
-    lui r31, CONST_BASE_HI
-    ld.g r1, 0(r31)
-    ld.g r2, 4(r31)
-    ld.g r3, 84(r31)
-    ld.g r4, 88(r31)
-    ld.g r5, 68(r31)
-    ld.g r6, 64(r31)
-    ld.g r12, 8(r31)
-    slli r12, r12, 3
-    slli r13, r12, 2
-    wmov r14, wid
-    slli r14, r14, 5
-    add r1, r1, r14
-    tmov r7, tid
-    slli r7, r7, 2
-    add r1, r1, r7
-gelu_loop:
-    ld.g r8, 0(r1)
-    fmul r9, r3, r8
-    fmul r9, r9, r8
-    fmul r9, r9, r8
-    fadd r9, r9, r8
-    fmul r9, r9, r4
-    setp.flt p2, r9, r0
-    fadd r24, r9, r9
-    @!p2 fsub r24, r0, r24
-#include "exp.inc"
-    fsub r10, r6, r24
-    fadd r11, r6, r24
-    fdiv r10, r10, r11
-    @p2 fsub r10, r0, r10
-    fadd r10, r6, r10
-    fmul r8, r5, r8
-    fmul r8, r8, r10
-    st.g 0(r1), r8
-    add r1, r1, r13
-    sub r2, r2, r12
-    setp.ne p1, r2, r0
-    @p1 br.simt gelu_loop, gelu_end
-gelu_end:
-    exit
+#define GELU_LOOP gelu_loop
+#define GELU_END gelu_end
+#include "gelu.inc"
+#undef GELU_LOOP
+#undef GELU_END
+
+peak_gelu:
+#define PEAK_GELU
+#define GELU_LOOP peak_gelu_loop
+#define GELU_END peak_gelu_end
+#include "gelu.inc"
+#undef GELU_LOOP
+#undef GELU_END
+#undef PEAK_GELU
+
+#include "quant_columns.inc"
 
 ; Q, K cache, V cache, Y, first position, rows, model and head width in
 ; bytes, scale, head stride in KV, live slots/SM, SM1 head offset,
 ; split rows across SMs, reuse probabilities, physical slots/SM.
 ; For split prefill CP retires append_kv before either SM reads the cache.
+gather_scores:
+    addi r30, r0, 2
+    j attn_begin
 append_kv:
     addi r30, r0, 1
     j attn_begin
@@ -458,11 +476,17 @@ attn_begin:
     tmov r10, tid
     slli r10, r10, 2
     setp.eq p3, r10, r0
+#ifdef TINYAI_SHARED_REDUCE
     add r23, r21, r10
+#else
+    ; No shared reduction scratch needed.
+#endif
     addi r11, r21, 192
-    setp.ne p1, r30, r0
-    @p1 br.simt kv_row, attn_end
-    j attn_row
+    setp.eq p1, r30, r0
+    @p1 br.simt attn_row, attn_end
+    addi r14, r0, 2
+    setp.eq p1, r30, r14
+    @p1 br.simt gather_head, attn_end
 
 ; One writer per (head, row). QKV rows are interleaved, K/V rows contiguous.
 kv_row:
@@ -496,6 +520,41 @@ attn_row:
     mul r12, r5, r8
     add r13, r2, r12
     add r14, r3, r12
+#ifndef TINYAI_SHARED_REDUCE
+    ; A 32-wide head fits in four lane registers. Split prefill already
+    ; published KV and can bypass the whole copy loop.
+    addi r16, r0, 128
+    setp.ne p1, r8, r16
+    @p1 br.simt save_generic, scores
+    add r16, r1, r10
+    ld.g r25, 0(r16)
+    ld.g r26, 32(r16)
+    ld.g r27, 64(r16)
+    ld.g r28, 96(r16)
+    @!p2 br.simt scores, scores
+    add r16, r16, r7
+    add r13, r13, r10
+    add r14, r14, r10
+    ld.g r17, 0(r16)
+    ld.g r18, 32(r16)
+    ld.g r19, 64(r16)
+    ld.g r20, 96(r16)
+    st.g 0(r13), r17
+    st.g 32(r13), r18
+    st.g 64(r13), r19
+    st.g 96(r13), r20
+    add r16, r16, r7
+    ld.g r17, 0(r16)
+    ld.g r18, 32(r16)
+    ld.g r19, 64(r16)
+    ld.g r20, 96(r16)
+    st.g 0(r14), r17
+    st.g 32(r14), r18
+    st.g 64(r14), r19
+    st.g 96(r14), r20
+    j scores
+save_generic:
+#endif
     mov r15, r10
 save_kv:
     add r16, r1, r15
@@ -521,6 +580,34 @@ scores:
     mov r13, r2
     mov r14, r11
     lui r19, -2048
+#ifndef TINYAI_SHARED_REDUCE
+    addi r16, r0, 128
+    setp.ne p1, r8, r16
+    @p1 br.simt score_position, softmax
+    add r13, r13, r10
+score32:
+    ; Group the four coalesced reads for ordinary per-head scoring.
+    ld.g r15, 0(r13)
+    ld.g r16, 32(r13)
+    ld.g r17, 64(r13)
+    ld.g r18, 96(r13)
+    fmul r15, r15, r25
+    fmul r16, r16, r26
+    fmul r17, r17, r27
+    fmul r18, r18, r28
+    reduce.add.f32 r20, r15, r0
+    reduce.add.f32 r20, r16, r20
+    reduce.add.f32 r20, r17, r20
+    reduce.add.f32 r20, r18, r20
+    @p3 fmul r20, r20, r9
+    @p3 fmax r19, r19, r20
+    @p3 st.s 0(r14), r20
+    add r13, r13, r8
+    addi r14, r14, 4
+    setp.ne p1, r14, r12
+    @p1 br.simt score32, softmax
+    j softmax
+#endif
 score_position:
     mov r15, r10
     mov r20, r0
@@ -530,8 +617,12 @@ score_group:
     add r16, r21, r15
     ld.s r18, 32(r16)
     fmul r17, r17, r18
+#ifdef TINYAI_SHARED_REDUCE
     st.s 0(r23), r17
 #include "sum8.inc"
+#else
+    reduce.add.f32 r20, r17, r20
+#endif
     addi r15, r15, 32
     setp.ltu p1, r15, r8
     @p1 br.simt score_group, score_store
@@ -544,37 +635,54 @@ score_store:
     setp.ne p1, r14, r12
     @p1 br.simt score_position, softmax
 softmax:
+#ifdef TINYAI_SHARED_REDUCE
     @p3 st.s 0(r21), r19
     ld.s r19, 0(r21)
+#else
+    shfl.idx r19, r19, r0
+#endif
     mov r14, r11
     mov r20, r0
 exp_group:
     add r16, r14, r10
     setp.ltu p2, r16, r12
-    mov r24, r19
-    @p2 ld.s r24, 0(r16)
+    ; FMA has no predicate field. Skip padded lanes for the whole polynomial.
+    @!p2 br.simt exp_done, exp_done
+    ld.s r24, 0(r16)
     fsub r24, r24, r19
 #include "exp.inc"
-    @!p2 mov r24, r0
     st.s 0(r16), r24
+exp_done:
+#ifdef TINYAI_SHARED_REDUCE
+    @!p2 mov r24, r0
     st.s 0(r23), r24
 #include "sum8.inc"
+#else
+    @p2 reduce.add.f32 r20, r24, r20
+#endif
     addi r14, r14, 32
     setp.ltu p1, r14, r12
     @p1 br.simt exp_group, normalize_probs
 normalize_probs:
+#ifdef TINYAI_SHARED_REDUCE
     @p3 st.s 0(r21), r20
     ld.s r20, 0(r21)
+#else
+    ; The last masked fold writes participating lanes only. Broadcast
+    ; its lane-zero sum before normalizing the earlier full groups.
+    shfl.idx r20, r20, r0
+#endif
     ld.g r24, 52(r31)
     setp.eq p1, r24, r0
     @p1 br.simt weighted, attn_next
-    ; Eight positions at once. exp_group zeroed the last group's padding.
+    ; Eight positions at once. Mask padding in the final group.
     mov r14, r11
 prob_group:
     add r16, r14, r10
-    ld.s r17, 0(r16)
-    fdiv r17, r17, r20
-    st.s 0(r16), r17
+    setp.ltu p2, r16, r12
+    @p2 ld.s r17, 0(r16)
+    @p2 fdiv r17, r17, r20
+    @p2 st.s 0(r16), r17
     addi r14, r14, 32
     setp.ltu p1, r14, r12
     @p1 br.simt prob_group, prob_done
@@ -589,18 +697,20 @@ prob_done:
     mov r19, r0
     mov r20, r0
 reuse_value:
+    ; Consume each V group before loading the next. Neighboring warps
+    ; can use the LSU during the multiply and the ordered accumulation.
     ld.s r16, 0(r14)
     ld.g r24, 0(r13)
-    ld.g r25, 32(r13)
-    @p2 ld.g r26, 64(r13)
-    @p2 ld.g r27, 96(r13)
     fmul r24, r16, r24
-    fmul r25, r16, r25
-    @p2 fmul r26, r16, r26
-    @p2 fmul r27, r16, r27
     fadd r17, r17, r24
+    ld.g r25, 32(r13)
+    fmul r25, r16, r25
     fadd r18, r18, r25
+    @p2 ld.g r26, 64(r13)
+    @p2 fmul r26, r16, r26
     @p2 fadd r19, r19, r26
+    @p2 ld.g r27, 96(r13)
+    @p2 fmul r27, r16, r27
     @p2 fadd r20, r20, r27
     add r13, r13, r8
     addi r14, r14, 4
@@ -648,3 +758,7 @@ attn_next:
     @p1 br.simt attn_row, attn_end
 attn_end:
     exit
+
+#include "history.inc"
+
+#include "norm_tree.inc"

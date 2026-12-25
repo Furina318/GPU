@@ -43,18 +43,18 @@ class SmTest(unittest.TestCase):
         self.assertIn(f"PASS {5 * steps} GEMM", self.execute("check"))
         with (self.output / "operations.tsv").open() as f:
             lines = list(csv.DictReader(f, delimiter="\t"))
-        multi = mode in ("multi", "heads", "dual")
-        split = mode == "dual" and len(ids) > 1
+        multi = mode in ("multi", "heads", "dual", "history")
+        split = mode in ("dual", "history") and len(ids) > 1
         self.assertEqual(len(lines), (21 if multi else 22)*steps + split)
         trace = [(row["op"], int(row["warps"])) for row in lines
                  if row["op"] in ("append_kv", "attention")]
-        warps = {"multi": 2, "heads": 5, "dual": 5}.get(mode, 1)
+        warps = {"multi": 2, "heads": 5, "dual": 5, "history": 5}.get(mode, 1)
         expected = [("attention",warps)] * (steps if multi else 2*steps)
         if split:
             expected[:1] = [("append_kv",6), ("attention",6)]
         self.assertEqual(trace, expected)
         first = [row for row in lines if row["position"] == "0"]
-        limit = {"dual": 8, "multi": 4}.get(ops, 1) if mode else 1
+        limit = {"dual": 8, "fused": 8, "columns": 8, "multi": 4}.get(ops, 1) if mode else 1
         decode = [row for row in lines if row["position"] == str(len(ids))]
         for rows, phase in [(len(ids), first), (1, decode)]:
             if not phase:
@@ -78,9 +78,69 @@ class SmTest(unittest.TestCase):
         ref = capture(None)
         schedules = [(m, None) for m in ("serial", "reuse", "multi", "heads", "dual")]
         schedules += [("dual", op) for op in ("single", "gelu", "multi", "dual")]
+        schedules.extend([("history", "fused"), ("history", "columns")])
         for mode, ops in schedules:
             with self.subTest(mode=mode, ops=ops):
                 self.assertEqual(ref, capture(mode, ops))
+
+    def test_v1_collectives(self):
+        # Cross the history threshold and check a partial final group.
+        # The last prefill norm is always a single row, even for 15 inputs.
+        shutil.copyfile(SIM / "tinygpt/v1/weights.f32", self.weights)
+        ids = " ".join(map(str, range(15)))
+        def capture(flags):
+            self.request.write_text(f"v1 3 {flags} {ids}\n")
+            self.execute("record")
+            self.assertIn("PASS 51 GEMM", self.execute("check"))
+            return [(self.output / name).read_bytes() for name in
+                    ("ids.txt", "results.i32", "hidden.f32", "kv.f32", "logits.f32")]
+        self.assertEqual(capture("@dual +dual"), capture("@history +fused"))
+        with (self.output / "operations.tsv").open() as f:
+            trace = list(csv.DictReader(f, delimiter="\t"))
+        self.assertEqual([int(r["position"]) for r in trace if r["op"] == "norm_quant"],
+                         [0] + [15]*9 + [16]*9)
+        self.assertEqual([(r["op"], int(r["warps"])) for r in trace if r["position"] == "16"
+                          and r["op"] in ("score_half", "gather_scores")],
+                         [("score_half", 8), ("gather_scores", 6)]*4)
+
+    def test_v1_tree_and_four_warps(self):
+        shutil.copyfile(SIM / "tinygpt/v1/weights.f32", self.weights)
+        def capture(mode, warps):
+            self.request.write_text(f"v1 2 @history +fused /{mode} 3 1 9\n")
+            self.execute("record")
+            self.assertIn("PASS 34 GEMM", self.execute("check"))
+            with (self.output / "operations.tsv").open() as f:
+                trace = list(csv.DictReader(f, delimiter="\t"))
+            self.assertEqual([(int(r["position"]), int(r["warps"])) for r in trace
+                              if r["op"] == "norm_tree"], [(0, warps)] + [(3, warps)]*9)
+            self.assertEqual([int(r["warps"]) for r in trace if r["op"] == "norm"], [3]*8)
+            self.assertFalse(any(r["op"] == "norm_quant" for r in trace))
+            ids = (self.output / "ids.txt").read_text().split()
+            self.assertEqual(self.execute("reference").split(), ids)
+            return [(self.output / name).read_bytes() for name in
+                    ("ids.txt", "results.i32", "hidden.f32", "kv.f32", "logits.f32")]
+        self.assertEqual(capture("tree", 1), capture("fast", 4))
+
+    def test_v1_column_quantization(self):
+        shutil.copyfile(SIM / "tinygpt/v1/weights.f32", self.weights)
+        def capture(mode, norm, ids):
+            self.request.write_text(f"v1 2 @history +{mode} /{norm} {ids}\n")
+            self.execute("record")
+            self.assertIn("PASS 34 GEMM", self.execute("check"))
+            with (self.output / "operations.tsv").open() as f:
+                trace = list(csv.DictReader(f, delimiter="\t"))
+            single = 1 + int(len(ids.split()) == 1)
+            cols = [(r["op"], int(r["warps"])) for r in trace
+                    if r["op"] in ("peak_gelu", "quant_columns")]
+            expected = [("quant_columns", 4), ("peak_gelu", 8), ("quant_columns", 8)]
+            self.assertEqual(cols, expected*4*single if mode == "columns" else [])
+            return [(self.output / name).read_bytes() for name in
+                    ("ids.txt", "results.i32", "hidden.f32", "kv.f32", "logits.f32")]
+
+        for norm, ids in (("strict", "0"), ("fast", " ".join(map(str, range(17))))):
+            self.assertEqual(capture("fused", norm, ids), capture("columns", norm, ids))
+        self.weights.write_bytes(bytes(self.weights.stat().st_size))
+        self.assertEqual(capture("fused", "strict", "1"), capture("columns", "strict", "1"))
 
     def test_offline_generation_and_teacher_forcing(self):
         generated = self.record(3, [1023, 0, 1])
@@ -138,6 +198,9 @@ class SmTest(unittest.TestCase):
             ("debug 1 0 xyz", "invalid prompt"),
             ("debug 1 @unknown 0", "invalid attention"),
             ("debug 1 @dual +unknown 0", "invalid operator"),
+            ("debug 1 @dual +fused /fast 0", "require v1"),
+            ("v1 1 @dual +dual /tree 0", "require v1"),
+            ("v1 1 @history +fused /unknown 0", "invalid norm"),
         ]:
             with self.subTest(data=data):
                 self.request.write_text(data)

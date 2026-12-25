@@ -16,7 +16,7 @@ static void reference(const sm::fs::path& dir, bool score) {
     Sampler sampler(dir,req.ids);
     std::cout << std::setprecision(12);
     for (int i=0; i<req.steps; ++i) {
-        auto result=forward(model,cache,req.ids,host_gemm,Math::Shader);
+        auto result=forward(model,cache,req.ids,host_gemm,Math::Shader,req.order());
         int id;
         if (score) {
             if (!(std::cin >> id) || id < 0 || id >= req.cfg.vocab)
@@ -68,7 +68,7 @@ static void check(const sm::fs::path& dir) {
             ++commands;
             return result;
         };
-        auto ref=forward(model,cache,req.ids,project,Math::Shader);
+        auto ref=forward(model,cache,req.ids,project,Math::Shader,req.order());
         auto baseline=forward(model,native,req.ids,host_gemm);
         for (int l=0; l<req.cfg.layers; ++l)
             compare(layers,ref.hidden[l],prefix+"layer "+std::to_string(l));
@@ -105,7 +105,18 @@ int main(int argc,char** argv) try {
     simu::Machine machine;
     simu::CommandProcessor cp(machine);
     simu::SimPort port(machine,cp);
+    simu::RunStats total;
+    if (mode == "record") cp.set_stats_hook([&](const simu::RunStats& launch) {
+        total.issued += launch.issued;
+        for (const auto& [name, count] : launch.icount) total.icount[name] += count;
+    });
     sm::generate(argv[2],port,0,100000000,mode=="record");
+    if (mode == "record") {
+        std::cout << "Warp instructions issued=" << total.issued;
+        for (auto name : {"ld.s","st.s","ld.g","st.g","reduce.add.f32","reduce.max.f32","shfl.idx"})
+            std::cout << ' ' << name << '=' << total.icount[name];
+        std::cout << '\n';
+    }
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "TinyGPT: " << e.what() << '\n';

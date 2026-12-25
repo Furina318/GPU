@@ -22,7 +22,7 @@ inline double pct(uint64_t n, uint64_t d) { return d ? 100.0 * n / d : 0.0; }
 struct Axi {
     uint64_t ar = 0, aw = 0, r = 0, w = 0, wr_bytes = 0, ar_wait = 0, aw_wait = 0;
 
-    // One bit per master in the packed A-port handshake vectors. Port B has one master.
+    // One bit per master in the packed A-port handshake vectors. B readers have separate probes.
     void sample(unsigned bit, unsigned arvalid, unsigned arready, unsigned awvalid,
                 unsigned awready, unsigned rvalid, unsigned rready, unsigned wvalid,
                 unsigned wready, unsigned strobe)
@@ -85,7 +85,7 @@ class Monitor {
     bool quiet;
     uint64_t cycles = 0, sm_busy = 0, gfx_busy = 0, overlap = 0;
     Sm sm[2];
-    Axi a[4], b;
+    Axi a[4], b, weights;
     Snapshot start;
 
     bool matches(const Snapshot& end) const
@@ -94,16 +94,23 @@ class Monitor {
             && end.aw - start.aw == uint32_t(a[0].aw + a[1].aw + a[2].aw + a[3].aw)
             && end.rd - start.rd == uint32_t(4 * (a[0].r + a[1].r + a[2].r + a[3].r))
             && end.wr - start.wr == uint32_t(a[0].wr_bytes + a[1].wr_bytes + a[2].wr_bytes + a[3].wr_bytes)
-            && end.b_ar - start.b_ar == uint32_t(b.ar)
+            && end.b_ar - start.b_ar == uint32_t(b.ar + weights.ar)
             && end.b_aw - start.b_aw == uint32_t(b.aw)
-            && end.b_rd - start.b_rd == uint32_t(8 * b.r)
+            && end.b_rd - start.b_rd == uint32_t(8 * (b.r + weights.r))
             && end.b_wr - start.b_wr == uint32_t(b.wr_bytes);
     }
 
 public:
     uint64_t frames = 0;
     uint64_t gemm_busy = 0, mac_cycles = 0, macs = 0;
-    const Axi& gemm_bus() const { return a[3]; }
+    // The TinyGPT command trace reports aggregate reads in 32-bit words.
+    Axi gemm_bus() const {
+        Axi total = a[3];
+        total.ar += weights.ar;
+        total.r += 2 * weights.r;
+        total.ar_wait += weights.ar_wait;
+        return total;
+    }
 
     Monitor(const Vgpu_system& t, std::string file, std::string kind, std::string workload,
             bool silent)
@@ -150,6 +157,8 @@ public:
                         r.gpu_system__DOT__a_rvalid, r.gpu_system__DOT__a_rready,
                         r.gpu_system__DOT__a_wvalid, r.gpu_system__DOT__a_wready,
                         (r.gpu_system__DOT__a_wstrb >> (4 * i)) & 15);
+        weights.sample(1, r.gpu_system__DOT__v_arvalid, r.gpu_system__DOT__v_arready, 0, 0,
+                       r.gpu_system__DOT__v_rvalid, r.gpu_system__DOT__v_rready, 0, 0, 0);
         b.sample(1, r.gpu_system__DOT__d_arvalid, r.gpu_system__DOT__d_arready,
                  r.gpu_system__DOT__d_awvalid, r.gpu_system__DOT__d_awready,
                  r.gpu_system__DOT__d_rvalid, r.gpu_system__DOT__d_rready,
@@ -187,6 +196,7 @@ public:
         a[1].print(out, "A/SM0", 4, cycles);
         a[2].print(out, "A/SM1", 4, cycles);
         a[3].print(out, "A/GEMM", 4, cycles);
+        weights.print(out, "B/GEMV", 8, cycles);
         b.print(out, "B/2D", 8, cycles);
         out << "AXI vs RTL: " << (ok ? "OK" : "MISMATCH") << "\n\n";
         if (!ok) std::fprintf(stderr, "警告: 软件 AXI 计数与 RTL 不一致\n");

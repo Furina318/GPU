@@ -1,0 +1,17 @@
+    fdiv r16, r16, r15
+    fdiv r17, r17, r15
+    fdiv r18, r18, r15
+    fdiv r19, r19, r15
+    fadd r16, r16, r7
+    fadd r17, r17, r7
+    fadd r18, r18, r7
+    fadd r19, r19, r7
+    andi r16, r16, 255
+    andi r17, r17, 255
+    andi r18, r18, 255
+    slli r17, r17, 8
+    slli r18, r18, 16
+    slli r19, r19, 24
+    or r16, r16, r17
+    or r18, r18, r19
+    or r16, r16, r18

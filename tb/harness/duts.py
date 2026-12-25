@@ -8,7 +8,7 @@ be elaborated together).  ``tb/run.py --list`` prints this table.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .env import RTL_DIR
@@ -138,7 +138,7 @@ DUTS: dict[str, Dut] = {
         parameters={"ID_WIDTH": 5},
         test_module="tests.fpu.test_fpu_top",
     ),
-    #: The 5-port arbiter as instantiated inside `fpu` (same RTL, other config).
+    # One or two SRT divider slots in the FPU.
     "fpu_arbiter_5": Dut(
         name="fpu_arbiter_5",
         essential=False,
@@ -146,6 +146,15 @@ DUTS: dict[str, Dut] = {
         sources=(FPU_DIR / "fpu_arbiter.v",),
         include_dirs=(FPU_DIR,),
         parameters={"NUM_PORTS": 5, "ID_WIDTH": 5, "DATA_WIDTH": 32},
+        test_module="tests.fpu.test_fpu_arbiter",
+    ),
+    "fpu_arbiter_6": Dut(
+        name="fpu_arbiter_6",
+        essential=False,
+        toplevel="fpu_arbiter",
+        sources=(FPU_DIR / "fpu_arbiter.v",),
+        include_dirs=(FPU_DIR,),
+        parameters={"NUM_PORTS": 6, "ID_WIDTH": 5, "DATA_WIDTH": 32},
         test_module="tests.fpu.test_fpu_arbiter",
     ),
     # -- shader core front end (SystemVerilog) ------------------------------
@@ -408,6 +417,11 @@ DUTS: dict[str, Dut] = {
         test_module="tests.core.test_fetch_imem",
     ),
 }
+
+
+# Replay the complete SM suite with simultaneous FP issue and writeback.
+DUTS["core_fadd"] = replace(DUTS["core"], name="core_fadd", essential=False,
+                            parameters={"EXTRA_FADD": 1})
 
 
 def get(name: str) -> Dut:

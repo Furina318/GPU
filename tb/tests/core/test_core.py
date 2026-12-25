@@ -980,6 +980,11 @@ async def test_divergent_barrier(dut):
     dut.launch_flags.value = 1
     src = (ROOT / "sim/simulator/tests/err_bar_div.S").read_text()
     assert await run_kernel(dut, src, max_cycles=200) == (0, 4, 0x34)
+    dut.rst.value = 1
+    await tick(dut, 3)
+    dut.rst.value = 0
+    dut.launch_flags.value = 0
+    assert await run_kernel(dut, src.replace("bar.sync", "bar.sm"), max_cycles=200) == (0, 4, 0x34)
 
 
 @cocotb.test()
@@ -1077,3 +1082,180 @@ done:
     """, gmem=mem, max_cycles=250)
     assert (done, err) == (1, 0), f"FAULT_PC={pc:#x}"
     assert mem.peek(0x10000000) == 42
+
+
+@cocotb.test()
+async def test_warp_collectives(dut):
+    """Four warps contend for one FPU. Check seed, predicate, aliases and source validity."""
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    g = GMem()
+    src = """
+        lui r10, 0x10000
+        tmov r1, tid
+        wmov r2, wid
+        slli r3, r2, 8
+        add r10, r10, r3
+        slli r3, r1, 2
+        add r10, r10, r3
+        andi r3, r1, 1
+        setp.eq p1, r3, r0
+        add r3, r1, r2
+        i2f r4, r3
+        i2f r5, r1
+        @!p1 reduce.add.f32 r4, r5, r4
+        @!p0 reduce.add.f32 r4, r4, r0
+        st.g 0(r10), r4
+        lui r6, -2048
+        fsub r7, r0, r5
+        @!p1 reduce.max.f32 r7, r7, r6
+        st.g 32(r10), r7
+        addi r8, r0, 3
+        shfl.xor r3, r3, r8
+        st.g 64(r10), r3
+        shfl.down r9, r1, r8
+        st.g 96(r10), r9
+        mov r9, r1
+        @p1 shfl.idx r9, r3, r8
+        st.g 128(r10), r9
+        addi r8, r0, -1
+        shfl.down r8, r1, r8
+        st.g 160(r10), r8
+        @p1 br.simt even, join
+        reduce.add.f32 r5, r5, r0
+        j join
+    even:
+        reduce.max.f32 r5, r5, r0
+    join:
+        st.g 192(r10), r5
+        exit
+    """
+    assert (await run_kernel(dut, src, num_warps=WARPS, gmem=g))[:2] == (1, 0)
+    for warp in range(WARPS):
+        for lane in range(LANES):
+            odd = lane % 2
+            expected = [_fbits(17 + warp if odd else lane + warp), _fbits(-1 if odd else -lane),
+                        (lane ^ 3) + warp, lane + 3 if lane < 5 else lane,
+                        lane if odd else (lane ^ 3) + warp, lane, _fbits(16 if odd else 6)]
+            for i, want in enumerate(expected):
+                addr = 0x10000000 + 256*warp + 32*i + 4*lane
+                assert g.peek(addr) == want, (warp, lane, i, hex(g.peek(addr)), hex(want))
+
+
+@cocotb.test()
+async def test_warp_fold_order(dut):
+    """Rounding after every addition, NaNs, signed zero and a singleton mask."""
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    g = GMem()
+    # (2^25 + 1) - 2^25 + 1 rounds to 1. A pairwise tree produces 0.
+    for i, x in enumerate([2**25, 1, -2**25, 1, 0, 0, 0, 0]):
+        g.poke(0x10000000 + 4*i, _fbits(x))
+        g.poke(0x10000020 + 4*i, [0x7fc12345, 0, 0x80000000][min(i, 2)])
+    src = """
+        lui r10, 0x10000
+        tmov r1, tid
+        slli r2, r1, 2
+        add r10, r10, r2
+        ld.g r3, 0(r10)
+        ld.g r4, 32(r10)
+        lui r5, -524288
+        reduce.add.f32 r3, r3, r0
+        st.g 64(r10), r3
+        reduce.max.f32 r5, r4, r5
+        st.g 96(r10), r5
+        reduce.add.f32 r4, r4, r0
+        st.g 128(r10), r4
+        addi r2, r0, 6
+        setp.eq p1, r1, r2
+        @p1 reduce.add.f32 r3, r3, r3
+        st.g 160(r10), r3
+        exit
+    """
+    assert (await run_kernel(dut, src, gmem=g))[:2] == (1, 0)
+    for lane in range(LANES):
+        for i, want in enumerate([_fbits(1), 0, 0x7fc00000, _fbits(2 if lane == 6 else 1)]):
+            assert g.peek(0x10000040 + 32*i + 4*lane) == want, (lane, i)
+
+
+@cocotb.test()
+async def test_ordered_sum_cycles(dut):
+    """Compare the same eight ordered folds with and without shared scratch."""
+    fresh(dut)
+    reference = (ROOT / "sw/ai/sm/sum8.inc").read_text()
+    cycles = []
+    for shared in (True, False):
+        dut.rst.value = 1
+        await tick(dut, 3)
+        dut.rst.value = 0
+        g = GMem()
+        src = """
+            tmov r1, tid
+            setp.eq p3, r1, r0
+            i2f r13, r1
+            slli r9, r1, 2
+            mov r20, r0
+            mov r21, r0
+        """
+        if shared:
+            src += ("st.s 0(r9), r13\n" + reference + "\n") * 8
+            src += "@p3 st.s 0(r21), r20\nld.s r20, 0(r21)\n"
+        else:
+            src += "reduce.add.f32 r20, r13, r20\n" * 8
+        src += """
+            lui r10, 0x10000
+            add r10, r10, r9
+            st.g 0(r10), r20
+            exit
+        """
+        assert (await run_kernel(dut, src, gmem=g))[:2] == (1, 0)
+        assert all(g.peek(0x10000000 + 4*i) == _fbits(224) for i in range(LANES))
+        cycles.append(LAST_CYCLES)
+    dut._log.info("8 ordered sums, shared=%d cycles, reduce=%d cycles", *cycles)
+    assert cycles[1] < cycles[0]
+
+
+@cocotb.test()
+async def test_sm_barrier_and_fp_ports(dut):
+    """Two barrier generations, interleaved ports, nonuniform lane tags."""
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    g = GMem()
+    src = """
+        tmov r1, tid
+        wmov r2, wid
+        slli r3, r2, 3
+        add r3, r3, r1
+        slli r4, r3, 2
+        addi r5, r4, 32
+        andi r5, r5, 127
+        i2f r6, r3
+        st.s 0(r4), r6
+        bar.sm
+        ld.s r7, 0(r5)
+        fadd r8, r7, r6
+        fmul r9, r8, r6
+        fsub r9, r9, r7
+        setp.ne p1, r1, r0
+        @p1 fadd r9, r9, r6
+        bar.sm
+        reduce.add.f32 r10, r9, r0
+        lui r11, 0x10000
+        add r11, r11, r4
+        st.g 0(r11), r9
+        st.g 128(r11), r10
+        exit
+    """
+    assert assemble(src).flags() == assemble("st.g 0(r0), r0").flags()
+    assert assemble(src.replace("bar.sm", "bar.sync")).flags() != assemble(src).flags()
+    assert (await run_kernel(dut, src, num_warps=4, gmem=g))[:2] == (1, 0)
+    def expected(i):
+        neighbor = (i + LANES) % 32
+        return (neighbor+i)*i - neighbor + (i if i % LANES else 0)
+    for i in range(32):
+        start = i // LANES * LANES
+        assert g.peek(0x10000000 + 4*i) == _fbits(expected(i))
+        assert g.peek(0x10000080 + 4*i) == _fbits(sum(map(expected, range(start, start+LANES))))

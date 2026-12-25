@@ -83,10 +83,19 @@ def check(model, out):
                "--top-p", "0.9", "--no-repeat-ngram", "4", "--seed", "42"]
     a = generate(*options, "--attention", "serial", "--ops", "single")
     b = generate(*options, "--verify")
-    if a["generated_ids"] != b["generated_ids"] or b["attention"] != "dual":
+    if a["generated_ids"] != b["generated_ids"] or b["attention"] != "history":
         raise AssertionError("seeded sampling differs across attention modes")
-    if (a["ops"], b["ops"]) != ("single", "dual"):
+    if (a["ops"], b["ops"]) != ("single", "columns"):
         raise AssertionError("operator mode differs from request")
+    assert b["norm"] == "strict" and not b["extra_fadd"]
+    tree = generate(*options, "--norm", "tree", "--verify")
+    fast = generate(*options, "--norm", "fast", "--verify")
+    assert tree["norm"] == "tree" and fast["norm"] == "fast"
+    assert tree["generated_ids"] == fast["generated_ids"]
+    generate(*options, "--ops", "dual", "--norm", "fast", error="--ops fused")
+    generate(*options, "--extra-fadd", error="--backend rtl")
+    generate(*options, "--div-slots", "4", error="--backend rtl")
+    assert b["div_slots"] == 2
     streamed = generate(*options, "--stream", "--char-delay-ms", "0", "--verify")
     assert streamed["generated_ids"] == b["generated_ids"] and streamed["stream"]
     generate("--stream", stdin="故事💻\n")

@@ -78,9 +78,10 @@ void decode_operands(uint32_t inst, Fmt fmt, DecodedInst& d) {
         d.shamt = uint8_t(imm9_i(inst) & 0x1F);
     d.is_branch  = (op == OP_BR);
     d.is_ipdom   = (op == OP_IPDOM);
-    d.is_barrier = (op == OP_CTRL && d.funct3 == 0b001);
+    d.is_barrier = (op == OP_CTRL && (d.funct3 == 0b001 || d.funct3 == 0b101));
     d.is_exit    = (op == OP_CTRL && d.funct3 == 0b010);
-    d.is_fp      = (op == OP_R && d.funct3 == 0b001) || (op == OP_R4 && d.funct3 == 0b000);
+    d.is_fp      = (op == OP_R && (d.funct3 == 1 || (d.funct3 == 2 && d.funct4 < 2))) ||
+                    (op == OP_R4 && d.funct3 == 0b000);
     d.is_load    = (op == OP_LD);
     d.is_store   = (op == OP_ST);
     d.is_shared  = (d.is_load || d.is_store) && d.funct3 == 0b001;
@@ -104,9 +105,9 @@ bool validate(DecodedInst& d) {
 
     if (d.is_barrier || d.is_exit) {
         if (d.pred.psel || d.pred.inv)
-            return bad(d, "bar.sync/exit 必须无谓词");
+            return bad(d, "bar.sync/bar.sm/exit 必须无谓词");
         if (d.rd || d.rs1 || d.imm_raw)
-            return bad(d, "bar.sync/exit 的 rd/rs1/imm 必须为 0");
+            return bad(d, "bar.sync/bar.sm/exit 的 rd/rs1/imm 必须为 0");
     }
     switch (op) {
     case OP_R:
@@ -116,6 +117,8 @@ bool validate(DecodedInst& d) {
             if (d.funct4 > 8) return bad(d, "FP32 保留 funct4");
             if ((d.funct4 == 5 || d.funct4 == 6 || d.funct4 == 8) && d.rs2 != 0)
                 return bad(d, "f2i/i2f/fsqrt 的 rs2 必须是 r0");
+        } else if (d.funct3 == 0b010) {
+            if (d.funct4 > 4) return bad(d, "Warp 保留 funct4");
         } else {
             return bad(d, "R 型保留 funct3");
         }
@@ -135,8 +138,8 @@ bool validate(DecodedInst& d) {
         if (d.funct3 > 0b001) return bad(d, "st 型保留 funct3");
         break;
     case OP_CTRL:
-        if (d.funct3 == 0b000 || d.funct3 > 0b100) return bad(d, "控制类保留 funct3");
-        if (d.funct3 >= 0b011 && d.rs1 != 0) return bad(d, "tmov/wmov 的 rs1 必须是 r0 (ISA §5.7)");
+        if (d.funct3 == 0b000 || d.funct3 > 0b101) return bad(d, "控制类保留 funct3");
+        if ((d.funct3 == 0b011 || d.funct3 == 0b100) && d.rs1 != 0) return bad(d, "tmov/wmov 的 rs1 必须是 r0 (ISA §5.7)");
         break;
     case OP_IPDOM:
         if (d.rd) return bad(d, "ipdom 的 rd 必须为 0");
@@ -183,6 +186,13 @@ bool decode(uint32_t inst, DecodedInst& out) {
     INSTPAT("011 ??? 0 ????? ????? 001 ????? 0110011", i2f,  R);
     INSTPAT("011 ??? 1 ????? ????? 001 ????? 0110011", fdiv, R);
     INSTPAT("100 ??? 0 ????? ????? 001 ????? 0110011", fsqrt, R);
+
+    // Warp collectives (§5.11)
+    INSTPAT("000 ??? 0 ????? ????? 010 ????? 0110011", reduce.add.f32, R);
+    INSTPAT("000 ??? 1 ????? ????? 010 ????? 0110011", reduce.max.f32, R);
+    INSTPAT("001 ??? 0 ????? ????? 010 ????? 0110011", shfl.idx, R);
+    INSTPAT("001 ??? 1 ????? ????? 010 ????? 0110011", shfl.down, R);
+    INSTPAT("010 ??? 0 ????? ????? 010 ????? 0110011", shfl.xor, R);
 
     // ── 融合乘加 (R4 型, 无谓词) ──
     INSTPAT("??? ??0 0 ????? ????? 000 ????? 1010011", fma.f32,    R4);
@@ -234,6 +244,7 @@ bool decode(uint32_t inst, DecodedInst& out) {
 
     // ── 控制与特殊 ──
     INSTPAT("??? ??? ?????? ????? 001 ????? 0101011", bar.sync, CTRL);
+    INSTPAT("??? ??? ?????? ????? 101 ????? 0101011", bar.sm,   CTRL);
     INSTPAT("??? ??? ?????? ????? 010 ????? 0101011", exit,     CTRL);
     INSTPAT("??? ??? ?????? ????? 011 ????? 0101011", tmov,     CTRL);
     INSTPAT("??? ??? ?????? ????? 100 ????? 0101011", wmov,     CTRL);

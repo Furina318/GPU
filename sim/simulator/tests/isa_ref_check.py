@@ -53,7 +53,8 @@ def rows(block):
 
 def doc_instructions():
     doc = {}
-    for block, f3 in ((sec("### 5.1 ", "### 5.2 "), "000"), (sec("### 5.2 ", "### 5.3 "), "001")):
+    for block, f3 in ((sec("### 5.1 ", "### 5.2 "), "000"), (sec("### 5.2 ", "### 5.3 "), "001"),
+                      (sec("### 5.11 ", "## 6. "), "010")):
         for first, rest in rows(block):
             m = re.match(r"`([a-z0-9_.]+)\s+([^`]*)`", first)
             if m and rest and re.fullmatch(r"[01]{4}", rest[0]):
@@ -124,11 +125,11 @@ def doc_pseudo():
 def assembler_set():
     s = open(ASM).read()
     names = set()
-    for tbl in ("INT_ALU", "FP_ALU", "FMA", "IMM_ALU"):
+    for tbl in ("INT_ALU", "FP_ALU", "WARP_ALU", "FMA", "IMM_ALU"):
         m = re.search(rf"^{tbl}\s*=\s*\{{(.*?)\}}", s, re.S | re.M)
         if m:
             names |= set(re.findall(r"'([^']+)'\s*:", m.group(1)))
-    names |= {"f2i", "i2f", "lui", "ld.g", "ld.s", "st.g", "st.s", "ipdom", "bar.sync",
+    names |= {"f2i", "i2f", "lui", "ld.g", "ld.s", "st.g", "st.s", "ipdom", "bar.sync", "bar.sm",
               "exit", "tmov", "wmov", "br.simt", "imad"}
     # setp 是 cond × family 组合出来的(不在上面的表里): 从汇编器的条件名表里取
     m = re.search(r"^SETP\s*=\s*\{(.*?)\}", s, re.S | re.M)

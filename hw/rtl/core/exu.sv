@@ -189,12 +189,17 @@ module exu import core_pkg::*; #(
     // P0-1: FPU 是每 SM 一个的流水单元。这里一次性把该 warp 所有活跃 lane
     // 连续发进去(能被 fpu_ready 接多少就发多少), 每个 op 带 lane 号; 结果按
     // lane 回填到 wb_acc, 全部到齐才写回。不再"发一个 lane 等一个结果"。
-    assign fpu_req  = (state == E_FPU) && issue_todo[lane_q];
+    // A reduction has a true dependency between lanes. Let the other
+    // warps use this SM's FPU while waiting for the previous tagged result.
+    wire reducing = dec_q.fmt == FMT_R && dec_q.funct3 == 3'b010 && dec_q.fpu_en;
+    logic [31:0] fold_acc;
+    assign fpu_req  = (state == E_FPU) && issue_todo[lane_q] &&
+                      (!reducing || issued_mask == wb_acc_done);
     assign fpu_lane = lane_q;
     assign fpu_op   = dec_q.fpu_op;
     assign fpu_rm   = dec_q.frm;
-    assign fpu_src1 = rs1_q[lane_q];
-    assign fpu_src2 = rs2_q[lane_q];
+    assign fpu_src1 = reducing ? fold_acc : rs1_q[lane_q];
+    assign fpu_src2 = reducing ? rs1_q[lane_q] : rs2_q[lane_q];
     assign fpu_src3 = rs3_q[lane_q];
     assign mem_en = (state == E_LSU) && !lsu_started;
 
@@ -260,6 +265,23 @@ module exu import core_pkg::*; #(
         end
     endfunction
 
+    // Check high bits before narrowing the shuffle index. The extra bit
+    // detects overflow in shfl.down. Masked or invalid sources select self.
+    function automatic logic [LW-1:0] shuffle_src(
+        input logic [LW-1:0] dst, input logic [31:0] arg,
+        input logic [3:0] op, input logic [LANES-1:0] mask);
+        logic [LW:0] src;
+        begin
+            case (op)
+                4'd3: src = {1'b0, dst} + {1'b0, arg[LW-1:0]};
+                4'd4: src = {1'b0, dst ^ arg[LW-1:0]};
+                default: src = {1'b0, arg[LW-1:0]};
+            endcase
+            shuffle_src = (|arg[31:LW] || src[LW] || !mask[src[LW-1:0]])
+                        ? dst : src[LW-1:0];
+        end
+    endfunction
+
     //  写回数据选择
     logic [LANES-1:0][31:0] wb_now;
 
@@ -274,6 +296,8 @@ module exu import core_pkg::*; #(
                     wb_now[li] = li[31:0];              // tid
                 else if (dec.is_wmov)
                     wb_now[li] = {29'h0, warp_id};              // wid(3 位)
+                else if (dec.fmt == FMT_R && dec.funct3 == 3'b010)
+                    wb_now[li] = rs1_data[shuffle_src(LW'(li), rs2_data[li], dec.funct4, eff_mask)];
                 else if (dec.alu_en)
                     wb_now[li] = alu_res[li];
             end
@@ -293,6 +317,7 @@ module exu import core_pkg::*; #(
             inst_q       <= '0;
             dec_q        <= '0;
             mask_q       <= '0;
+            fold_acc     <= '0;
             rs1_q        <= '0;
             rs2_q        <= '0;
             wb_acc       <= '0;
@@ -343,6 +368,7 @@ module exu import core_pkg::*; #(
                             mem_lane_wdata  <= rs2_data;
                             state              <= E_LSU;
                         end else if (dec.fpu_en) begin
+                            fold_acc <= rs2_data[first_lane(eff_mask)];
                             state <= E_FPU;
                         end else if (dec.mdu_en || dec.imad_en) begin
                             state <= E_MDU;
@@ -404,14 +430,15 @@ module exu import core_pkg::*; #(
                                              ~({{(LANES-1){1'b0}}, 1'b1} << lane_q));
                     end
                     if (fpu_rsp_valid) begin
-                        wb_acc[fpu_rsp_lane]      <= fpu_result;
+                        if (reducing) fold_acc <= fpu_result;
+                        else wb_acc[fpu_rsp_lane] <= fpu_result;
                         wb_acc_done[fpu_rsp_lane] <= 1'b1;
                     end
                     if ((issue_todo == '0) && (lane_todo == '0)) begin
                         wb_valid_q    <= 1'b1;
                         wb_gpr_we_q   <= dec_q.wr_gpr;
                         wb_gpr_addr_q <= dec_q.rd;
-                        wb_gpr_data_q <= wb_acc;
+                        wb_gpr_data_q <= reducing ? {LANES{fold_acc}} : wb_acc;
                         state       <= E_WB;
                     end
                 end

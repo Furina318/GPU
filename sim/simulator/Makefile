@@ -120,7 +120,11 @@ check-cli: $(BUILD)/simulator $(IMAGES)
 	@python3 ../../sw/frontend/tests/cli_matrix.py --bin $(BUILD)/simulator --backend simu
 
 ## make test → 回归测试: 文档一致性 + ISA 表三方对照 + ISA §2.6 错误路径 + 运行模式 + 动画 demo
-test: $(BUILD)/simulator $(BUILD)/anim $(IMAGES) test-tinygpt
+$(BUILD)/test_collectives: tests/collectives.cpp $(BUILD)/libsimu.a
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS)
+
+test: $(BUILD)/simulator $(BUILD)/anim $(IMAGES) test-tinygpt $(BUILD)/test_collectives
+	$(BUILD)/test_collectives
 	$(MAKE) check-config
 	python3 tests/doc_consistency_check.py
 	python3 tests/isa_ref_check.py

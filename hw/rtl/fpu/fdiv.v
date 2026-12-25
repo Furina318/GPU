@@ -318,7 +318,7 @@ module fdiv #(
             wb_id_r    <= {ID_WIDTH{1'b0}};
             wb_result_r<= 32'd0;
             wb_fflags_r<= 5'd0;
-        end else if (flush) begin
+        end else if (flush && busy && id_ff == flush_id) begin
             busy       <= 1'b0;
             cnt        <= 5'd0;
             wb_valid_r <= 1'b0;

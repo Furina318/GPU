@@ -117,15 +117,37 @@ static Floats project(const Linear& w, const Floats& x, const Gemm& gemm) {
     return y;
 }
 
-static Floats normalize(const Norm& ln, Floats x) {
+// Four independent 32-channel tiles. Each lane owns columns i+8*j.
+// Round every node in FP32 in the same order as sm/norm_tree.inc.
+static float tree_sum128(const float* row) {
+    float tile[4];
+    for (int t = 0; t < 4; ++t) {
+        const float* x = row + 32*t;
+        float lane[8];
+        for (int i = 0; i < 8; ++i)
+            lane[i] = (x[i]+x[i+8]) + (x[i+16]+x[i+24]);
+        for (int stride : {4, 2, 1})
+            for (int i = 0; i < stride; ++i) lane[i] += lane[i+stride];
+        tile[t] = lane[0];
+    }
+    return (tile[0]+tile[1]) + (tile[2]+tile[3]);
+}
+
+static Floats normalize(const Norm& ln, Floats x, NormOrder order) {
     const int d = int(ln.scale.size());
+    const bool tree = order == NormOrder::Tree && d == 128 && x.size() == 128;
     for (size_t i = 0; i < x.size(); i += d) {
-        float mean = std::accumulate(x.begin()+i, x.begin()+i+d, 0.f) / d;
+        float mean = (tree ? tree_sum128(x.data()) :
+                      std::accumulate(x.begin()+i, x.begin()+i+d, 0.f)) / d;
+        float squares[128];
         float var = 0;
         for (int j = 0; j < d; ++j) {
             x[i+j] -= mean;
-            var += x[i+j] * x[i+j];
+            float square = x[i+j] * x[i+j];
+            if (tree) squares[j] = square;
+            else var += square;
         }
+        if (tree) var = tree_sum128(squares);
         float inv = 1.f / std::sqrt(var / d + 1.e-5f);
         for (int j = 0; j < d; ++j)
             x[i+j] = x[i+j] * inv * ln.scale[j] + ln.bias[j];
@@ -181,7 +203,7 @@ static Floats attention(Cache& cache, int layer, const Floats& qkv, int rows, Ma
 }
 
 Result forward(const Model& model, Cache& cache, const std::vector<int>& ids,
-               const Gemm& gemm, Math math) {
+               const Gemm& gemm, Math math, NormOrder order) {
     const auto& cfg = model.cfg;
     if (cache.cfg.layers != cfg.layers || cache.cfg.heads != cfg.heads ||
         cache.cfg.context != cfg.context || cache.cfg.width != cfg.width)
@@ -206,7 +228,7 @@ Result forward(const Model& model, Cache& cache, const std::vector<int>& ids,
     Result result;
     for (int l = 0; l < cfg.layers; ++l) {
         const auto& b = model.blocks[l];
-        auto input = normalize(b.ln1, x);
+        auto input = normalize(b.ln1, x, order);
         auto qkv = project(b.qkv, input, gemm);
         auto attn = project(b.out, attention(cache, l, qkv, rows, math), gemm);
         if (l == 0) {
@@ -214,7 +236,7 @@ Result forward(const Model& model, Cache& cache, const std::vector<int>& ids,
             result.qkv_output = std::move(qkv);
         }
         for (size_t i = 0; i < x.size(); ++i) x[i] += attn[i];
-        auto ff = project(b.up, normalize(b.ln2, x), gemm);
+        auto ff = project(b.up, normalize(b.ln2, x, order), gemm);
         for (float& v : ff) {
             const float arg = .79788456f*(v + .044715f*v*v*v);
             v = .5f*v*(1.f + (math == Math::Shader ? shader_tanh(arg) : std::tanh(arg)));
@@ -223,7 +245,7 @@ Result forward(const Model& model, Cache& cache, const std::vector<int>& ids,
         for (size_t i = 0; i < x.size(); ++i) x[i] += down[i];
         result.hidden.push_back(x);
     }
-    auto last = normalize(model.final_norm, Floats(x.end()-d, x.end()));
+    auto last = normalize(model.final_norm, Floats(x.end()-d, x.end()), order);
     result.logits = project(emb, last, gemm);
     cache.length += rows;
     return result;

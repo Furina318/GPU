@@ -4,7 +4,7 @@
 
 **从这里开始读**:想写内核 → [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D/3D 图形 → [图形引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
 
-[TinyGPT 计划](PLAN.md)的完整前向已接通。输入 ID 后，[SM](sw/ai/sm/README.md) 计算嵌入、归一化、量化、注意力与 GELU，维护显存中的 KV。[矩阵引擎](hw/rtl/tensor/README.md)复用 64 个乘法器执行 GEMM 和单行 GEMV。注意力预填充按头和行分到两个 SM，解码按头分工。LayerNorm 和激活量化按行并行，投影还原与 GELU 按列分组。主机加载模型、分词、提交命令并从 logits 采样。3 组训练权重请求已通过 [C 级全系统 RTL 验收](docs/TINYGPT.md#110-流式输出和访存优化)，共 48 个新 token 与量化参考一致。在双 SM 并行的基础上，重叠 GEMV 装载与计算、减少 SM 重复访存并按谓词发射运算，将 16+16 请求从 15,598,976 拍降至平均约 14,217,475 拍。
+[TinyGPT 计划](PLAN.md)的完整前向已接通。输入 ID 后，[SM](sw/ai/sm/README.md) 计算嵌入、归一化、量化、注意力与 GELU，维护显存中的 KV。[矩阵引擎](hw/rtl/tensor/README.md)复用 64 个乘法器执行 GEMM 和单行 GEMV。注意力预填充按头和行分到两个 SM，解码从第 17 个位置开始分段。多行 LayerNorm 和激活量化按行并行，v1 单行独立量化按列分给 4 或 8 个 warp，LayerNorm 可选[同一 SM 内四个 warp 协作](sw/ai/README.md#单行-layernorm)，投影还原与 GELU 按列分组。主机加载模型、分词、提交命令并从 logits 采样。3 组训练权重请求已通过 [C 级全系统 RTL 验收](docs/TINYGPT.md#110-流式输出和访存优化)，共 48 个新 token 与量化参考一致。最新的 [P0 对照](docs/TINYGPT.md#114-gemv-供数与按列量化)在同一组 16+2 请求上将单步解码从 544,504 拍降至 368,202 拍，默认使用严格归一化和每 SM 两个除法槽。
 
 ```bash
 # 无需训练，使用固定测试权重
@@ -40,7 +40,7 @@ python3 sw/ai/infer.py --prompt 'Once upon a time, a little rabbit' --tokens 16 
 | 单元 | 规模 |
 |---|---|
 | 着色器核(SM) | 2 个;每核 4 warp × 8 lane = 32 线程;每个 lane 有 32 个 32 位通用寄存器，整数与 FP32 共用，另有谓词 p0–p3 |
-| 指令集 | RV32IMF 子集 + SIMT 扩展(`br.simt` / `ipdom` / `bar.sync` / `exit` / `tmov` / `wmov`);无字节访存、无 atomics(见 [ISA §10](docs/ISA.md#10-已知限制与扩展路线)) |
+| 指令集 | RV32IMF 子集 + SIMT 扩展(`br.simt` / `ipdom` / `bar.sync` / `bar.sm` / `exit` / `tmov` / `wmov` / `reduce.*` / `shfl.*`)，无字节访存、无 atomics(见 [ISA §10](docs/ISA.md#10-已知限制与扩展路线)) |
 | SIMT 栈 | 每 warp 8 级,帧含 fall_pc / mask_pending |
 | 存储 | 每 SM:指令 SRAM **2×16KB 双 bank**(每 bank 4096 字，可预加载下一个 kernel)+ 共享 SRAM 16KB(8 bank) |
 | 命令处理器 | 环形命令队列、256 个信号量、内建 MMIO 从口，顺序分派并跟踪异步 SM 和 2D 完成事件 |
@@ -76,8 +76,8 @@ make sg                   # sw/sg/*.sg → build/sg/*.bin
 
 # 4) RTL 单元/子系统测试(cocotb + Verilator)
 cd ../../tb && make setup       # 一次性:安装固定版本 Verilator 到 tb/.tools
-make test                 # 默认: 14 个关键 DUT / 183 个用例(快速回归)
-make test-all             # 全部 34 个 DUT 配置 / 295 个用例(含叶子模块)
+make test                 # 默认: 14 个关键 DUT / 188 个用例(快速回归)
+make test-all             # 全部 36 个 DUT 配置 / 335 个用例(含叶子模块)
 make diff-2d              # 用 C++ 和 Python 逐像素检查 32/64 位 DRAW 输出
 make dut DUT=cp           # 单个 DUT;可加 TEST=<正则> 过滤用例
 
@@ -118,11 +118,11 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 | `hw/rtl/cp/` | CP:命令译码、寄存器、AXI4-Lite 从口、CRC、22 态 FSM;`cp.md` 是设计说明 |
 | `hw/rtl/mem/` | 指令/共享 SRAM、行读写 + 写合并、区域解码、AXI 仲裁、CP 访存适配、性能计数 |
 | `hw/rtl/fpu/` | FPU(译码、FMA、除法、格式转换、仲裁) |
-| `hw/rtl/gfx2d/` | 最小 2D 引擎:`SET_REG`/`FILL`/`BLIT`/`DRAW`/`FLUSH`、ARGB8888/RGB565、字节 strobe、8×32B ROP、AXI4 读/写;`gfx2d` 走独立 64-bit AXI 通道 |
+| `hw/rtl/gfx2d/` | 最小 2D 引擎:`SET_REG`/`FILL`/`BLIT`/`DRAW`/`FLUSH`、ARGB8888/RGB565、字节 strobe、8×32B ROP、AXI4 读/写;`gfx2d` 与 GEMV 共享 64-bit 读通道 |
 | `sim/simulator/` | C++ 全系统模拟器:参考模型(`src/`、`shader/`、`2D-engine/`、`3D-engine/`)、内核校验、demo、调试器 |
 | `sim/run-sim/` | RTL 全系统仿真:Verilator 测试台把 CP + 2×SM + GEMM + 2D 引擎 + 内存子系统连起来跑 `sw/kernels/*.S` |
 | `sw/` | 汇编器 `assembly.py`、sg 语言编译器 `compiler.py`、内核 `kernels/*.S`、[TinyGPT 训练和推理](sw/ai/README.md)、demo `demo/`、语言手册 `grammer.md` |
-| `tb/` | cocotb 测试平台:34 个 DUT 配置、295 个用例;默认 `make test` 跑 14 个关键 DUT,`make test-all` 跑全部;`README.md` 是测试指南 |
+| `tb/` | cocotb 测试平台:36 个 DUT 配置、335 个用例;默认 `make test` 跑 14 个关键 DUT,`make test-all` 跑全部;`README.md` 是测试指南 |
 
 ## 4. 文档地图
 
@@ -146,17 +146,17 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 **已实现并验证**
 
 - 指令集与着色器核:`fetch` / `simt_stack` / `instr_mem` / `decode` / `exu` / `lsu` / `core` 全部实现并有 cocotb 覆盖;五个内核在参考模型上全部跑通(clear / gouraud / matmul / abs / anim)。
-- RTL 全系统:`sim/run-sim/` 里 CP + 2×SM + 内存子系统 + 2D 引擎 + 矩阵引擎 + DDR 连起来,`clear` / `gouraud` / `matmul` / `abs` / `anim` 五个内核与参考模型**逐位一致**，帧周期见[全系统实测](sim/run-sim/README.md#与参考模型的对拍),`sw/tests/gfx2d_ops/` 与 `sw/tests/hybrid_frame/`(2D + shader 混合帧)的清单用例在两个后端逐字一致;2D 走独立 64-bit AXI 通道（CP、两个 SM 和 GEMM 共用 32 位仲裁器，双口共享 DDR）。
-- FPU:5 个 DUT、30 个用例,Finite/NaN/Subnormal/五种舍入模式全覆盖;C++ 参考模型 `make test` 全绿(127 项)。
+- RTL 全系统:`sim/run-sim/` 里 CP + 2×SM + 内存子系统 + 2D 引擎 + 矩阵引擎 + DDR 连起来,`clear` / `gouraud` / `matmul` / `abs` / `anim` 五个内核与参考模型**逐位一致**，帧周期见[全系统实测](sim/run-sim/README.md#与参考模型的对拍),`sw/tests/gfx2d_ops/` 与 `sw/tests/hybrid_frame/`(2D + shader 混合帧)的清单用例在两个后端逐字一致;2D 与对齐的 GEMV 权重读取共享 64-bit AXI 读通道（CP、两个 SM 和 GEMM 共用 32 位仲裁器，双口共享 DDR）。
+- FPU 覆盖双路 FDIV、带标签写回、有限数、NaN、次正规数和五种舍入模式;C++ 参考模型 `make test` 全绿(129 项)。
 - CP 的 27 个 cocotb 用例覆盖镜像容量边界、环末回卷、命令分派、寄存器、异步信号量依赖、错误与复位,`--werror` 零 lint 警告。
-- 内存子系统:共享内存(bank 并行 + 冲突计费)、合并器、写合并缓冲、行读写、区域解码、4 主 AXI 仲裁(CP/SM0/SM1/GEMM) + 2D 独立 64-bit 双口通道、性能计数器都有独立用例。
+- 内存子系统:共享内存(bank 并行 + 冲突计费)、合并器、写合并缓冲、行读写、区域解码、4 主 AXI 仲裁(CP/SM0/SM1/GEMM) + 2D 与 GEMV 共用的 64-bit 读通道、性能计数器都有独立用例。
 - 2D 引擎:填充 / 位块传送 / 三角形光栅化 / 混合,与 Python 参考模型逐像素对拍;`sw/tests/gfx2d_ops/` 用清单描述 SET_REG/FILL/BLIT(COLKEY/FLIP)/scissor/FLUSH 并由黄金图逐字校验。**RTL 最小版**已实现 `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`(ARGB8888 整字、RGB565 半字 strobe、scissor 裁剪、`2D_STATUS`/`2D_ERROR`)，并作为独立 64-bit AXI master 接入 SoC;`2D_BLIT` 已实现 v1(源 AXI 读通路、ARGB↔RGB565 转换、翻转、颜色键、非紧凑 stride、scissor),FILL/BLIT 支持目标读 + `BLEND_MODE` 0/1/2;52 个 `gfx2d` + 52 个 `gfx2d64` + 9 个 `soc_2d` 集成用例覆盖引擎本体、端到端 FILL/BLIT/DRAW、SM 访存与复位;DRAW 用 s32.16 边方程 + top-left + bbox,颜色按重心插值;BLIT 源/目标重叠直接 `BAD_PARAM`,AXI 读/写错误映射 `BUS_ERROR(7)`。
 - 3D 引擎(模型):透视除法/视口/背面剔除/深度/透视校正;FP32 确定性插值,C++ 与 Python 两个模型逐像素、逐深度值对拍;`cube`/`pyramid`/`blocks`/`split` demo 全覆盖;RTL 未实现。
 
 **已知限制**(详细后果见 [ISA §10](docs/ISA.md#10-已知限制与扩展路线))
 
 - 无字节/半字访存、无本地内存/栈、无 FP16/FP64、无 atomics/ballot、无纹理采样、无指令缓存。
-- 每 kernel ≤ 8 warp(用 barrier 时 ≤ 4 且必须同 SM);SIMT 栈深 8;指令 SRAM 每 bank 4096 字。[满容量镜像](hw/rtl/cp/cp.md#93-流式装载) 共 16 KiB，32 B 头下最多 4088 条指令。
+- 每 kernel ≤ 8 warp（`bar.sync` 要求 ≤ 4 且同 SM，`bar.sm` 仅同步本 SM）;SIMT 栈深 8;指令 SRAM 每 bank 4096 字。[满容量镜像](hw/rtl/cp/cp.md#93-流式装载) 共 16 KiB，32 B 头下最多 4088 条指令。
 - CP 顺序分派命令，支持一项异步 LAUNCH 与一项异步 2D 操作重叠。访问同一缓冲区时，驱动需安排好依赖和同步。
 - 仿真 SoC 默认开启 8×8 对称 INT8 阵列，符合条件的单行矩阵自动切换 GEMV，尚未实现 REQUANT。内置 `matmul` 通过 SM 执行。
 - 3D:无近平面裁剪(`w<=0` 整块丢弃)、无纹理/uv、无三角形带/索引、无 MSAA;3D 的 RTL 尚未实现;当前覆盖用 bbox(span 已在 GFX §5.6 定义,尚未启用)。

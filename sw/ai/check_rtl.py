@@ -88,8 +88,9 @@ def check(directory, fixed_array=False):
     aggregate = profile(commands)
     require("gemm: busy={busy} mac_cycles={mac_cycles} macs={macs} ".format(**aggregate) in perf,
             "RTL counters")
-    bus, = [line.split() for line in perf.splitlines() if line.startswith("A/GEMM ")]
-    require(list(map(int, bus[3:5])) == [aggregate["read_B"], writes], "GEMM bus totals")
+    buses = [line.split() for line in perf.splitlines() if line.startswith(("A/GEMM ", "B/GEMV "))]
+    require([sum(int(bus[i]) for bus in buses) for i in (3,4)] == [aggregate["read_B"], writes],
+            "GEMM bus totals")
     timing, = [line.split() for line in perf.splitlines() if line.startswith("cycles: ")]
     totals = dict(field.split("=") for field in timing[1:])
     aggregate["projection_cycles"] = aggregate.pop("cycles")

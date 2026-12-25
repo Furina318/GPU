@@ -1,6 +1,6 @@
 # 命令集编码、内存映射、驱动接口手册 (CMDS.md)
 
-版本 0.15 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ GFX.md(2D/3D 图形引擎语义)· 变更记录见 [附录 B](#附录-b-变更记录)
+版本 0.16 · 关联文档: SPEC.md(整体架构)/ ISA.md(Shader 核 ISA)/ GFX.md(2D/3D 图形引擎语义)· 变更记录见 [附录 B](#附录-b-变更记录)
 
 **目录**
 
@@ -240,11 +240,12 @@ CP 把命令头与参数完整交给 2D 引擎后立即推进 `HEAD`，不等待
 | 位 | 名称 | 强制/提示 | 说明 |
 |---|---|---|---|
 | 0 | USES_BARRIER | **强制** | 内核里出现过 `bar.sync`(ISA §2.2 只强制了这一位)。与 `num_warps ≥ 5` 冲突 ⇒ `LAUNCH_REJECT` |
-| 1 | USES_SHARED | **强制** | 共享内存被**跨 warp** 使用(依赖 `bar.sync` 或跨 warp 可见性)⇒ 与 barrier 同规则,要求 `num_warps ≤ 4`;若只当 warp 私有 scratch 用,编译器必须清此位 |
+| 1 | USES_SHARED | **强制** | 共享内存被整个 kernel 跨 warp 共用（依赖 `bar.sync` 或所有 warp 间的共享可见性）⇒ 与 barrier 同规则,要求 `num_warps ≤ 4`;只用作 warp 私有暂存或按 SM 独立分组并用 `bar.sm` 同步时清此位 |
 | 2 | USES_GLOBAL_WRITE | 提示 | 供 CP/FENCE 优化(例如确定不写全局内存的内核可跳过全局冲刷);不影响正确性 |
 | 3 | REQUIRES_SINGLE_SM | **强制** | 无 barrier 但要求单 SM 常驻的内核(如共享内存做 warp 间缓冲);`num_warps ≥ 5` ⇒ `LAUNCH_REJECT` |
 | 4..31 | 保留 | — | 必须为 0,否则 `CMD_ERROR` |
 
+- `bar.sm` 只同步本地组，见 ISA §2.4。它不单独要求设置 bit0 或 bit1。每组在各自 SM 上独立使用相同的共享地址，跨 SM 依赖仍须通过命令完成等机制解决。镜像任一入口使用 `bar.sync` 时仍按原有规则检查整个镜像。
 - **为什么把 bit1/bit3 从"提示"升为"强制"**: 共享内存是**每 SM 私有**的 16KB(ISA §3.2)。跨 SM 的两个 warp 用同一段共享地址,会各写各的 SRAM —— 这不会死锁,而是**静默错数据**,比挂起难查得多。既然 CP 只需一个比较器就能拦住,就应该拦(与 ISA D14 的"可诊断优于未定义"同一原则)。
 - **契约失效的后果(必须写明)**: 若驱动漏置(内核实际用了 barrier 而 flags=0),CP 不会拦,barrier 会挂起 —— 这时由 `TIMEOUT_CYCLES` 兜底置 `TIMEOUT`,而不是静默错数据。这正是必须有"超时 + `CP_RESET` 恢复路径"的原因(§7、§9)。
 - ISA 只强制 bit0,CMDS 增加 bit1/bit3 是**收紧**而非放宽 ⇒ 不违反 ISA,且 ISA 的 D17 已把 flags 的位定义交给 CMDS。
@@ -350,7 +351,7 @@ word1: signal_id / wait_id
 2. 各 SM 的写缓冲已冲刷、2D 引擎的 ROP 写已完成(§10.3);
 3. 上述顺序对 host 可见(host 通过 `CMD_HEAD` 与该命令的 `signal_id` 判定)。
 
-命令粒度的 `FENCE` 与指令粒度的 `bar.sync`/`exit` 是两个层次: 后者保证 **SM 内部**的可见性,前者保证**跨引擎**的可见性。
+命令粒度的 `FENCE` 与指令粒度的 `bar.sync`/`bar.sm`/`exit` 是两个层次: 后者保证 **SM 内部**的可见性,前者保证**跨引擎**的可见性。
 
 ### 6.6 SIGNAL
 
@@ -464,6 +465,8 @@ word15: 保留                      ; 必须为 0
 [RTL 译码](../hw/rtl/cp/cmd_decode.sv) 与 [C++ 模型](../sim/simulator/src/cp.cpp) 都检查 word10 的高 16 位、word12 的高 24 位和 word13–15 为零。word10 低 16 位保存两个零点，C++ 各按无符号字节取出，先减零点再相乘。置 `REQUANT` 时两端均报 `CMD_ERROR`。未置位时 C++ 不使用 word11 与 word12 的 shift。RTL 阵列要求 word10–12 全零。通过结构检查的非零零点、比例或移位由引擎拒绝，`GEMM_ERROR=1`，CP 报 `ENGINE_FAULT`。读写错误分别为 2 和 3。
 
 **分块和累加**　RTL 使用至多 8×8 的输出块，忽略分块提示。M=1、`B_TRANSPOSED=1`、K 为 8 的倍数且两输入行跨度均为 4 B 的倍数时，默认按 8 路点积执行。合并读突发与 GEMV 均由引擎内部选择，无需修改命令头、标志或布局。引擎内部按 K 分段，跨段保留部分和，最终仅写回有效元素。`C_ACCUM` 只在整个点积上加一次旧 C。两端均保留低 32 位。若软件用多条命令分 K，首条覆盖，后续开启 `C_ACCUM`，沿用整行比例，全部结束后再还原和加偏置。
+
+**传输并行**　GEMV 的 B 基址与实际行跨度均按 8 B 对齐时可以走 64 位读通道。符合[写回重叠条件](../hw/rtl/tensor/README.md)时，上一块的写响应与下一块的读数据可以交错。软件仍以最后一笔写成功且命令完成作为结果可见的依据。失败后已经提交的输出可能只覆盖 C 的一部分。
 
 **TinyGPT 首版导出约定**　`dtype=0`，权重按输出通道排布，置 `B_TRANSPOSED`，word9 为 `0x00000200`。若累加部分和则为 `0x00000300`。自动分块，word10–15 清零，行比例和偏置在命令外处理。负例见 [SoC 测试](../tb/tests/tensor/test_soc_gemm.py)。详情见 [数值约定](TINYGPT.md#4-投影和数值约定)。
 ---
@@ -620,7 +623,7 @@ word15: 保留                      ; 必须为 0
 | 1 | ILLEGAL_INSTR | 未定义 opcode / 保留字段非 0 / 非法 funct 组合 |
 | 2 | SIMT_OVF | 压栈时栈深已达 8 |
 | 3 | BAD_ALIGN | ld/st 地址 `[1:0] != 0` |
-| 4 | BAR_DIVERGENT | `bar.sync` 时 `active_mask != 8'hFF` 或 SIMT 栈非空 |
+| 4 | BAR_DIVERGENT | `bar.sync` 或 `bar.sm` 时 `active_mask != 8'hFF` 或 SIMT 栈非空 |
 | 5 | ERR_NO_RECOV | 发散时 recov 有效位为 0 |
 | 6 | MMIO_ACCESS | **内核访问了 MMIO 窗口**: MMIO 属于 CP/各引擎(§7), shader 不该碰它。放行等于允许内核误写 `CP_RESET`/`DOORBELL`, 比报错难查一个数量级(ISA D14) |
 | 7 | NO_MEM_REGION | 访存地址不在 §7.2 映射总表的任何区内(驱动自分配缓冲属正常, 只有越界才报) |
@@ -686,7 +689,7 @@ IDLE ──收到门铃且队列非空──► 取命令 ──► 校验 ─�
 
 | 层次 | 机制 | 保证内容 |
 |---|---|---|
-| 指令级(SM 内) | `bar.sync` | 该 warp 之前的 ld/st(共享与全局)对放行后的 lane 可见(ISA §2.4) |
+| 指令级(SM 内) | `bar.sync` 和 `bar.sm` | 该 warp 之前的 ld/st(共享与全局)对放行后的 lane 可见(ISA §2.4) |
 | 指令级(全局) | `exit` | 该 warp 之前的 `st.g` 在 exit 后全局可见(写缓冲冲刷,ISA §2.5) |
 | 命令级(跨引擎) | LAUNCH 完成 + `FENCE` | 所有已分发命令到达完成条件、写缓冲冲刷完毕(§6.5) |
 
@@ -756,7 +759,7 @@ IDLE ──收到门铃且队列非空──► 取命令 ──► 校验 ─�
 - **LOAD_KERNEL + 内核镜像头**: 把 ISA D17 的"元数据 → flags"链路闭合;magic/CRC 让加载错误在加载时就暴露。
 - **MMIO**: CP 状态/错误/中断、`SM_DONE`/`SM_ERROR`/`FAULT_PC`、队列与信号量配置;错误寄存器是值编码、写任意值清零;`CP_RESET` 提供软件恢复路径。
 - **错误**: CP 错误与 SM 错误分离,首个错误保留,错误态停机且不释放信号量;`SM*_FAULT_PC` 定位到指令。
-- **同步**: 完成计数式信号量(CP 单点读-改-写,故 ISA 无 atomics 也成立)+ 两层内存可见性(`bar.sync`/`exit` 管 SM 内,LAUNCH 完成/`FENCE` 管跨引擎)。
+- **同步**: 完成计数式信号量(CP 单点读-改-写,故 ISA 无 atomics 也成立)+ 两层内存可见性(`bar.sync`/`bar.sm`/`exit` 管 SM 内,LAUNCH 完成/`FENCE` 管跨引擎)。
 
 ---
 
@@ -778,5 +781,6 @@ IDLE ──收到门铃且队列非空──► 取命令 ──► 校验 ─�
 | 12 | v0.13 | §6.11 与 §7 明确单 MAC 的对称量化范围、三类引擎错误与独立清错位。 |
 | 13 | v0.14 | §2.1 说明环末地址与已回卷 TAIL。§6.11 记录 8×8 阵列、K 分段与累加溢出行为，描述符不变。 |
 | 14 | v0.15 | §6.11 增加自动 GEMV 模式的选择条件。 |
+| 15 | v0.16 | §5 区分 SM 局部屏障与 kernel 级共享需求。CP 校验逻辑保持原样。 |
 
 > 每条改动的理由、被否决的方案与跨文档冲突的处置过程见 `docs/HISTORY.md`;逐条提交记录见 `git log`。

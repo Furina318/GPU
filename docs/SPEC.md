@@ -74,7 +74,7 @@
 | `0x8000_0000` 起 | — | 外部 DDR(上板) | 所有主口 |
 | 映射空洞 | — | 内核访问触发 RTL 的 `NO_MEM_REGION` | 模拟器可用 `--strict-mem` 检查未知区 |
 
-默认仿真 SoC 将 CP、两个 SM 和矩阵引擎接到 32 位 A 口。2D 与 GEMV 共享 64 位 B 口读通道。两口共享 32 MiB RAM，`DDR_BASE` 对应局部偏移 16 MiB。验证地址时需同时检查全局区间和 [loc_addr](../sim/run-sim/rtl/gpu_system.sv) 转换后的物理范围。C++ 模型使用稀疏内存，严格检查默认帧缓冲的 8 MiB 窗口，RTL 则把 `FB_BASE` 到 `DDR_BASE` 之间的地址译成帧缓冲及驱动区。两者的容量检查不同。
+默认仿真 SoC 将 CP、两个 SM 和矩阵引擎接到 32 位 A 口。2D 与矩阵引擎 共享 64 位 B 口读通道。两口共享 32 MiB RAM，`DDR_BASE` 对应局部偏移 16 MiB。验证地址时需同时检查全局区间和 [loc_addr](../sim/run-sim/rtl/gpu_system.sv) 转换后的物理范围。C++ 模型使用稀疏内存，严格检查默认帧缓冲的 8 MiB 窗口，RTL 则把 `FB_BASE` 到 `DDR_BASE` 之间的地址译成帧缓冲及驱动区。两者的容量检查不同。
 
 - **帧缓冲尺寸/格式**:`FB_BASE` 可配置(复位 `0x1000_0000`);**尺寸与格式是 2D/3D 引擎各自的寄存器**
   (2D 的 `FB_WIDTH/HEIGHT/STRIDE/FORMAT` 经 `2D_SET_REG` 写,`GFX.md` §3;3D 的经 `3D_SET_REG` 写,
@@ -165,6 +165,8 @@
 
 首版采用有符号 INT8 输入、INT32 输出，支持 `C_ACCUM` 和 `B_TRANSPOSED`。`REQUANT` 未实现，置位返回 `CMD_ERROR`。量化字段见 CMDS.md §6.11。跨引擎可见性依靠完成事件与 `FENCE`。
 
+**外积供数**　默认开启 `WIDE_GEMM`，转置 B 段基址、实际行距和段长均按 8 B 对齐时使用 B 口，外积计算与写回时序不变。
+
 **GEMV 供数**　默认启用 `WIDE_GEMV` 和 `PIPE_GEMV`。权重基址与行跨度按 8 B 对齐时使用 B 口读，满 8 列块的最后一列可每拍直接发射点积。单段、紧凑、整块、无累加并能确认权重与结果区域分离时，32 B 缓冲保存上一块输出，A 口写回与下一块 B 口读取并行。其余配置见[回退条件](../hw/rtl/tensor/README.md)。
 
 **顶层接线**　按引擎号选择头、载荷和 ready。GEMM 使用 `eng_err_clr[1]`，2D 使用 `[0]`。最后一笔写响应成功后置 DONE。失败时引擎报告错误，CP 进入 `ENGINE_FAULT`，不递增信号量。
@@ -175,7 +177,7 @@
 
 | 方向 | 端口 | 说明 |
 |---|---|---|
-| in | `master_req/rsp`(多主) | CP、SM0、SM1 和 GEMM 在 A 口仲裁，2D 和 GEMV 共用 B 口读通道 |
+| in | `master_req/rsp`(多主) | CP、SM0、SM1 和 GEMM 在 A 口仲裁，2D 和矩阵引擎 共用 B 口读通道 |
 | — | 写合并缓冲 | 每 SM 一个(8 项 × 32B 行):`st.g` 先入缓冲、按行按字合并;写引擎空闲时按行写出,`exit`/`bar.sync`/`bar.sm` 等它排空且写通路回空闲才算可见。正在交给写引擎的那一项不再接受合并 |
 | — | 共享内存 / 指令 SRAM | 共享内存 16KB/SM;指令 SRAM 2×16KB/SM(双 bank)，[镜像装载限制](CMDS.md#64-load_kernel-与内核镜像头) 见命令手册。物理上 SM 私有(文件在 `hw/rtl/mem/`,由 SM 顶层实例化) |
 
@@ -186,7 +188,7 @@
 3. 区域解码(MMIO 窗口 / 常量区 / 镜像区 / 信号量区 / 帧缓冲 / DDR)与"内核访问 MMIO = `MMIO_ACCESS` 错误"
    的判定口径见 `CMDS.md` §7.2/§8.2。
 
-4. 仿真系统的 32 位 AXI 仲裁器连接 CP、SM0、SM1、GEMM，64 位 B 口写通道供 2D 使用，读通道在 2D 和 GEMV 间按突发轮转，直到 RLAST 握手才释放。
+4. 仿真系统的 32 位 AXI 仲裁器连接 CP、SM0、SM1、GEMM，64 位 B 口写通道供 2D 使用，读通道在 2D 和矩阵引擎 间按突发轮转，直到 RLAST 握手才释放。
    读写各允许一笔事务。AR、AW 首次展示 VALID 后分别锁定主设备，直至各自握手。
    反压期间上游保持请求，仲裁器保持地址、ID、LEN、SIZE 和 BURST，READY 只转给对应主设备。
    新到达的 CP 请求在下一次仲裁时优先。读归属保持到 RLAST 握手，写归属保持到 B 握手。
@@ -229,7 +231,7 @@ host 接口 = MMIO 寄存器表(`CMDS.md` §7)+ 命令环(§2)+ 信号量区(`CM
 1. 顶点 `32B = 8×f32`；`vtx_addr` 4B 对齐（GFX §10.4.3），`vtx_count` 必须是 3 的倍数。
 2. 完成：`3D_STATUS.DONE=1` 且 `BUSY=0` 且 `ERROR=0`；无错 ⇒ `SEM[id] += 1` + `IRQ_3D_DONE`。
 3. 与 2D 一样**没有缓存一致性**；跨引擎可见性靠“完成 + `FENCE`”（`CMDS.md` §10.3）。
-4. **RTL 未实现**：`hw/rtl` 里没有 3D 引擎，CP 译码里 `0x1A–0x1C` 仍是保留区；`axi_arb` 当前连接 CP、两个 SM 和 GEMM，2D 与 GEMV 共用 B 口读通道。接入 3D 时需要重新规划读写带宽和仲裁（GFX §8）。
+4. **RTL 未实现**：`hw/rtl` 里没有 3D 引擎，CP 译码里 `0x1A–0x1C` 仍是保留区；`axi_arb` 当前连接 CP、两个 SM 和 GEMM，2D 与矩阵引擎 共用 B 口读通道。接入 3D 时需要重新规划读写带宽和仲裁（GFX §8）。
 5. **精度**：v1 是 FP32 确定性算法（GFX §10.10），参考模型与 C++ 模型逐位对拍；RTL 不能用
    double 中间量，也不能在未登记的情况下换成倒数近似。
 

@@ -5,7 +5,8 @@ module gemm_engine #(
     parameter bit MERGE_READS = 1,
     parameter bit OVERLAP_GEMV = 1,
     parameter bit WIDE_GEMV = 1,
-    parameter bit PIPE_GEMV = 1
+    parameter bit PIPE_GEMV = 1,
+    parameter bit WIDE_GEMM = 1
 ) (
     input  wire clk, rst,
     input  wire cmd_valid,
@@ -80,7 +81,11 @@ module gemm_engine #(
     wire [10:0] bounded = words_left > page_words ? page_words : words_left;
     // Addresses and line counters remain in 32-bit words. A wide beat
     // always covers one complete, aligned bank word, including at 4 KiB.
-    wire wide_b = WIDE_GEMV && gemv && load_b && !b_seg[2] && !ldb[2];
+    // Both datapaths consume the same transposed B banks. Only GEMV
+    // streams the last bank into the MACs and pipelines C writeback.
+    wire wide_b = load_b && transposed && b_seg[2:0] == 0 &&
+                  ldb[2:0] == 0 && tk[2:0] == 0 &&
+                  (gemv ? WIDE_GEMV : WIDE_GEMM);
     wire [7:0] step_words = wide_b ? 8'd2 : 8'd1;
     wire [10:0] beats = wide_b ? bounded >> 1 : bounded;
     wire [7:0] burst = beats > 128 ? 8'd128 : beats[7:0];
@@ -193,7 +198,7 @@ module gemm_engine #(
     // a new multiplier, conservatively rounding other K values up to 512.
     wire [32:0] b_end = {1'b0,b_base} + (depth == 128 ? {10'b0,cols,7'b0} : {8'b0,cols,9'b0});
     wire [32:0] c_end = {1'b0,c_base} + {15'b0,cols,2'b0};
-    wire pipe_tile = PIPE_GEMV && wide_b && !accumulate && depth <= 512 &&
+    wire pipe_tile = PIPE_GEMV && gemv && wide_b && !accumulate && depth <= 512 &&
                      ldb == depth && cols[2:0] == 0 &&
                      (b_end <= {1'b0,c_base} || c_end <= {1'b0,b_base});
     logic wb_active, wb_response, wb_failed;

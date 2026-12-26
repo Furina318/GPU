@@ -98,6 +98,8 @@ def check(model, out):
     assert b["div_slots"] == 2
     streamed = generate(*options, "--stream", "--char-delay-ms", "0", "--verify")
     assert streamed["generated_ids"] == b["generated_ids"] and streamed["stream"]
+    mixed = generate(*options, "--stream", "--char-delay-ms", "0", "--display", "overlap")
+    assert mixed["text"] == streamed["text"] and mixed["display"] == "overlap"
     generate("--stream", stdin="故事💻\n")
     generate("--stream", "--fixture", "--tokens", "2", "--char-delay-ms", "0")
     generate("--stream", "--char-delay-ms", "-1", error="char-delay-ms")

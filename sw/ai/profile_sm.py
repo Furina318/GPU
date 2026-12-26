@@ -5,6 +5,7 @@ import csv
 import json
 from pathlib import Path
 import re
+from display import CLEAR, FRAME, HEIGHT, WIDTH
 
 
 ATTENTION_MODES = ("serial", "reuse", "multi", "heads", "dual", "history")
@@ -26,7 +27,7 @@ def attention_plan(mode, heads, rows, slots=4, position=0):
     raise ValueError(f"invalid attention mode {mode}")
 
 
-def step_plan(layers, heads, rows, mode, slots, ops="single", position=0, norm="strict"):
+def step_plan(layers, heads, rows, mode, slots, ops="single", position=0, norm="strict", fused_gelu=True):
     width = {1: 32, 4: 128}[layers]
     limit = {"single": 1, "gelu": 1, "multi": slots, "dual": slots*2, "fused": slots*2, "columns": slots*2}[ops]
     columns = ops == "columns" and width == 128 and rows == 1 and slots == 4
@@ -52,6 +53,9 @@ def step_plan(layers, heads, rows, mode, slots, ops="single", position=0, norm="
                 plan.append(("quant_columns", 8 if name == "down" else 4))
             else:
                 plan.append(("quant", row_warps))
+            if name == "up" and columns and fused_gelu:
+                plan.extend([(f"blocks.{layer}.up", 0), ("post_gelu", 8)])
+                continue
             plan.extend([(f"blocks.{layer}.{name}", 0),
                          ("post", groups(channels[name], limit))])
             if name == "qkv":
@@ -105,7 +109,7 @@ def profile(directory):
     counters = sm_counters(perf)
     gemm_ports = {}
     for line in perf.splitlines():
-        if line.startswith(("A/GEMM ", "B/GEMV ")):
+        if line.startswith(("A/GEMM ", "B/GEMV ", "B/weights ")):
             port, ar, aw, rd, wr, *_ = line.split()
             gemm_ports[port] = dict(ar=int(ar), aw=int(aw), read_B=int(rd), write_B=int(wr))
     for sm in ("SM0", "SM1"):
@@ -122,6 +126,7 @@ def profile(directory):
     ids = (directory / "device/ids.txt").read_text().split()
     with (directory / "device/operations.tsv").open() as stream:
         ops = list(csv.DictReader(stream, delimiter="\t"))
+    fused_gelu = not any(op["op"] == "peak_gelu" for op in ops)  # pre-fusion logs
     count = int(steps)
     if len(reported) != count or len(ids) != count:
         raise ValueError("incomplete SM trace")
@@ -134,7 +139,7 @@ def profile(directory):
         # One testbench poke per new token. Logits are read with peek.
         cost = rows
         attn_ticks = 0
-        for name, warps in step_plan(layers, heads, rows, mode, slots, op_mode, position, norm):
+        for name, warps in step_plan(layers, heads, rows, mode, slots, op_mode, position, norm, fused_gelu):
             if index >= len(ops):
                 raise ValueError("truncated operation trace")
             op = ops[index]
@@ -158,9 +163,30 @@ def profile(directory):
         cycles.append(cost)
         attention.append(attn_ticks)
         position += rows
-    if index != len(ops) or total != setup + work or work != load + sum(cycles):
+    # Intermediate BLITs are charged once, inside the next embed. Only
+    # the last frame runs after the final Step, with no following SM work.
+    display = {}
+    tail = 0
+    if (directory/"display.bin").exists():
+        frames = [m for line in log.splitlines() if (m := FRAME.fullmatch(line))]
+        if [(int(m[1]), m[2]) for m in frames] != list(enumerate(ids)):
+            raise ValueError("missing or out-of-order 2D frames")
+        drains = re.findall(r"Display tail cycles=(\d+)", log)
+        if len(drains) != 1 or not int(drains[0]):
+            raise ValueError("missing 2D drain")
+        tail = int(drains[0])
+        busy, overlap = map(int, re.search(r"gfx2d=(\d+) overlap=(\d+)", perf).groups())
+        bus = next(line.split() for line in perf.splitlines() if line.startswith("B/2D "))
+        pixel_bytes = sum(len(m[5])//2 * 8 * 4 for m in frames)
+        clear_bytes = sum((HEIGHT-int(m[1]))*WIDTH*4 for line in log.splitlines()
+                          if (m := CLEAR.fullmatch(line)))
+        if not busy or int(bus[3]) != pixel_bytes or int(bus[4]) != pixel_bytes + clear_bytes:
+            raise ValueError("2D traffic does not match dirty rectangles")
+        display = dict(frames=count, tail_cycles=tail, busy_cycles=busy,
+                       overlap_cycles=overlap, read_B=int(bus[3]), write_B=int(bus[4]))
+    if index != len(ops) or total != setup + work or work != load + sum(cycles) + tail:
         raise ValueError("unaccounted RTL operations or cycles")
-    if "B/GEMV" in gemm_ports:
+    if gemm_ports.keys() & {"B/GEMV", "B/weights"}:
         width = {1: 32, 4: 128}[layers]
         prefill = matrix_bytes(layers, width, len(prompt))
         decode = matrix_bytes(layers, width, 1)
@@ -172,7 +198,7 @@ def profile(directory):
                 prefill_cycles=cycles[0], decode_cycles=cycles[1:],
                 decode_mean_cycles=sum(cycles[1:])/(count-1) if count > 1 else None,
                 gemm_commands=projections, sm_launches=launches, sm_counters=counters,
-                gemm_ports=gemm_ports,
+                gemm_ports=gemm_ports, display=display,
                 attention_mode=mode, op_mode=op_mode, norm_mode=norm, attention_cycles=sum(attention),
                 attention_by_step=attention, token_write_cycles=position, operator_cycles=by_op)
 

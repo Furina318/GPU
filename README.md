@@ -4,16 +4,19 @@
 
 **从这里开始读**:想写内核 → [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D/3D 图形 → [图形引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
 
-[TinyGPT 计划](PLAN.md)的完整前向已接通。输入 ID 后，[SM](sw/ai/sm/README.md) 计算嵌入、归一化、量化、注意力与 GELU，维护显存中的 KV。[矩阵引擎](hw/rtl/tensor/README.md)复用 64 个乘法器执行 GEMM 和单行 GEMV。注意力预填充按头和行分到两个 SM，解码从第 17 个位置开始分段。多行 LayerNorm 和激活量化按行并行，v1 单行独立量化按列分给 4 或 8 个 warp，LayerNorm 可选[同一 SM 内四个 warp 协作](sw/ai/README.md#单行-layernorm)，投影还原与 GELU 按列分组。主机加载模型、分词、提交命令并从 logits 采样。3 组训练权重请求已通过 [C 级全系统 RTL 验收](docs/TINYGPT.md#110-流式输出和访存优化)，共 48 个新 token 与量化参考一致。最新的 [P0 对照](docs/TINYGPT.md#114-gemv-供数与按列量化)在同一组 16+2 请求上将单步解码从 544,504 拍降至 368,202 拍，默认使用严格归一化和每 SM 两个除法槽。
+[TinyGPT 计划](PLAN.md)的完整前向已接通。输入 ID 后，[SM](sw/ai/sm/README.md) 计算嵌入、归一化、量化、注意力与 GELU，维护显存中的 KV。[矩阵引擎](hw/rtl/tensor/README.md)复用 64 个乘法器执行 GEMM 和单行 GEMV。注意力预填充按头和行分到两个 SM，解码从第 17 个位置开始分段。多行 LayerNorm 和激活量化按行并行，v1 单行独立量化按列分给 4 或 8 个 warp，LayerNorm 可选[同一 SM 内四个 warp 协作](sw/ai/README.md#单行-layernorm)，投影还原与 GELU 按列分组。主机加载模型、分词、提交命令并从 logits 采样。3 组训练权重请求已通过 [C 级全系统 RTL 验收](docs/TINYGPT.md#110-流式输出和访存优化)，共 48 个新 token 与量化参考一致。[预填充宽读、GELU 融合和混合显示](docs/TINYGPT.md#115-宽读融合与混合显示)使用现有两个 SM 和每 SM 两个除法槽。prompt0 的 16+16 严格推理从 8,599,669 降至 8,173,830 周期。
 
 ```bash
 # 无需训练，使用固定测试权重
 make -C sw/ai test-sm
 make -C sw/ai check-sm-rtl-debug
 
-# 已完成 TinyStories 导出后，从仓库根目录输入英文前缀
+# 已完成 TinyStories 导出后，打开 SDL 窗口或输入英文前缀
+make -C sw/ai sdl
 python3 sw/ai/infer.py --prompt 'Once upon a time, a little rabbit' --tokens 16 --verify
 ```
+
+[SDL 推理演示](sw/ai/README.md#sdl-显示)在同一帧显示输入和续写，计数与耗时保留在终端。Enter 提交，Ctrl+U 清空，F11 全屏，Esc 取消或退出。`make -C sw/ai gui` 同样启动 SDL。
 
 只显示续写文本可用 `make -s -C sw/ai story RUN=build/run128 BACKEND=rtl STREAM=1 TOKENS=8`。也可以在 `infer.py` 后加 `--backend rtl --stream`。首个新 token 要等待预填充完成。用法见[流式输出](sw/ai/README.md#rtl-安静流式输出)。
 
@@ -146,10 +149,10 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 **已实现并验证**
 
 - 指令集与着色器核:`fetch` / `simt_stack` / `instr_mem` / `decode` / `exu` / `lsu` / `core` 全部实现并有 cocotb 覆盖;五个内核在参考模型上全部跑通(clear / gouraud / matmul / abs / anim)。
-- RTL 全系统:`sim/run-sim/` 里 CP + 2×SM + 内存子系统 + 2D 引擎 + 矩阵引擎 + DDR 连起来,`clear` / `gouraud` / `matmul` / `abs` / `anim` 五个内核与参考模型**逐位一致**，帧周期见[全系统实测](sim/run-sim/README.md#与参考模型的对拍),`sw/tests/gfx2d_ops/` 与 `sw/tests/hybrid_frame/`(2D + shader 混合帧)的清单用例在两个后端逐字一致;2D 与对齐的 GEMV 权重读取共享 64-bit AXI 读通道（CP、两个 SM 和 GEMM 共用 32 位仲裁器，双口共享 DDR）。
+- RTL 全系统:`sim/run-sim/` 里 CP + 2×SM + 内存子系统 + 2D 引擎 + 矩阵引擎 + DDR 连起来,`clear` / `gouraud` / `matmul` / `abs` / `anim` 五个内核与参考模型**逐位一致**，帧周期见[全系统实测](sim/run-sim/README.md#与参考模型的对拍),`sw/tests/gfx2d_ops/` 与 `sw/tests/hybrid_frame/`(2D + shader 混合帧)的清单用例在两个后端逐字一致;2D 与对齐的 GEMM/GEMV 权重读取共享 64-bit AXI 读通道（CP、两个 SM 和 GEMM 共用 32 位仲裁器，双口共享 DDR）。
 - FPU 覆盖双路 FDIV、带标签写回、有限数、NaN、次正规数和五种舍入模式;C++ 参考模型 `make test` 全绿(129 项)。
 - CP 的 27 个 cocotb 用例覆盖镜像容量边界、环末回卷、命令分派、寄存器、异步信号量依赖、错误与复位,`--werror` 零 lint 警告。
-- 内存子系统:共享内存(bank 并行 + 冲突计费)、合并器、写合并缓冲、行读写、区域解码、4 主 AXI 仲裁(CP/SM0/SM1/GEMM) + 2D 与 GEMV 共用的 64-bit 读通道、性能计数器都有独立用例。
+- 内存子系统:共享内存(bank 并行 + 冲突计费)、合并器、写合并缓冲、行读写、区域解码、4 主 AXI 仲裁(CP/SM0/SM1/GEMM) + 2D 与矩阵引擎共用的 64-bit 读通道、性能计数器都有独立用例。
 - 2D 引擎:填充 / 位块传送 / 三角形光栅化 / 混合,与 Python 参考模型逐像素对拍;`sw/tests/gfx2d_ops/` 用清单描述 SET_REG/FILL/BLIT(COLKEY/FLIP)/scissor/FLUSH 并由黄金图逐字校验。**RTL 最小版**已实现 `2D_SET_REG`/`2D_FILL`/`2D_BLIT`/`2D_DRAW`/`2D_FLUSH`(ARGB8888 整字、RGB565 半字 strobe、scissor 裁剪、`2D_STATUS`/`2D_ERROR`)，并作为独立 64-bit AXI master 接入 SoC;`2D_BLIT` 已实现 v1(源 AXI 读通路、ARGB↔RGB565 转换、翻转、颜色键、非紧凑 stride、scissor),FILL/BLIT 支持目标读 + `BLEND_MODE` 0/1/2;52 个 `gfx2d` + 52 个 `gfx2d64` + 9 个 `soc_2d` 集成用例覆盖引擎本体、端到端 FILL/BLIT/DRAW、SM 访存与复位;DRAW 用 s32.16 边方程 + top-left + bbox,颜色按重心插值;BLIT 源/目标重叠直接 `BAD_PARAM`,AXI 读/写错误映射 `BUS_ERROR(7)`。
 - 3D 引擎(模型):透视除法/视口/背面剔除/深度/透视校正;FP32 确定性插值,C++ 与 Python 两个模型逐像素、逐深度值对拍;`cube`/`pyramid`/`blocks`/`split` demo 全覆盖;RTL 未实现。
 

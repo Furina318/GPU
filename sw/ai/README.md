@@ -19,6 +19,42 @@ python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify
 - 每个请求新建 `build/inference/<后端>-<随机后缀>/`，也可用 `--output DIR` 更换父目录。这里保留原文、ID 和生成文本的 `result.json`、日志、指向模型的符号链接及[设备记录](sm/README.md)。要保留可重放结果，请同时保留导出目录。
 - `--verify` 额外保存每笔 INT32、各层输出和 KV，在生成后逐位对照同算法标量参考，另报相同前缀下原生数学库的 logits 误差与 ID 差异。正常推理不读回中间张量。
 
+### SDL 显示
+
+项目已有 SDL2 时直接运行。构建使用 C++17、pkg-config、SDL2 开发包和 Python 3。点阵字库随代码提供，使用现有推理环境中的 tokenizers。无浏览器、网络服务或 SDL_ttf 依赖。
+
+```bash
+make -C sw/ai sdl
+make -C sw/ai sdl FULLSCREEN=1 TOKENS=48 SDL_ARGS=--autostart
+make -C sw/ai sdl MODEL=build/run/prompt0 BACKEND=rtl TOKENS=2 SDL_ARGS='--greedy --verify'
+```
+
+`make -C sw/ai gui` 也启动 SDL。默认选用已导出的 `build/run128/prompt0`，缺少该模型时使用 `build/run/prompt0`。窗口默认 960×540，`SCALE=1` 到 `4` 对应 480×270 到 1920×1080。`SDL_ARGS=--autostart` 会用预填的英文提示词先演示一次，然后保留窗口。窗口只显示 INPUT 和 OUTPUT，终端报告进度、命令数、校验与耗时。默认使用指令模拟器、strict、32 个新 token、故事采样和异步刷新。参数 `NORM=fast` 会改变浮点归约次序。`DISPLAY_MODE=serial` 可切回同步 BLIT。
+
+| 操作 | 按键 |
+|---|---|
+| 输入或修改英文提示词 | 直接输入，左右键、Home、End、Backspace、Delete 编辑 |
+| 清空或粘贴 | Ctrl+U 或 Ctrl+V |
+| 提交或重新生成 | Enter |
+| 全屏切换 | F11 |
+| 取消正在运行的任务，空闲时退出 | Esc |
+
+[窗口层](sdl_window.cpp)只处理按键、窗口事件和纹理上传。[控制器](sdl.py)在推理子进程运行期间持续处理 SDL 事件。键入时本地预览，提交后将提示词和背景写入设备 FB 区。2D 引擎仅复制新增 token 的字形，下一步嵌入与 BLIT 并行，FLUSH 后读回并更新 SDL 纹理。末帧单独刷完，逐字节比对全部设备像素。输出写满时清空输出区，保留提示词。小字库支持可打印 ASCII，超出范围的输出以 `?` 代替。输入 token 数加生成数减一不能超过模型上下文长度。
+
+**测试和导出**　交互请求退出后清理临时目录。`--save-frame` 保存设备的原始画面。以下第一条用 SDL 的 dummy 视频驱动执行编辑、取消、串行和异步生成测试，第二条核对 RTL 混合命令，第三条自动生成后退出并保存原始帧。
+
+```bash
+make -C sw/ai test-sdl
+make -C sw/ai test-display-rtl
+SDL_VIDEODRIVER=dummy make -C sw/ai sdl SCALE=1 TOKENS=8 SDL_ARGS='--once --check-pixels --verify --save-frame build/demo.argb'
+```
+
+终端入口 `infer.py` 默认关闭显示。`--display serial|overlap` 只生成输出区域的矩形。加 `--screen` 还会上传输入和背景，生成 `device/screen.argb`。`--events` 输出 JSON Lines，含输入、token、回读像素、翻页和最终计数。`--stream` 仍只打印文本。以下命令用于[混合显示对照](../../docs/TINYGPT.md#115-宽读融合与混合显示)，完整帧的上板接口见 [FPGA 显示约定](../../fpga/README.md#推理显示帧)。
+
+```bash
+python3 sw/ai/infer.py --prompt 'Spot. Spot saw the shiny car and said, "W' --tokens 16 --backend rtl --display overlap --verify --events
+```
+
 ### RTL 安静流式输出
 
 ```bash
@@ -75,7 +111,7 @@ make -C sw/ai bench-quant DIV_SLOTS=4
 python3 sw/ai/infer.py --backend rtl --fixture --tokens 2 --verify --div-slots 4
 ```
 
-RTL 默认每 SM 两个除法槽。`--div-slots 4` 使用独立的 `ai-div4` 构建，与附加加法器组合时使用 `ai-add-div4`。激活仍逐元素执行 FP32 除法和最近偶数舍入。独立测试核对随机值、全零、半整数和每个生产者提供最大值的情况。`build/quant-*/summary.csv` 中的 cycles 只计量化内核的 SM 活动时间。512 列测试预置八个峰值，完整请求需同时统计 `peak_gelu` 和 `quant_columns`。从仓库根目录执行 `python3 sw/ai/profile_sm.py 运行目录`，`gemm_ports` 分开记录 32 位与 64 位流量。
+RTL 默认每 SM 两个除法槽。`--div-slots 4` 使用独立的 `ai-div4` 构建，与附加加法器组合时使用 `ai-add-div4`。激活仍逐元素执行 FP32 除法和最近偶数舍入。独立测试核对随机值、全零、半整数和每个生产者提供最大值的情况。`build/quant-*/summary.csv` 中的 cycles 只计量化内核的 SM 活动时间。512 列测试预置八个峰值，完整请求需同时统计 `post_gelu` 和 `quant_columns`。从仓库根目录执行 `python3 sw/ai/profile_sm.py 运行目录`，`gemm_ports` 分开记录 32 位与 64 位流量。
 
 ### 单行 LayerNorm
 

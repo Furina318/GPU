@@ -29,11 +29,14 @@ async def test_layout_stride_and_stalls(dut):
         (1, 8, 128, 2, 1), (1, 9, 17, 3, 1), (1, 7, 32, 3, 4),
         (1, 8, 8, 2, 0), (1, 8, 32, 0, 0), (8, 8, 124, 2, 0),
         (1, 16, 128, 3, 0), (1, 17, 512, 2, 0), (1, 8, 24, 2, 4),
-        (2, 3, 513, 1, 2), (2, 9, 517, 3, 3), (1, 1, 4096, 2, 0),
+        (9, 9, 520, 3, 0), (3, 7, 128, 2, 8), (3, 8, 128, 2, 4),
+        (2, 8, 128, 2, 0), (3, 8, 124, 2, 4), (2, 3, 513, 1, 2), (2, 9, 517, 3, 3), (1, 1, 4096, 2, 0),
     ]
     for m, n, k, flags, padding in cases:
         # Split the first pair of beats of the streamed eighth row at 4 KiB.
         b = 0x4000 - 7*k - 4 if (m, n, k) == (1, 16, 128) else 0x3ff0
+        if (m, n, k) == (2, 8, 128):
+            b += 4
         transpose = bool(flags & 2)
         lda, ldb, ldc = k+padding, (k if transpose else n)+padding, n+1
         memory = bytearray([0xa5]*0xb000)
@@ -107,8 +110,11 @@ async def test_layout_stride_and_stalls(dut):
                         width = 8 if wide else 4
                         beats = length + 1
                         assert rd % width == 0 and (rd % 4096) + width*beats <= 4096
+                        weight = transpose and b <= rd < b+n*ldb
+                        if weight and k <= 512:
+                            assert wide == (b % 8 == ldb % 8 == k % 8 == 0)
                         if wide:
-                            assert m == 1 and transpose and b <= rd < b+n*ldb and k % 8 == 0
+                            assert weight and ldb % 8 == 0
                         reads += beats * (width//4)
                     elif ch == "aw":
                         assert aw is None and value % 4 == 0

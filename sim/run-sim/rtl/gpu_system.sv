@@ -16,7 +16,8 @@ module gpu_system #(
     parameter bit EXTRA_FADD = 1'b0,
     parameter int DIV_SLOTS = 2,
     parameter bit WIDE_GEMV = 1'b1,
-    parameter bit PIPE_GEMV = 1'b1
+    parameter bit PIPE_GEMV = 1'b1,
+    parameter bit WIDE_GEMM = 1'b1
 ) (
     input  wire clk,
     input  wire rst,
@@ -517,7 +518,7 @@ module gpu_system #(
     assign a_awburst[3] = 2'b01;
     assign a_wstrb[3] = 4'hf;
     assign a_wlast[3] = 1'b1;
-    // Compact GEMV weights use 8 B beats on the B read channel. All
+    // Aligned transposed weights use 8 B beats on the B read channel. All
     // other GEMM reads and every C write remain on the 32-bit A port.
     wire g_arvalid, g_arwide, g_rready;
     wire [31:0] g_araddr;
@@ -529,7 +530,7 @@ module gpu_system #(
     assign a_araddr[3] = g_araddr;
     assign a_arlen[3] = g_arlen;
     assign a_rready[3] = g_rready && !g_arwide;
-    gemm_engine #(.WIDE_GEMV(WIDE_GEMV), .PIPE_GEMV(PIPE_GEMV)) u_gemm (
+    gemm_engine #(.WIDE_GEMV(WIDE_GEMV), .PIPE_GEMV(PIPE_GEMV), .WIDE_GEMM(WIDE_GEMM)) u_gemm (
         .clk(clk), .rst(fabric_rst),
         .cmd_valid(cp_eng_valid && select_gemm), .cmd_ready(gemm_ready),
         .cmd_wvalid(cp_eng_wvalid && select_gemm),
@@ -545,7 +546,7 @@ module gpu_system #(
         .m_bvalid(a_bvalid[3]), .m_bready(a_bready[3]), .m_bresp(a_bresp[3])
     );
 
-    // 2D 独占 B 口写通道，与 GEMV 共享读通道。
+    // 2D 独占 B 口写通道，与矩阵引擎共享读通道。
 
     gfx2d #(.DATA_W(64)) u_gfx2d (
         .clk         (clk             ),
@@ -663,7 +664,7 @@ module gpu_system #(
         .host_rdata(ram_rdata)
     );
 
-    // Count each response once. A includes CP traffic, B reads include GFX2D and GEMV.
+    // Count each response once. A includes CP traffic, B reads include GFX2D and weights.
     always_ff @(posedge clk) begin
         if (fabric_rst) begin
             ctr_a_rd_bytes <= '0;

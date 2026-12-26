@@ -1,6 +1,7 @@
 #pragma once
 #include "gemm_layout.hpp"
 #include "sampler.hpp"
+#include "token_display.hpp"
 #include "api/gpu_api.h"
 
 #include <algorithm>
@@ -99,9 +100,10 @@ class Forward {
     // Four disjoint 128-position score rows, after the 1024 logits.
     static constexpr Word scores = base+0x363000;
     enum Op { Embed, NormOp, Quant, Post, Gelu, Attention, AppendKV, NormQuant,
-              ScoreHalf, GatherScores, NormTree, PeakGelu, QuantColumns };
+              ScoreHalf, GatherScores, NormTree, PostGelu, QuantColumns };
     gpu::driver::CpPort& port;
     gpu::api::Gpu gpu;
+    TokenDisplay display;
     const Model& model;
     const Word d, hd, context;
     const AttentionMode mode;
@@ -142,11 +144,16 @@ class Forward {
 
     void launch(Op op, const std::vector<Word>& args, Word warps=1) {
         const char* names[] = {"embed","norm","quant","post","gelu","attention","append_kv","norm_quant",
-                               "score_half","gather_scores","norm_tree","peak_gelu","quant_columns"};
+                               "score_half","gather_scores","norm_tree","post_gelu","quant_columns"};
         auto start = ticks;
         submit(gpu::cmd::params(0,args));
+        // BLIT and this step's embedding read disjoint regions on B and A.
+        const bool draw = op == Embed && display.pending();
+        if (draw) display.begin(port,[this](const auto& c){ submit(c); },true);
         submit(gpu::cmd::launch(gpu.image().entry_off + 4*op,warps,gpu.image().flags));
+        if (draw) submit(gpu::cmd::two_d(gpu::cmd::kOp2dFlush,{}));
         finish(names[op],start,warps);
+        if (draw) display.publish(port);
         ++launches;
     }
 
@@ -210,7 +217,7 @@ class Forward {
     }
 
     void project(const Linear& w, Word input, Word output, Word rows, Word residual=0,
-                 const Norm* norm=nullptr) {
+                 const Norm* norm=nullptr, bool activate=false) {
         const Word packers = std::min(rows,capacity(Quant));
         if (norm && (ops == OpMode::Fused || ops == OpMode::Columns) && rows == 1 && d == 128) {
             const Word warps = norm_mode == NormMode::Fast ? 4 : 1;
@@ -234,9 +241,18 @@ class Forward {
         ++projections;
         // Diagnostic readback is optional. No projection is computed on the host.
         if (integers.is_open()) dump(integers,GemmLayout::c_addr,rows*w.n);
+        if (activate && columns(rows)) {
+            launch(PostGelu,{output,GemmLayout::c_addr,scales,peaks,
+                            params.at(&w.q.scales),params.at(&w.bias)},8);
+            return;
+        }
         const Word warps = column_warps(Post,w.n);
         launch(Post,{GemmLayout::c_addr,scales,params.at(&w.q.scales),
                      w.bias.empty()?0:params.at(&w.bias),residual,output,rows,Word(w.n),warps},warps);
+        if (activate) {
+            const Word groups = column_warps(Gelu,rows*w.n);
+            launch(Gelu,{output,rows*w.n,groups},groups);
+        }
     }
 
     void dump(std::ofstream& file, Word addr, Word count) {
@@ -250,7 +266,7 @@ public:
     unsigned projections=0, launches=0;
     Forward(const fs::path& dir, const Model& m, gpu::driver::CpPort& p, uint64_t limit,
             const uint64_t& cycles, std::ofstream& log, std::ofstream& raw, const Request& req)
-        : port(p), gpu(p), model(m), d(m.cfg.width), hd(d/m.cfg.heads), context(m.cfg.context),
+        : port(p), gpu(p), display(dir,p), model(m), d(m.cfg.width), hd(d/m.cfg.heads), context(m.cfg.context),
           mode(req.attention), ops(req.ops), norm_mode(req.norm), budget(limit), layout(m,[&p](Word a,Word v){p.poke(a,v);}),
           trace(log), integers(raw), ticks(cycles) {
         const bool both = dual_attention() || capacity(Gelu) > gpu::cfg::WARPS_PER_SM;
@@ -295,10 +311,7 @@ public:
             project(b.qkv,x,work,rows,0,&b.ln1);
             attend(layer_base,rows);
             project(b.out,y,x,rows,x);
-            project(b.up,x,work,rows,0,&b.ln2);
-            const Word warps = column_warps(Gelu, rows*4*d);
-            if (columns(rows)) launch(PeakGelu,{work,rows*4*d,warps,peaks},warps);
-            else launch(Gelu,{work,rows*4*d,warps},warps);
+            project(b.up,x,work,rows,0,&b.ln2,true);
             project(b.down,work,x,rows,x);
             if (layers.is_open()) dump(layers,x,rows*d);
             trace.flush();
@@ -315,6 +328,19 @@ public:
         trace.flush();
         return values;
     }
+
+    void present(int id, bool last) {
+        display.queue(id);
+        if (!last || !display.pending()) return;
+        auto start = ticks;
+        display.begin(port,[this](const auto& c){ submit(c); },false);
+        submit(gpu::cmd::two_d(gpu::cmd::kOp2dFlush,{}));
+        if (gpu.flush_and_wait(budget)) throw std::runtime_error("display drain failed");
+        display.publish(port);
+        std::printf("Display tail cycles=%llu\n",(unsigned long long)(ticks-start));
+    }
+
+    void save_screen() const { display.save(port); }
 
     void dump_cache(std::ofstream& file) {
         dump(file,kv,2*model.cfg.layers*context*d);
@@ -354,7 +380,9 @@ inline void generate(const fs::path& dir, gpu::driver::CpPort& port,
         std::printf("Step %d id=%d GEMM=%u SM=%u cycles=%llu\n",i,id,forward.projections,
                     forward.launches,(unsigned long long)(ticks-start));
         std::fflush(stdout);  // A pipe to the text frontend can be block-buffered.
+        forward.present(id,i+1 == req.steps);
     }
+    forward.save_screen();
     if (record) forward.dump_cache(cache);
 }
 } // namespace tinygpt::sm

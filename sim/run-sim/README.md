@@ -244,21 +244,21 @@ sim/run-sim/build/run_sim --image clear --warps 8 --no-perf
 - **计时窗口**　`total` 包含复位和准备阶段。内核和场景的 `work` 与终端帧区间一致，含命令提交和轮询，跨多帧累计。清单从执行第一项准备工作开始，包含输入、镜像和命令，JSON 中的周期对应 `total`。看 `exit` 区分成功和部分执行。加载失败时单独记录 `load`，校验失败也会保留表格。
 - **引擎**　`sm_any` 是至少一个 SM 存在未退休 warp 的拍数，`gfx2d` 取 2D 状态的 BUSY 位。两者同时活动记入 `overlap`，均未活动记入 `neither`。后者可能包含 GEMM、CP、驱动和写回工作，不能直接当作空闲周期。
 - **SM**　`active%` 分母为 `work`。`warp_cy`、`bar_cy`、`fp_wait` 分别累计未退休、处于屏障、请求 FPU 未获准的 warp 拍数，可超过墙钟拍数。`fp_issue` 统计 FPU 接受的标量请求，`fp%` 分母是本 SM 的活动拍数。`make -C sim/run-sim EXTRA_FADD=1` 生成 `build/extra-add/run_sim`，启用第二条加减通路。两个端口每拍合计最多接受 2 个请求，因此该比例可能高于 100%。`lsu_cy` 是共享、全局或冲刷调度器忙的拍数，可能与计算重叠。`fetch_gr` 统计获得取指授权的 warp 数。`shared_extra` 和命令缓存命中、缺失取自顶层计数器的窗口差值。
-- **AXI**　A 口按 CP、SM0、SM1、GEMM 分列，B 口按 2D、GEMV 分列。`AR/AW` 计地址握手，`AR_wait/AW_wait` 计上游 valid 为高而 ready 为低的拍数。`R%/W%` 是读、写数据握手拍数各占 `work` 的比例。读字节按拍宽计算，写字节按有效字节选通统计，`strobe%` 表示写数据拍的字节利用率。无分母时显示 0。软件合计与 RTL 两口的事务数和字节数按低 32 位核对，结果见 `AXI vs RTL`。
+- **AXI**　A 口按 CP、SM0、SM1、GEMM 分列，B 口按 2D、矩阵权重分列。`AR/AW` 计地址握手，`AR_wait/AW_wait` 计上游 valid 为高而 ready 为低的拍数。`R%/W%` 是读、写数据握手拍数各占 `work` 的比例。读字节按拍宽计算，写字节按有效字节选通统计，`strobe%` 表示写数据拍的字节利用率。无分母时显示 0。软件合计与 RTL 两口的事务数和字节数按低 32 位核对，结果见 `AXI vs RTL`。
 
 运行 `make -C sim/run-sim bench` 可复测 15 组负载，明细日志和汇总 CSV 会保存在新的 `build/perf/bench-*/` 目录。用 `BASELINE=/path/to/summary.csv` 可与上次的 work 周期比较。实测对照和瓶颈分析见[性能分析](PERF.md)。
 
 ### 矩阵引擎回归
 
-`gpu_system.sv` 默认启用[双模式 INT8 引擎](../../hw/rtl/tensor/README.md)。顶层参数 `WIDE_GEMV` 和 `PIPE_GEMV` 默认均为 1。可用 `make -C sw/ai rtl-model DIV_SLOTS=4` 构建每 SM 四个除法槽的推理配置。`make -C tb dut DUT=soc_gemm` 验证写回、故障恢复与跨引擎数据可见性。`soc_2d` 显式设 `HAS_GEMM=0`，保留 `test_unsupported_gemm`。`--image matmul` 仍只运行 SM 上的 FP32 内核。
+`gpu_system.sv` 默认启用[双模式 INT8 引擎](../../hw/rtl/tensor/README.md)。顶层参数 `WIDE_GEMM`、`WIDE_GEMV` 和 `PIPE_GEMV` 默认均为 1。可用 `make -C sw/ai rtl-model DIV_SLOTS=4` 构建每 SM 四个除法槽的推理配置。`make -C tb dut DUT=soc_gemm` 验证写回、故障恢复与跨引擎数据可见性。`soc_2d` 显式设 `HAS_GEMM=0`，保留 `test_unsupported_gemm`。`--image matmul` 仍只运行 SM 上的 FP32 内核。
 
-按 [TinyStories 训练与导出步骤](../../sw/ai/README.md)生成清单，运行 `make -C sw/ai check-qkv` 对拍首层 QKV。`cmd gemm` 接收 word2–15。运行时将大于 CP 默认值的 `--max-cycles` 同步到超时寄存器。性能表的 `A/GEMM` 记录 32 位矩阵 DMA，`B/GEMV` 记录 64 位权重读。总读量为两列 read_B 之和。`A/CP` 记录命令流。`B/2D` 保持独立。清单只回放单次投影。
+按 [TinyStories 训练与导出步骤](../../sw/ai/README.md)生成清单，运行 `make -C sw/ai check-qkv` 对拍首层 QKV。`cmd gemm` 接收 word2–15。运行时将大于 CP 默认值的 `--max-cycles` 同步到超时寄存器。性能表的 `A/GEMM` 记录 32 位矩阵 DMA，`B/weights` 记录外积和 GEMV 的 64 位权重读。总读量为两列 read_B 之和。`A/CP` 记录命令流。`B/2D` 保持独立。清单只回放单次投影。
 
 `make -C sw/ai check-rtl-debug` 可直接跑固定权重的 4+2 生成。`make -C sw/ai check-rtl CASE=prompt0` 运行导出后的训练样本，调用 `--tinygpt DIR`。同一 CP 和 RAM 贯穿全部投影，`--max-cycles` 是每次提交的等待上限。主机用 INT32 读回值推进模型，回退算子和计时口径见[联合推理](../../sw/ai/README.md)。
 
 运行 `make -C sw/ai check-sm-rtl-debug` 验证 C 级固定权重样例。导出后可运行 `python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify`。该入口使用独立的无波形构建 `build/ai/run_sim`。默认构建也可传入 `--tinygpt-sm DIR`，请求格式及性能口径见 [SM 前向](../../sw/ai/sm/README.md)。默认双 SM 注意力从镜像的不同入口追加 KV 和处理查询。用 `make -C sw/ai bench-attention` 查看五种模式的周期差异及 SM1 活动。
 
-`gemm` 统计 BUSY 拍数、执行乘加的拍数 `mac_cycles` 和有效 `macs`。`lane_pct` 分母是 `64 × mac_cycles`，`busy_pct_used` 分母是 `64 × busy`，后者包含装载和写回等待。`make -C sim/run-sim bench-gemm` 单独扫描阵列，输出 `build/gemm-sweep.csv`。`bench-gemv` 比较固定外积、仅合并、GEMV、装载重叠、64 位读和写回重叠六组配置，逐形状比较流量和周期。详见[阵列测试与成本](../../hw/rtl/tensor/README.md)。
+`gemm` 统计 BUSY 拍数、执行乘加的拍数 `mac_cycles` 和有效 `macs`。`lane_pct` 分母是 `64 × mac_cycles`，`busy_pct_used` 分母是 `64 × busy`，后者包含装载和写回等待。`make -C sim/run-sim bench-gemm` 单独扫描阵列，输出 `build/gemm-sweep.csv`。`bench-gemv` 比较固定外积、仅合并、GEMV、装载重叠、GEMV 宽读、写回重叠和外积宽读七组配置，逐形状比较流量和周期。详见[阵列测试与成本](../../hw/rtl/tensor/README.md)。
 
 ## 跑一个内核时到底发生了什么
 
@@ -291,7 +291,7 @@ sim/run-sim/build/run_sim --image clear --warps 8 --no-perf
 | `anim.S` | 64×64 像素 | 6,327 | 13 / 523 |
 | `matmul.S` | 32×32 矩阵的 1,024 个元素 | 39,465 | 265 / 136 |
 
-A 口统计 CP、两个 SM 与 GEMM 的所有事务，包含单字读写。B 口统计 2D 事务和 GEMV 宽读。读字节按成功握手的数据拍宽度累计，写字节按 WSTRB 中的有效位数累计。日志中的“帧区间”覆盖所有被测帧，“总计”还包含装载阶段。复位会清零计数器。
+A 口统计 CP、两个 SM 与 GEMM 的所有事务，包含单字读写。B 口统计 2D 事务和矩阵宽读。读字节按成功握手的数据拍宽度累计，写字节按 WSTRB 中的有效位数累计。日志中的“帧区间”覆盖所有被测帧，“总计”还包含装载阶段。复位会清零计数器。
 
 `gouraud`、`matmul` 的计算结果与 `std::fma` 单次舍入结果按位比较。`make check` 还会运行两份清单和 3 帧 2D 场景。两份清单各校验 3,072 个帧缓冲字。详细数据及主机、内核分项对照见[性能分析](PERF.md)。
 
@@ -365,6 +365,6 @@ sim/run-sim/
 
 ## 引擎支持范围
 
-2D 引擎通过 64 位 AXI 端口执行 `SET_REG`、`FILL`、`BLIT`、`DRAW` 和 `FLUSH`。矩阵引擎与 CP、两个 SM 共用 32 位 A 口，对齐的 GEMV 权重与 2D 共用 64 位 B 口读通道。3D 引擎仍仅有软件模型。内置 `matmul` 由 SM 运行。
+2D 引擎通过 64 位 AXI 端口执行 `SET_REG`、`FILL`、`BLIT`、`DRAW` 和 `FLUSH`。矩阵引擎与 CP、两个 SM 共用 32 位 A 口，对齐的 GEMM/GEMV 权重与 2D 共用 64 位 B 口读通道。3D 引擎仍仅有软件模型。内置 `matmul` 由 SM 运行。
 
 `CP_RESET` 同步复位引擎和本地 RAM 的读写状态机，保留已经落盘的内容。请在复位前读取错误寄存器与故障 PC，复位后重新加载镜像。详见 [CMDS §7.3](../../docs/CMDS.md)。

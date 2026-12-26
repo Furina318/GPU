@@ -14,12 +14,15 @@ RTL := ../../sim/run-sim
 MODEL ?= $(RUN)/$(CASE)
 BACKEND ?= sim
 STREAM ?= 0
+DISPLAY_MODE ?= off
+FULLSCREEN ?= 0
+SCALE ?= 2
 CHAR_DELAY_MS ?= 25
 OPS ?= columns
 NORM ?= strict
 DIV_SLOTS ?= 2
 NORM_FLAGS = --ops $(OPS) --norm $(NORM) --div-slots $(DIV_SLOTS) $(if $(filter 1,$(EXTRA_FADD)),--extra-fadd)
-INFER_FLAGS = $(NORM_FLAGS) --model "$(MODEL)" --backend "$(BACKEND)" $(if $(TOKENS),--tokens "$(TOKENS)") \
+INFER_FLAGS = $(NORM_FLAGS) --display "$(DISPLAY_MODE)" --model "$(MODEL)" --backend "$(BACKEND)" $(if $(TOKENS),--tokens "$(TOKENS)") \
               $(if $(filter 1,$(STREAM)),--stream --char-delay-ms "$(CHAR_DELAY_MS)")
 RTL_BUILD := build/ai$(if $(filter 1,$(EXTRA_FADD)),-add)$(if $(filter 4,$(DIV_SLOTS)),-div4)
 RTL_BIN := $(RTL)/$(RTL_BUILD)/run_sim
@@ -28,6 +31,7 @@ export CCACHE_TEMPDIR ?= $(abspath build/ccache-tmp)
 
 .PHONY: help setup setup-infer fetch prepare train export check-qkv check-rtl check-rtl-debug
 help:
+	@echo 'Run make sdl for the native display. Use FULLSCREEN=1 for a monitor.'
 	@echo 'Use setup-infer for dependencies, infer for greedy text, story for sampling, sim or rtl to build.'
 	@echo 'Stream text without build or device logs with make -s story BACKEND=rtl STREAM=1 TOKENS=8'
 	@echo 'Use test-sm or check-sm-rtl-debug without trained weights. See README.md.'
@@ -92,6 +96,23 @@ rtl-model:
 	@mkdir -p "$(CCACHE_DIR)" "$(CCACHE_TEMPDIR)"
 	$(MAKE) -C $(RTL) all BUILD=$(RTL_BUILD) DIV_SLOTS=$(DIV_SLOTS) TRACE=off THREADS=2 OPT_FAST=-O3
 
+.PHONY: gui sdl test-sdl
+build/sdl_window.so: sdl_window.cpp
+	@mkdir -p build
+	@pkg-config --exists sdl2 || { echo "SDL2 development files required (libsdl2-dev)"; exit 1; }
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -fPIC -shared $< -o $@ $$(pkg-config --cflags --libs sdl2)
+
+gui: sdl
+sdl: TOKENS = 32
+sdl: DISPLAY_MODE = overlap
+sdl: RUN = $(if $(wildcard build/run128/prompt0/manifest.json),build/run128,build/run)
+sdl: build/sdl_window.so $(if $(filter rtl,$(BACKEND)),rtl,sim)
+	@$(PYTHON) sdl.py --model "$(MODEL)" --backend "$(BACKEND)" --tokens "$(TOKENS)" $(NORM_FLAGS) \
+	    --scale "$(SCALE)" --display "$(DISPLAY_MODE)" $(if $(filter 1,$(FULLSCREEN)),--fullscreen) $(SDL_ARGS)
+
+test-sdl: build/sdl_window.so sim
+	@SDL_VIDEODRIVER=dummy $(PYTHON) ../../tb/tests/transformer/test_sdl.py "$(MODEL)"
+
 infer:
 	@$(PYTHON) infer.py $(INFER_FLAGS)
 
@@ -121,6 +142,12 @@ check-sm-rtl: rtl
 
 test-sm: check-sm-debug
 	$(PYTHON) ../../tb/tests/transformer/test_sm.py
+	$(PYTHON) ../../tb/tests/transformer/test_display.py
+
+.PHONY: test-display-rtl
+test-display-rtl: rtl
+	$(MAKE) -C $(SIM) test-tinygpt
+	$(PYTHON) ../../tb/tests/transformer/test_display.py --backend rtl
 
 test-prompt: sim
 	$(PYTHON) ../../tb/tests/transformer/test_prompt.py "$(MODEL)"

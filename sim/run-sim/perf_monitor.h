@@ -196,7 +196,7 @@ public:
         a[1].print(out, "A/SM0", 4, cycles);
         a[2].print(out, "A/SM1", 4, cycles);
         a[3].print(out, "A/GEMM", 4, cycles);
-        weights.print(out, "B/GEMV", 8, cycles);
+        weights.print(out, "B/weights", 8, cycles);
         b.print(out, "B/2D", 8, cycles);
         out << "AXI vs RTL: " << (ok ? "OK" : "MISMATCH") << "\n\n";
         if (!ok) std::fprintf(stderr, "警告: 软件 AXI 计数与 RTL 不一致\n");

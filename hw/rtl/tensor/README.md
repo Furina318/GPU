@@ -1,6 +1,6 @@
 # INT8 GEMM 与 GEMV 引擎
 
-[gemm_engine.sv](gemm_engine.sv) 使用 64 个有符号 8 位乘法器，可执行 8×8 外积或 8 个八路点积。两种模式共用乘法器、缓冲和累加器。单 MAC 基线保存在提交 `b57e773`。[仿真顶层](../../../sim/run-sim/rtl/gpu_system.sv) 默认启用 `HAS_GEMM=1`。CP、SM0、SM1、GEMM 分别占用 32 位 AXI 仲裁器的 0–3 号主口。2D 和 GEMV 共享 64 位 B 口读通道，写通道由 2D 独占。在 `HAS_GEMM=0` 配置下，CP 直接拒绝 GEMM，两个引擎都不会收到这条命令。
+[gemm_engine.sv](gemm_engine.sv) 使用 64 个有符号 8 位乘法器，可执行 8×8 外积或 8 个八路点积。两种模式共用乘法器、缓冲和累加器。单 MAC 基线保存在提交 `b57e773`。[仿真顶层](../../../sim/run-sim/rtl/gpu_system.sv) 默认启用 `HAS_GEMM=1`。CP、SM0、SM1、GEMM 分别占用 32 位 AXI 仲裁器的 0–3 号主口。2D 和矩阵引擎共享 64 位 B 口读通道，写通道由 2D 独占。在 `HAS_GEMM=0` 配置下，CP 直接拒绝 GEMM，两个引擎都不会收到这条命令。
 
 ## 传输和数据通路
 
@@ -20,10 +20,11 @@ GEMV 每拍从 A 的第一个 bank 取 8 个相邻元素，B 每列也取 8 个�
 
 ### 64 位供数与写回重叠
 
-- `WIDE_GEMV=1` 为默认值。GEMV 的 B 基址和 ldb 均按 8 B 对齐时，`m_arwide` 在 AR 和 R 阶段保持有效，读数据直接写入 64 位 bank。第 8 列每个握手拍都能发射一组点积。其余读使用低 32 位。A、旧 C 和全部写回仍在 32 位 A 口。B 口若同时有 2D 和 GEMV 读请求，两者轮流取得完整突发，所有权保持到 RLAST 握手。
+- 默认启用 `WIDE_GEMM=1`。外积模式下，转置 B 的当前 K 段基址、实际行距和段长均为 8 B 的倍数时，沿用同一 B 口与 64 位 bank。其他段回退到 32 位。每个突发仍至多 128 拍且不跨 4 KiB。此开关独立于 GEMV。外积仍等 B 装完后再发射，禁用 GEMV 专用写回重叠。
+- `WIDE_GEMV=1` 为默认值。GEMV 的 B 基址和 ldb 均按 8 B 对齐时，`m_arwide` 在 AR 和 R 阶段保持有效，读数据直接写入 64 位 bank。第 8 列每个握手拍都能发射一组点积。其余读使用低 32 位。A、旧 C 和全部写回仍在 32 位 A 口。B 口若同时有 2D 和矩阵读请求，两者轮流取得完整突发，所有权保持到 RLAST 握手。
 - `PIPE_GEMV=1` 默认开启。仅当宽读、K ≤ 512、ldb = K、N 是 8 的倍数、无累加且能证明 B 与 C 不相交时启用。K=128 时用 128×N 字节估计 B 范围，其余 K 以 512×N 保守估计。A 在第一次写前已经全部驻留。
 - `PUSH` 将完成的 8 个 INT32 结果复制到 32 B 缓冲区。A 口逐字写上一块，B 口同时装入下一块并执行点积。遇到长写反压，下一块在 PUSH 等待，最后一块沿用普通写回状态机。最多各有一个在途读、写事务。读写故障均等待另一侧已发起的事务收尾，失败的命令不会发布 DONE。已提交的写入不会回滚。
-- 关闭 `PIPE_GEMV` 可单独测量宽读。关闭 `WIDE_GEMV` 同时回到 32 位供数和串行写回。两种配置都不改变命令 ABI 和权重布局。
+- 关闭 `PIPE_GEMV` 可单独测量宽读。关闭 `WIDE_GEMV` 后单行点积同时回到 32 位供数和串行写回。两种配置都不改变命令 ABI 和权重布局。
 
 ### 行装载与复用
 
@@ -67,7 +68,7 @@ make -C tb dut DUT=soc_2d TEST=test_unsupported_gemm
 
 `make -C sim/run-sim bench-gemm` 用 Verilator 单独构建阵列，约定 AR 后每拍可传 4 B，写入分 AW、W、B 三拍。测试台用种子 42 生成有符号输入，逐个核对独立点积、地址、写回次数、4 KiB 边界和流量。输出 `sim/run-sim/build/gemm-sweep.csv`。五种形状各测 M=1、2、4、7、8、9、16、32、64，共 45 组。这里的 BUSY 从接收命令头后算到最后一次写响应，不包含主机和 CP。
 
-用 `make -C sim/run-sim bench-gemv` 对比六组相同激励。先看 32 位读的四组。下表为 M=1 的 BUSY 和读地址握手次数。四个版本均使用 64 位 bank，依次增加合并、GEMV、装载与计算重叠。检查脚本要求读写量和有效乘加数完全相同，M>1 时后三组所有计数相同。重叠前后的 AR 和乘加拍数不变，完整输出块省去的 BUSY 恰好等于 GEMV 的乘加拍数。
+用 `make -C sim/run-sim bench-gemv` 对比七组相同激励。先看 32 位读的四组。下表为 M=1 的 BUSY 和读地址握手次数。四个版本均使用 64 位 bank，依次增加合并、GEMV、装载与计算重叠。检查脚本要求读写量和有效乘加数完全相同，M>1 时后三组所有计数相同。重叠前后的 AR 和乘加拍数不变，完整输出块省去的 BUSY 恰好等于 GEMV 的乘加拍数。
 
 | 投影 | 固定外积 | 仅合并 | 合并与 GEMV | 再开重叠 | AR 次数 | 乘加拍数 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -97,13 +98,23 @@ K=512 时每行本身已达到 INCR 长度上限，合并只省去行切换控�
 | FFN 下投影 | 17,105 | 8,865 | 8,521 |
 | 词表 | 36,689 | 20,177 | 17,257 |
 
+第七组 `gemm-multi.csv` 在 `gemm-pipe.csv` 的基础上单独开启外积宽读。M=1 各项计数完全一致。M>1 的 40 组形状均减少 BUSY，传输字节数和乘加拍数不变。M=16 的实测如下。
+
+| 投影 | 32 位外积供数 | 64 位外积供数 |
+|---|---:|---:|
+| QKV | 56,405 | 44,021 |
+| 注意力输出 | 19,157 | 15,029 |
+| FFN 上投影 | 75,029 | 58,517 |
+| FFN 下投影 | 57,761 | 41,249 |
+| 词表（独立测试） | 149,525 | 116,501 |
+
 第 9 行需要第二个 M 块，整个权重矩阵会再读一次。词表在实际生成中只投影最后一行。全系统下同形状的 BUSY 和单次请求的投影总周期见 [TinyGPT 验收](../../../docs/TINYGPT.md)。
 
 ### 综合对照
 
 从仓库根目录执行 `yosys -s hw/rtl/tensor/synth.ys`，本次使用 `yowasp-yosys` 0.72。脚本先检查通用网表中的 64 个乘法器和 16 个存储块，再用 Xilinx 7 系列单元和 ABC 的 6 输入 LUT 映射。64 个部分和展开为寄存器是预期行为。
 
-下表前五列是加入宽读前的历史结果。用当前代码比较 32 位读时还需在两处关闭 `WIDE_GEMV`。复现固定与仅合并两组对照时，在脚本两处 `read_verilog` 后分别插入 `chparam -set ENABLE_GEMV 0 -set MERGE_READS 0 gemm_engine` 或 `chparam -set ENABLE_GEMV 0 -set MERGE_READS 1 gemm_engine`。复现重叠前的 GEMV 用 `chparam -set OVERLAP_GEMV 0 gemm_engine`。历史列为 32 位 bank 的 `a5602e2`。
+下表前五列是加入宽读前的历史结果。用当前代码比较 32 位读时还需在两处关闭 `WIDE_GEMV` 和 `WIDE_GEMM`。复现固定与仅合并两组对照时，在脚本两处 `read_verilog` 后分别插入 `chparam -set ENABLE_GEMV 0 -set MERGE_READS 0 gemm_engine` 或 `chparam -set ENABLE_GEMV 0 -set MERGE_READS 1 gemm_engine`。复现重叠前的 GEMV 用 `chparam -set OVERLAP_GEMV 0 gemm_engine`。历史列为 32 位 bank 的 `a5602e2`。
 
 | 单独的 gemm_engine | 历史 | 固定外积 | 仅合并 | 合并与 GEMV | 重叠 | 64 位读与写回重叠 |
 |---|---:|---:|---:|---:|---:|---:|

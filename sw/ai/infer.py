@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 
+from display import CLEAR, FRAME, check_screen, write_display
 from profile_sm import ATTENTION_MODES, NORM_MODES, OP_MODES, profile
 
 HERE = Path(__file__).resolve().parent
@@ -77,7 +78,11 @@ def run_logged(command, path, quiet):
             raise ValueError(f"{command[0]} 执行失败，详见 {path}")
 
 
-def stream_tokens(lines, log, tokenizer, prompt_ids, steps, delay_ms):
+def emit(kind, **data):
+    print(json.dumps(dict(event=kind, **data), ensure_ascii=False), flush=True)
+
+
+def stream_tokens(lines, log, tokenizer, prompt_ids, steps, delay_ms, events=False):
     # ByteLevel tokens can end halfway through UTF-8. Decode the bounded
     # prefix together and hold back ambiguous trailing replacement characters.
     def decode(ids):
@@ -88,10 +93,21 @@ def stream_tokens(lines, log, tokenizer, prompt_ids, steps, delay_ms):
     generated = []
     shown = decode(generated)
     prefix_size = len(shown)
-    print(shown, end="", flush=True)
+    if events:
+        emit("start", prompt=shown, inputs=len(prompt_ids), steps=steps)
+    else:
+        print(shown, end="", flush=True)
     for line in lines:
         log.write(line)
         log.flush()
+        if events and (clear := CLEAR.fullmatch(line.strip())):
+            emit("clear", y=int(clear[1]))
+            continue
+        frame = FRAME.fullmatch(line.strip())
+        if events and frame:
+            i, token, x, y, bits = frame.groups()
+            emit("frame", index=int(i), token=int(token), x=int(x), y=int(y), bits=bits)
+            continue
         match = re.match(r"^Step (\d+) id=(\d+) ", line)
         if not match:
             continue
@@ -104,16 +120,29 @@ def stream_tokens(lines, log, tokenizer, prompt_ids, steps, delay_ms):
             text = text[:prefix_size] + text[prefix_size:].rstrip("\ufffd")
         if not text.startswith(shown):
             raise ValueError("流式解码前缀发生变化")
-        for ch in text[len(shown):]:
-            print(ch, end="", flush=True)
-            if delay_ms:
-                time.sleep(delay_ms / 1000)
+        if events:
+            counters = re.search(r"GEMM=(\d+) SM=(\d+) cycles=(\d+)", line)
+            if not counters:
+                raise ValueError("设备输出缺少执行计数")
+            gemm, sm, cycles = map(int, counters.groups())
+            emit("token", index=step, token=token, text=text[prefix_size:],
+                 gemm=gemm, sm=sm, cycles=cycles)
+        else:
+            for ch in text[len(shown):]:
+                print(ch, end="", flush=True)
+                if delay_ms:
+                    time.sleep(delay_ms / 1000)
         shown = text
-    print(flush=True)
+    if not events:
+        print(flush=True)
     return generated
 
 
 def run(args):
+    if args.screen and args.display == "off":
+        raise ValueError("--screen 需要 --display overlap 或 serial")
+    if args.events:
+        args.stream, args.char_delay_ms = True, 0
     if not math.isfinite(args.char_delay_ms) or args.char_delay_ms < 0:
         raise ValueError("char-delay-ms 应为有限非负数")
     if not math.isfinite(args.temperature) or args.temperature < 0:
@@ -142,6 +171,9 @@ def run(args):
         request_words.append("/"+args.norm)
     request_words.extend(ids)
     (directory/"sm-request.txt").write_text(" ".join(map(str, request_words))+"\n")
+    if args.display != "off":
+        label = prompt if prompt is not None else " ".join(map(str, ids))
+        write_display(directory, args.display, tokenizer, label if args.screen else None)
     sampling = dict(temperature=args.temperature, top_p=args.top_p, seed=args.seed,
                     no_repeat_ngram=args.no_repeat_ngram)
     if args.temperature or args.no_repeat_ngram:
@@ -162,7 +194,8 @@ def run(args):
             with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True) as proc:
                 try:
-                    streamed = stream_tokens(proc.stdout, log, tokenizer, ids, steps, args.char_delay_ms)
+                    streamed = stream_tokens(proc.stdout, log, tokenizer, ids, steps,
+                                             args.char_delay_ms, args.events)
                 except BaseException:
                     proc.terminate()
                     raise
@@ -189,7 +222,15 @@ def run(args):
         raise ValueError("生成 ID 数量不符")
     if args.stream and streamed != result:
         raise ValueError(f"流式输出与设备 ID 不符，详见 {directory/'run.log'}")
+    if args.display != "off":
+        lines = (directory/"run.log").read_text().splitlines()
+        frames = [m for line in lines if (m := FRAME.fullmatch(line))]
+        if args.screen:
+            check_screen(directory, lines)
+        if [(int(m[1]), int(m[2])) for m in frames] != list(enumerate(result)):
+            raise ValueError("2D 帧序列与生成 ID 不符")
     data = dict(backend=args.backend, attention=args.attention, ops=args.ops, norm=args.norm,
+                display=args.display, screen=args.screen,
                 extra_fadd=args.extra_fadd, div_slots=args.div_slots, sampling=sampling,
                 stream=args.stream, char_delay_ms=args.char_delay_ms if args.stream else 0,
                 model=str(model), prompt=prompt, input_ids=ids,
@@ -204,6 +245,8 @@ def run(args):
     elif not args.stream:
         print("生成 ID", *result)
     (directory/"result.json").write_text(json.dumps(data, ensure_ascii=False, indent=2)+"\n")
+    if args.events:
+        emit("done", seconds=elapsed, rtl=timing, verified=args.verify)
 
 
 def main():
@@ -233,6 +276,10 @@ def main():
                         help="sim 执行 SM 指令模拟器，rtl 执行逐周期 SoC 仿真")
     parser.add_argument("--verify", action="store_true", help="保存整数和中间状态，生成后与独立主机参考逐项核对")
     parser.add_argument("--stream", action="store_true", help="逐步显示生成文本，日志保留在运行目录。固定样例显示 ID")
+    parser.add_argument("--screen", action="store_true", help="写入提示词并校验 480×270 完整显示帧")
+    parser.add_argument("--display", choices=("off", "serial", "overlap"), default="off",
+                        help="将新 token 送到 2D 帧缓冲，串行或与下一步嵌入重叠")
+    parser.add_argument("--events", action="store_true", help="以 JSON Lines 输出文本、像素和计数")
     parser.add_argument("--char-delay-ms", type=float, default=25,
                         help="流式显示时每个字符的间隔毫秒数，0 为立即显示，默认 25")
     parser.add_argument("--output", type=Path, default=BUILD/"inference", help="请求子目录的父目录")

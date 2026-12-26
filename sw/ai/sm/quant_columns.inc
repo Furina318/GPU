@@ -1,5 +1,5 @@
 ; Single row. args = input, packed A, scale, width, peak vector.
-; 512 columns: eight warps each pack 64 values. The previous peak_gelu
+; 512 columns: eight warps each pack 64 values. The previous post_gelu
 ; launch published eight maxima, which both SMs can read without a barrier.
 ; 128 columns: four warps within SM0 each scan and pack 32 values.
 quant_columns:

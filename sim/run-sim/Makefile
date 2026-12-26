@@ -185,7 +185,7 @@ bench: $(BIN) images
 .PHONY: bench-gemm bench-gemv
 # Same 64 multipliers and input capacity. Isolate DMA merging and GEMV.
 bench-gemm: $(BUILD)/gemm-sweep.csv
-bench-gemv: bench-gemm $(BUILD)/gemm-fixed.csv $(BUILD)/gemm-merged.csv $(BUILD)/gemm-vector.csv $(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv
+bench-gemv: bench-gemm $(BUILD)/gemm-fixed.csv $(BUILD)/gemm-merged.csv $(BUILD)/gemm-vector.csv $(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv $(BUILD)/gemm-multi.csv
 	python3 $(ROOT)/tb/tests/tensor/compare_gemv.py $(BUILD)
 
 $(BUILD)/gemm-fixed.csv: VECTOR=0
@@ -194,18 +194,19 @@ $(BUILD)/gemm-merged.csv: VECTOR=0
 $(BUILD)/gemm-merged.csv: MERGE=1
 $(BUILD)/gemm-vector.csv: VECTOR=1
 $(BUILD)/gemm-vector.csv: MERGE=1
-$(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv: VECTOR=1
-$(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv: MERGE=1
-$(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv: OVERLAP=1
-$(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv: WIDE=1
-$(BUILD)/gemm-pipe.csv: PIPE=1
+$(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv $(BUILD)/gemm-multi.csv: VECTOR=1
+$(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv $(BUILD)/gemm-multi.csv: MERGE=1
+$(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv $(BUILD)/gemm-multi.csv: OVERLAP=1
+$(BUILD)/gemm-wide.csv $(BUILD)/gemm-pipe.csv $(BUILD)/gemm-multi.csv: WIDE=1
+$(BUILD)/gemm-pipe.csv $(BUILD)/gemm-multi.csv: PIPE=1
+$(BUILD)/gemm-multi.csv: MULTI=1
 $(BUILD)/gemm-sweep.csv: VECTOR=1
 $(BUILD)/gemm-sweep.csv: MERGE=1
 $(BUILD)/gemm-sweep.csv: OVERLAP=1
 $(BUILD)/gemm-%.csv: $(ROOT)/hw/rtl/tensor/gemm_engine.sv $(ROOT)/tb/tests/tensor/bench_gemm.cpp perf.vlt Makefile
 	@mkdir -p $(BUILD)
 	$(VERILATOR) --cc --exe --build --top-module gemm_engine --Mdir $(BUILD)/gemm_$* \
-	    --build-jobs 2 -Wall -GENABLE_GEMV=$(VECTOR) -GMERGE_READS=$(MERGE) -GOVERLAP_GEMV=$(or $(OVERLAP),0) -GWIDE_GEMV=$(or $(WIDE),0) -GPIPE_GEMV=$(or $(PIPE),0) \
+	    --build-jobs 2 -Wall -GENABLE_GEMV=$(VECTOR) -GMERGE_READS=$(MERGE) -GOVERLAP_GEMV=$(or $(OVERLAP),0) -GWIDE_GEMV=$(or $(WIDE),0) -GPIPE_GEMV=$(or $(PIPE),0) -GWIDE_GEMM=$(or $(MULTI),0) \
 	    -CFLAGS "-O3 -std=c++17 -DVECTOR_MODE=$(VECTOR)" perf.vlt $(filter %.sv %.cpp,$^)
 	$(BUILD)/gemm_$*/Vgemm_engine >$@.tmp
 	mv $@.tmp $@

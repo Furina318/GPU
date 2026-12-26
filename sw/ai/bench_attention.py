@@ -66,7 +66,7 @@ def compare(root, operators):
             cycles = p["operator_cycles"]
             rows[-1].update({key: cycles[key] for key in ("norm", "norm_quant", "quant", "post", "gelu")})
             rows[-1]["quant"] += cycles["quant_columns"]
-            rows[-1]["gelu"] += cycles["peak_gelu"]
+            rows[-1]["gelu"] += cycles["peak_gelu"] + cycles["post_gelu"]
     if operators:
         # Each extra prefill LayerNorm warp converts width to float once
         # (eight lanes). Both norms in each block do this, final norm doesn't.

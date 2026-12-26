@@ -11,7 +11,7 @@ j norm_quant
 j score_half
 j gather_scores
 j norm_tree
-j peak_gelu
+j post_gelu
 j quant_columns
 
 ; ids, embedding INT8, embedding scales, position, X, rows, width
@@ -414,14 +414,15 @@ gelu:
 #undef GELU_LOOP
 #undef GELU_END
 
-peak_gelu:
-#define PEAK_GELU
-#define GELU_LOOP peak_gelu_loop
-#define GELU_END peak_gelu_end
+; output, INT32 C, row scale, peaks, channel scales, bias
+post_gelu:
+#define POST_GELU
+#define GELU_LOOP post_gelu_loop
+#define GELU_END post_gelu_end
 #include "gelu.inc"
 #undef GELU_LOOP
 #undef GELU_END
-#undef PEAK_GELU
+#undef POST_GELU
 
 #include "quant_columns.inc"
 

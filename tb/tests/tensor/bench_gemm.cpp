@@ -84,7 +84,7 @@ static void run(Vgemm_engine& dut, Shape shape, unsigned m, std::mt19937& rng) {
             rd = dut.m_araddr;
             beats = 1 + dut.m_arlen;
             width = dut.m_arwide ? 8 : 4;
-            require(width == 4 || (m == 1 && rd >= b && rd < c), "wide request outside GEMV weights");
+            require(width == 4 || (rd >= b && rd < c), "wide request outside transposed weights");
             require(rd % width == 0 && beats <= 128 && rd % 4096 + beats*width <= 4096, "bad burst");
             ++bursts;
         } else if (dut.m_rvalid && dut.m_rready) {

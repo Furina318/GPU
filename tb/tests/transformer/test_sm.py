@@ -131,8 +131,8 @@ class SmTest(unittest.TestCase):
                 trace = list(csv.DictReader(f, delimiter="\t"))
             single = 1 + int(len(ids.split()) == 1)
             cols = [(r["op"], int(r["warps"])) for r in trace
-                    if r["op"] in ("peak_gelu", "quant_columns")]
-            expected = [("quant_columns", 4), ("peak_gelu", 8), ("quant_columns", 8)]
+                    if r["op"] in ("post_gelu", "quant_columns")]
+            expected = [("quant_columns", 4), ("post_gelu", 8), ("quant_columns", 8)]
             self.assertEqual(cols, expected*4*single if mode == "columns" else [])
             return [(self.output / name).read_bytes() for name in
                     ("ids.txt", "results.i32", "hidden.f32", "kv.f32", "logits.f32")]

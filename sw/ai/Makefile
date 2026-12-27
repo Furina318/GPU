@@ -31,15 +31,88 @@ RTL_BIN := $(RTL)/$(RTL_BUILD)/run_sim
 export CCACHE_DIR ?= $(abspath build/ccache)
 export CCACHE_TEMPDIR ?= $(abspath build/ccache-tmp)
 
-.PHONY: help setup setup-infer fetch prepare train export check-qkv check-rtl check-rtl-debug
+# help 只检查导出文件是否存在，不构建、不安装依赖。
+TEXT_FILES := manifest.json weights.f32 tokenizer.json
+MISSING_TEXT_FILES = $(strip $(foreach f,$(TEXT_FILES),$(if $(wildcard $(MODEL)/$(f)),,$(f))))
+define AI_HELP
+TinyGPT（Tiny-AI） · 在 sw/ai 中执行以下命令，仓库根目录可用 make -C sw/ai <目标>
+终端模型  $(MODEL)  $(if $(MISSING_TEXT_FILES),缺少 $(MISSING_TEXT_FILES),已找到模型和分词器文件)
+
+第一次运行，无需下载或训练
+  依赖 Python 3、Make、cpp、C++17 和 Linux Kconfig 的 conf。RTL 另需 Verilator
+  make test-sm                       # 指令模拟器，检查固定权重、输入边界和显示
+  make check-sm-rtl-debug            # RTL，4 个输入 ID → 2 个新 ID，检查末尾的 PASS
+
+已有导出模型，看到提示后输入英文（如 Once upon a time）并按 Enter
+  make setup-infer                   # 缺少 tokenizers 时安装分词依赖，不下载权重
+  make infer                         # 贪心续写，v1 默认生成 16 个新 token
+  make infer BACKEND=rtl TOKENS=1    # 用 RTL 试一个新 token，首次构建和预填充需等待
+  make -s story STREAM=1 TOKENS=8    # 采样续写，逐步显示。省略 TOKENS 时生成 48 个
+  make sdl                           # SDL2 窗口，默认 32 个，Enter 提交，Esc 退出
+  python3 infer.py --prompt 'Once' --tokens 2 --verify   # 指定输入并核对结果
+
+选择模型和输出
+  infer、story、sdl 自动构建，默认 BACKEND=sim，逐周期仿真用 BACKEND=rtl
+  make sim 和 make rtl 仅构建。TOKENS=N 指定新 token 数，STREAM=1 用于 infer 和 story
+  RUN=build/run CASE=prompt0     终端默认读取 RUN/CASE，可换 prompt1、prompt2
+  MODEL=build/run128/prompt0     直接指定导出目录，优先于 RUN/CASE
+  sdl 和 gui 等价，优先选已有的 build/run128。需 pkg-config 和 SDL2 开发包
+  make sdl BACKEND=rtl TOKENS=2 FULLSCREEN=1   # 全屏运行 RTL
+  终端结果在 build/inference/<后端>-*/result.json，RTL 另有 perf.log
+
+从零训练，依次执行。已有训练记录时请另选 RUN 目录
+  make setup && make fetch && make prepare   # 安装 CPU 依赖、下载语料、准备数据
+  make train && make export                  # 训练并导出到 RUN 下的 prompt0 至 prompt2
+
+更多入口  make help-bench 查看构建、校验和性能对照，python3 infer.py --help 查看推理选项
+详细说明  README.md（模型与输入）  sm/README.md（设备请求）  PERF.md（性能记录）
+endef
+
+define AI_BENCH_HELP
+TinyGPT 构建与验证 · 以下命令在 sw/ai 目录执行
+
+只构建
+  make sm                         # 预处理并汇编 build/sm.bin
+  make sim                        # 另建 ../../sim/simulator/build/tinygpt-run
+  make rtl                        # 在 sim 基础上加建无波形的 $(RTL_BIN)
+  make rtl-model                  # 仅构建 RTL 测试台
+  make rtl-add                    # 仅构建带额外浮点加法通路的 RTL 测试台
+
+无需训练权重
+  make check-sm-debug             # 固定输入，用 sim 校验完整前向。test-sm 另测边界和显示
+  make check-sm-rtl-debug         # 固定输入，用 RTL 校验完整前向（C 级）
+  make check-rtl-debug            # 固定输入，RTL 计算线性投影，主机完成其余算子（B 级）
+  make test-display-rtl           # 检查 RTL 的 2D 显示路径
+  make bench-attention            # 比较注意力实现，PRESET=debug 或 v1
+  make bench-ops                  # 固定注意力，对照其他算子，PRESET 同上
+  make bench-history              # 测已有 KV 时的单行注意力
+  make bench-quant                # 对照激活量化的线程分工
+  make bench-norm                 # 对照归一化，使用额外浮点加法通路时运行 make bench-norm-add
+
+需要导出的 v1 模型，默认 RUN=build/run CASE=prompt0
+  make check-sm                   # sim 校验 RUN 下的 prompt0、prompt1、prompt2
+  make check-sm-rtl CASE=prompt0  # RTL 校验一个完整请求（C 级）
+  make check-rtl CASE=prompt0     # 仅将投影交给 RTL（B 级）
+  make check-qkv                  # sim 和 RTL 回放 RUN/CASE 的首层预填充与解码投影
+  make test-prompt                # 检查提示词、文件和标准输入
+  make test-sdl                   # 使用 SDL2 无窗口驱动检查显示
+  make bench-pipeline TOKENS=2    # 对比 batch 与 pipeline，默认 16 个新 token
+  make bench-decode               # 单个输入 ID，对照 GEMV 分段，默认 2 个新 token
+  make bench-warp                 # 对照共享内存与寄存器归约，RTL 版本用 make bench-warp-rtl
+  make compare-stories            # 比较基础与扩训模型的续写，需对应数据
+  make check-continuity           # 比较角色和目标物的连贯性，需对应数据
+
+推理调度  SCHEDULE=pipeline（默认）|batch|immediate，OPS=columns，NORM=strict
+RTL 配置  DIV_SLOTS=2 或 4，EXTRA_FADD=1 开启额外浮点加法通路
+性能校验  bench-pipeline 和 bench-decode 可加 VERIFY=1，比较报告写入打印目录的 summary.json
+endef
+
+.PHONY: help help-bench setup setup-infer fetch prepare train export check-qkv check-rtl check-rtl-debug
 help:
-	@echo 'Run make sdl for the native display. Use FULLSCREEN=1 for a monitor.'
-	@echo 'SCHEDULE=pipeline (v1 columns), batch (layer groups) or immediate (per operator).'
-	@echo 'Use bench-pipeline TOKENS=2 for an RTL comparison on the selected v1 fixture.'
-	@echo 'Use bench-decode for a one-ID RTL comparison with and without split GEMVs.'
-	@echo 'Use setup-infer for dependencies, infer for greedy text, story for sampling, sim or rtl to build.'
-	@echo 'Stream text without build or device logs with make -s story BACKEND=rtl STREAM=1 TOKENS=8'
-	@echo 'Use test-sm or check-sm-rtl-debug without trained weights. See README.md.'
+	@$(info $(AI_HELP)):
+
+help-bench:
+	@$(info $(AI_BENCH_HELP)):
 
 $(PY):
 	$(PYTHON) -m venv $(VENV)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SimpleGPU 汇编器 (ISA.md v0.2)。
+"""SimpleGPU 汇编器 (docs/ISA.md)。
 
     python3 assembly.py in.S                            # hex 到 stdout
     python3 assembly.py in.S -o out.hex
@@ -137,7 +137,7 @@ def parse_reg(s: str) -> int:
     if not m:
         raise AsmError(f"非法寄存器: {s}")
     n = int(m.group(1))
-    if n > 31:
+    if n >= HW['NUM_GPR']:
         raise AsmError(f"寄存器越界: {s}")
     return n
 
@@ -173,6 +173,27 @@ class Instruction:
     auto_ipdom: bool = False
 
 
+def expand_li(line: int, rd: str, value: int) -> List[Instruction]:
+    """装一个 32 位字。只写目标寄存器，在解析标签地址前完成展开。"""
+    if not -(1 << 31) <= value < (1 << 32):
+        raise AsmError(f"li 常量超出 32 位: {value}")
+    value &= 0xffffffff
+    signed = sext(value, 32)
+    if -256 <= signed <= 255:
+        return [Instruction(line, 'addi', [rd, 'r0', str(signed)])]
+    if not value & 0xfff:
+        return [Instruction(line, 'lui', [rd, str(sext(value >> 12, 20))])]
+
+    # 任意位型从最高非零字节开始拼。0..255 恰好都能放进有符号 imm9。
+    parts = value.to_bytes(4, 'big').lstrip(b'\0')
+    code = [Instruction(line, 'addi', [rd, 'r0', str(parts[0])])]
+    for byte in parts[1:]:
+        code.append(Instruction(line, 'slli', [rd, rd, '8']))
+        if byte:
+            code.append(Instruction(line, 'ori', [rd, rd, str(byte)]))
+    return code
+
+
 class Assembler:
     def __init__(self) -> None:
         self.instrs: List[Instruction] = []
@@ -194,7 +215,7 @@ class Assembler:
                 if not m:
                     break
                 name, line = m.group(1), m.group(2).strip()
-                if name in self.label_index:
+                if name in self.label_index or name in pending:
                     self.err(line_no, f"标签重复定义: {name}")
                 else:
                     pending.append(name)
@@ -248,6 +269,11 @@ class Assembler:
         mn = parts[0]
         ops = [o.strip() for o in parts[1].split(',')] if len(parts) > 1 else []
 
+        if mn in ('li', 'j') and pred != '@p0':
+            raise AsmError(f"{mn} 必须无谓词执行")
+        if mn == 'li':
+            self.check_arity(ops, 2, mn)
+            return expand_li(line_no, ops[0], parse_imm(ops[1]))
         if mn in ('mov', 'not', 'neg'):
             self.check_arity(ops, 2, mn)
             if mn == 'mov':
@@ -256,6 +282,7 @@ class Assembler:
                 return [Instruction(line_no, 'xori', [ops[0], ops[1], '-1'], pred)]
             return [Instruction(line_no, 'sub', [ops[0], 'r0', ops[1]], pred)]
         if mn == 'nop':
+            self.check_arity(ops, 0, mn)
             return [Instruction(line_no, 'addi', ['r0', 'r0', '0'], pred)]
         if mn == 'j':
             self.check_arity(ops, 1, mn)
@@ -363,6 +390,7 @@ class Assembler:
             self.check_arity(ops, 0, mn)
             return enc_i(pred, 0, 0, F3_BAR if mn == 'bar.sync' else F3_BAR_SM, 0, OP_CTRL)
         if mn == 'exit':
+            self.check_arity(ops, 0, mn)
             return enc_i(pred, 0, 0, F3_EXIT, 0, OP_CTRL)
         if mn in ('tmov', 'wmov'):
             self.check_arity(ops, 2, mn)
@@ -442,7 +470,7 @@ def disasm_body(code: int, pc: int) -> str:
     if op == OP_R:
         f4 = ((code >> 29) & 7) << 1 | ((code >> 25) & 1)
         mn = {F3_INT: INT_REV, F3_FP: FP_REV, F3_WARP: WARP_REV}.get(f3, {}).get(f4)
-        if mn == 'fsqrt':
+        if mn in FP_UNARY:
             body = f"{mn} r{rd}, r{rs1}"
         else:
             body = f"{mn} r{rd}, r{rs1}, r{rs2}" if mn else f"illegal R f3={f3} f4={f4}"
@@ -470,7 +498,7 @@ def disasm_body(code: int, pc: int) -> str:
         body = f"{'st.g' if f3 == 0 else 'st.s' if f3 == 1 else 'illegal'} r{rs2}, {imm}(r{rs1})"
     elif op == OP_LUI:
         imm = sext((code >> 12) & 0xFFFFF, 20)
-        body = f"lui r{rd}, 0x{imm & 0xFFFFF:x}          ; → 0x{(imm << 12) & 0xFFFFFFFF:08x}"
+        body = f"lui r{rd}, {imm:#x}          ; → 0x{(imm << 12) & 0xFFFFFFFF:08x}"
     elif op == OP_IPDOM:
         body = f"ipdom 0x{branch_target(code, pc) & 0xFFFFFFFF:04x}"
     elif op == OP_BR:
@@ -535,7 +563,7 @@ class _ArgParser(argparse.ArgumentParser):
 
 
 def main() -> None:
-    ap = _ArgParser(description='SimpleGPU Assembler (ISA.md v0.2)')
+    ap = _ArgParser(description='SimpleGPU Assembler (docs/ISA.md)')
     ap.add_argument('input', nargs='?')
     ap.add_argument('-o', '--output')
     ap.add_argument('--format', choices=['hex', 'bin', 'coe', 'image'], default='hex')

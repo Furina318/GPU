@@ -100,6 +100,8 @@ include $(ROOT)/sw/gpu_config.mk
 
 # No prerequisite on run_sim. Keep help usable before installing Verilator.
 HELP_MAKE := $(if $(HELP_FROM_ROOT),make -C sim/run-sim,make)
+AI_DIR := $(if $(HELP_FROM_ROOT),sw/ai,../../sw/ai)
+AI_MAKE := make -C $(AI_DIR)
 define RTL_HELP
 miniGPU RTL 全系统仿真 · Verilator
 用法  $(HELP_MAKE) <目标> [变量=值] [ARGS="运行选项"]
@@ -111,14 +113,22 @@ miniGPU RTL 全系统仿真 · Verilator
   $(HELP_MAKE) run ARGS="--scene gfx2d --frames 3 --perf-log build/gfx.log"
   $(HELP_MAKE) run ARGS="--manifest ../../sw/tests/hybrid_frame/hybrid_frame.kmeta"
   $(HELP_MAKE) run ARGS="--image matmul --fst build/wave.fst"
-  $(if $(HELP_FROM_ROOT),make -C sw/ai,make -C ../../sw/ai) sdl BACKEND=rtl TOKENS=2 SCHEDULE=pipeline
-  $(if $(HELP_FROM_ROOT),make -C sw/ai,make -C ../../sw/ai) bench-decode   对照单行 GEMV 与后处理流水
-  SCHEDULE=pipeline|batch|immediate    流水融合、按层批量或逐算子计时
+
+TinyGPT（Tiny-AI）推理
+  $(AI_MAKE) check-sm-rtl-debug   # 固定权重，4 个输入 ID → 2 个新 ID，无需训练
+  $(AI_MAKE) help                 # 查看模型文件和准备步骤
+  $(AI_MAKE) help-bench           # 查看各项校验和性能测试
+  已有导出模型后，选一条运行。输入英文提示词，按 Enter 提交
+  $(AI_MAKE) infer BACKEND=rtl TOKENS=1             # 贪心续写
+  $(AI_MAKE) story BACKEND=rtl STREAM=1 TOKENS=8    # 采样并逐步显示
+  $(AI_MAKE) sdl BACKEND=rtl TOKENS=2               # 打开 SDL2 窗口
+  默认 BACKEND=sim。MODEL 路径相对于 sw/ai，终端结果在 $(AI_DIR)/build/inference/
 
 目标
   all                       编译 run_sim，默认目标
   images                    汇编内核镜像
   run                       构建并运行，命令行选项写入 ARGS
+  run-sg / check-sg          运行 SG 内核（KERNEL=abs 等）或校验五个 SG 内核
   clear gouraud abs matmul  运行指定内核，可设置 WARPS
   anim / demo-headless      无窗口动画，默认分别为 4 帧和 60 帧
   demo / scene2d            SDL2 动画或 2D 精灵场景，默认分别为持续播放和 30 帧
@@ -138,7 +148,9 @@ miniGPU RTL 全系统仿真 · Verilator
 
 运行选项，传给 ARGS，文件路径相对于 sim/run-sim
   --image FILE|NAME  --kernel NAME  --warps N  --param 字节偏移=值
-  --scene gfx2d  --manifest FILE  --tinygpt-sm DIR  --tinygpt DIR
+  --scene gfx2d  --manifest FILE
+  --tinygpt-sm DIR  完整前向，传入 infer.py 准备的请求目录
+  --tinygpt DIR     仅投影交给 RTL，目录需有 request.txt 和 weights.f32
   --frames N  --fps N  --view  --scale N  --vsync  --box N
   --fb WxH  --w W  --h H  --fb-base ADDR  --fb-out FILE  --ppm-dir DIR
   --ascii  --ascii-cols N  --ascii-rows N  --dump 地址,字数[,文件]
@@ -173,6 +185,18 @@ images:
 # 镜像名只写内核名即可(测试台自己去 sim/simulator/build 找 <名>.bin)。
 run: $(BIN) images
 	$(RUN) $(ARGS)
+
+.PHONY: sg run-sg check-sg
+KERNEL ?= clear
+SG_BUILD := $(ROOT)/sim/simulator/build
+sg:
+	$(MAKE) -C $(ROOT)/sim/simulator BUILD=$(SG_BUILD) sg
+
+run-sg: $(BIN) sg
+	$(RUN) --image $(SG_BUILD)/sg/$(KERNEL).bin $(ARGS)
+
+check-sg: $(BIN) sg
+	SG_BUILD=$(SG_BUILD) SG_RTL=$(RUN) python3 $(ROOT)/sw/tests/test_sg.py
 
 # 便捷别名
 clear gouraud matmul abs anim demo demo-headless: images

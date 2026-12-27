@@ -1,0 +1,12 @@
+# 顶点依次存 x、y、r、g、b、a。变换坐标，原样复制颜色。
+kernel gouraud(src: float[], dst: float[], n: int,
+               m00: float, m01: float, m10: float, m11: float,
+               tx: float, ty: float, stride_bytes: int):
+    for i in parallel(n):
+        start = i * (stride_bytes / 4)
+        x = src[start]
+        y = src[start + 1]
+        dst[start] = fma(x, m00, y * m01) + tx
+        dst[start + 1] = fma(y, m11, x * m10) + ty
+        for channel in range(2, 6):
+            dst[start + channel] = src[start + channel]

@@ -614,7 +614,7 @@ def main():
     # ② abs.sg: 与手写 abs.S 逐字比对(输入含 -0.0 / +0.0 / NaN, 都是容易写错的边界)
     sg_abs = os.path.join(OUT, "sg_abs.bin")
     rc, out = sg_run([os.path.join(SG_DIR, "abs.sg"), "--image", sg_abs, "-q"])
-    check("sg: abs.sg 编译 + 汇编通过(float 比较 + 谓词化取负)", rc == 0 and os.path.exists(sg_abs),
+    check("sg: abs.sg 编译 + 汇编通过(float 比较 + 条件写回)", rc == 0 and os.path.exists(sg_abs),
           out[-300:])
     if rc == 0:
         hw_abs = os.path.join(OUT, "sg_abs_hw.bin")
@@ -636,7 +636,7 @@ def main():
                 open(d_hw).read() == open(d_sg).read())
         check("sg: abs.sg 的产物与手写 abs.S 的 32 个字逐位一致(-0.0 不算负、NaN 不被取负)", same)
 
-    # ②b §6.4 的谓词化范围: `when` 体内的**载入**也要屏蔽(否则屏蔽 lane 会发出越界/未对齐请求)
+    # ②b 旧式 when 的谓词化范围: `when` 体内的**载入**也要屏蔽(否则屏蔽 lane 会发出越界/未对齐请求)
     when_src = ("const -: 0x02000000\nkernel k\n    var N, idx, addr\n    var x : float\n"
                 "    param base : int @const[0]\n    param N    : int @const[4]\n"
                 "    idx  = tid() + wid() * 8\n    addr = base + idx * 4\n"
@@ -649,10 +649,10 @@ def main():
     check("sg: when 体内的载入被谓词化(@p1 ld.g), 屏蔽 lane 不发访存请求",
           rc == 0 and "@p1 ld.g" in text, text[-200:])
 
-    # ③ relu_swap.sg: 共享内存 + 两次 bar() + while 循环 + 谓词化跨 lane 读
+    # ③ relu_swap.sg: 共享内存 + 两次 barrier() + range 循环 + 跨 warp 读
     sg_relu = os.path.join(OUT, "sg_relu_swap.bin")
     rc, out = sg_run([os.path.join(SG_DIR, "relu_swap.sg"), "--image", sg_relu, "-q"])
-    check("sg: relu_swap.sg 编译通过(shared/bar/while/谓词化跨 lane 访存)", rc == 0 and os.path.exists(sg_relu),
+    check("sg: relu_swap.sg 编译通过(shared/barrier/range/跨 warp 访存)", rc == 0 and os.path.exists(sg_relu),
           out[-300:])
     if rc == 0:
         N = 64
@@ -669,14 +669,14 @@ def main():
         got = [l.split()[1].replace("0x", "") for l in open(d)] if os.path.exists(d) else []
         exp = ["%08x" % struct.unpack("<I", struct.pack("<f", abs(vals[(i // 32) * 32 + 31 - (i % 32)])))[0]
                for i in range(N)]
-        check("sg: relu_swap 的 64 个字与参考(out[off+i]=|in[off+31-i]|)逐位一致(证明 bar() 真的同步了跨 warp 数据)",
+        check("sg: relu_swap 的 64 个字与参考(out[off+i]=|in[off+31-i]|)逐位一致(验证 barrier() 同步跨 warp 数据)",
               got == exp, "不符 %d 个" % sum(1 for a2, b2 in zip(got, exp) if a2 != b2))
 
-    # ③b mask_low.sg: 位运算 / 移位 / 短路条件(语言 v0.3 新增的能力)
+    # ③b mask_low.sg: 位运算 / 移位 / 短路条件
     sg_mask = os.path.join(OUT, "sg_mask_low.bin")
     sg_maskS = os.path.join(OUT, "sg_mask_low.S")
     rc, out = sg_run([os.path.join(SG_DIR, "mask_low.sg"), "--image", sg_mask, "-o", sg_maskS, "-q"])
-    check("sg: mask_low.sg 编译通过(& | >>> + || 短路 + if/else)",
+    check("sg: mask_low.sg 编译通过(& | >>> + and 短路 + if/else)",
           rc == 0 and os.path.exists(sg_mask), out[-300:])
     if rc == 0:
         text = open(sg_maskS).read()
@@ -700,7 +700,7 @@ def main():
         check("sg: mask_low 的 64 个字与参考逐位一致(含 >>> 的逻辑右移语义)",
               got == exp, "不符 %d 个" % sum(1 for a2, b2 in zip(got, exp) if a2 != b2))
 
-    # ③ 错误码: grammer.md §9 的 14 条都要能真的报出来(每条一个最小反例)
+    # 旧式语法的诊断。镜像容量和新语法的反例见 sw/tests/test_sg.py。
     NEG = [
         ("E001", "寄存器溢出", "const -: 0x02000000\nkernel k\n" +
          "\n".join("    var v%d" % i for i in range(1, 33)) + "\nend\n"),
@@ -720,7 +720,7 @@ def main():
          "    param N : int @const[2]\n    exit\nend\n"),
         ("E011", "共享内存溢出", "kernel k\n    __shared__ t : int[5000] shared\n    var a\n"
          "    a = t[0]\n    bar()\n    exit\nend\n"),
-        ("E012", "FP 除法/开方", "kernel k\n    var a, b, c : float\n    c = a / b\n    exit\nend\n"),
+        ("E012", "浮点取余", "kernel k\n    var a, b, c : float\n    c = a % b\n    exit\nend\n"),
         ("E013", "共享内存跨 warp 未同步", "kernel k\n    __shared__ t : int[8] shared\n    var a\n"
          "    a = t[0]\n    exit\nend\n"),
         ("E014", "插入指令非法", "kernel k\n    var a\n    ass foo r1, r2\n    exit\nend\n"),
@@ -732,19 +732,19 @@ def main():
         rc, out = sg_run([path, "--image", os.path.join(OUT, "sg_neg_%s.bin" % code), "-q"])
         if rc == 0 or code not in out:
             bad.append("%s(%s)" % (code, why))
-    check("sg: grammer.md 错误码表里 %d 个可触发码都有反例" % len(NEG), not bad,
+    check("sg: 旧式语法 %d 个错误码的反例" % len(NEG), not bad,
           "未触发/未报对: " + ", ".join(bad))
 
-    # ④ 代码生成质量护栏: 这三条优化一旦丢失, 指令数会明显回升
+    # ④ 保持原有固定色填充的预算。新版 clear 还要计算逐帧颜色，单独验证。
     counts = {}
-    for name in ("clear", "abs", "relu_swap"):
-        _, o = sg_run([os.path.join(SG_DIR, name + ".sg"), "--stats", "-q",
-                       "--image", os.path.join(OUT, "sg_c_%s.bin" % name)])
+    for name in ("fill", "abs", "relu_swap"):
+        path = os.path.join(SG_DIR, name + ".sg")
+        rc, o = sg_run([path, "--stats", "-q", "--image", os.path.join(OUT, "sg_c_%s.bin" % name)])
         m = re.search(r"汇编后共 (\d+) 条指令", o)
-        counts[name] = int(m.group(1)) if m else -1
-    check("sg: 代码生成不退化(clear %d≤34 / abs %d≤22 / relu_swap %d≤52)"
-          % (counts["clear"], counts["abs"], counts["relu_swap"]),
-          counts["clear"] <= 34 and counts["abs"] <= 22 and counts["relu_swap"] <= 52, str(counts))
+        counts[name] = int(m.group(1)) if rc == 0 and m else -1
+    check("sg: 代码生成不退化(fill %d≤34 / abs %d≤22 / relu_swap %d≤52)"
+          % (counts["fill"], counts["abs"], counts["relu_swap"]),
+          0 < counts["fill"] <= 34 and 0 < counts["abs"] <= 22 and 0 < counts["relu_swap"] <= 52, str(counts))
 
     # E002 保留但不可达(与 ISA §2.6 的 SIMT_OVF 同一类): 复合/嵌套条件已改走分支,
     # 只有一个 when 会长期占住谓词 ⇒ 三层嵌套 when 现在能正常编译

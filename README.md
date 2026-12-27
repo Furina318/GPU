@@ -2,27 +2,31 @@
 
 一个自顶向下、文档驱动的简单级 GPU:从指令集、命令处理器、着色器核,一路到 2D 引擎、3D 引擎、矩阵引擎与共享 AXI4 内存子系统;带两套可运行的参考模型(RTL 仿真 + C++ 全系统模拟器)、一套自定义着色语言的编译器,以及覆盖"正例 + 错误路径"的回归测试。
 
-**从这里开始读**:想写内核 → [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D/3D 图形 → [图形引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
+**从这里开始读**:想写内核 → [SG 入门](sw/sg/README.md) 和 [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D/3D 图形 → [图形引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
+
+## TinyGPT 推理
+
+从仓库根目录运行 `make -C sw/ai help` 可查看默认模型目录及缺少的文件。首次使用建议先做固定权重校验。准备自己的提示词时，请先按 [TinyGPT 快速开始](sw/ai/README.md#快速开始) 配置导出模型和分词器。
+
+```bash
+# 无需训练，使用固定测试权重
+make -C sw/ai test-sm              # 指令模拟器
+make -C sw/ai check-sm-rtl-debug   # 完整 RTL 前向
+
+# 已有模型后，选一条运行，输入英文并按 Enter
+make -C sw/ai infer                          # 终端贪心续写
+make -s -C sw/ai story STREAM=1 TOKENS=8     # 采样并逐步显示
+make -C sw/ai infer BACKEND=rtl TOKENS=1     # 在 RTL 上试一个新 token
+make -C sw/ai sdl                            # SDL2 窗口
+```
+
+默认用指令模拟器。Make 命令加 `BACKEND=rtl`，直接调用 `infer.py` 加 `--backend rtl`。首次输出需等待预填充完成。参见 [RTL 启动与日志](sim/run-sim/README.md#tinygpt-推理)、[提示词和文件输入](sw/ai/README.md#输入提示词)、[流式输出](sw/ai/README.md#rtl-安静流式输出) 和 [SDL 显示](sw/ai/README.md#sdl-显示)。
+
+### 实现与性能
 
 [TinyGPT 计划](PLAN.md)的完整前向已接通。输入 ID 后，[SM](sw/ai/sm/README.md) 计算嵌入、归一化、量化、注意力与 GELU，维护显存中的 KV。[矩阵引擎](hw/rtl/tensor/README.md)复用 64 个乘法器执行 GEMM 和单行 GEMV。注意力预填充按头和行分到两个 SM，解码从第 17 个位置开始分段。多行 LayerNorm 和激活量化按行并行，v1 单行独立量化按列分给 4 或 8 个 warp，LayerNorm 可选[同一 SM 内四个 warp 协作](sw/ai/README.md#单行-layernorm)，FFN 按行或按列分组。主机加载模型、分词、提交命令并从 logits 采样。3 组训练权重请求已通过 [C 级全系统 RTL 验收](sw/ai/PERF.md#110-流式输出和访存优化)，共 48 个新 token 与量化参考一致。[预填充宽读、GELU 融合和混合显示](sw/ai/PERF.md#115-宽读融合与混合显示)使用现有两个 SM 和每 SM 两个除法槽。
 
 默认流水调度支持[单行 GEMV 与后处理重叠、四个 warp 协作归一化](sw/ai/PERF.md#118-单行-gemv-与四个-warp-协作)。prompt0 的 16+16 严格推理相对上一版流水调度平均每步解码周期减少 9.43%。用 `make -C sw/ai bench-decode` 单独测量 GEMV 分段收益。
-
-```bash
-# 无需训练，使用固定测试权重
-make -C sw/ai test-sm
-make -C sw/ai check-sm-rtl-debug
-
-# 已完成 TinyStories 导出后，打开 SDL 窗口或输入英文前缀
-make -C sw/ai sdl
-python3 sw/ai/infer.py --prompt 'Once upon a time, a little rabbit' --tokens 16 --verify
-```
-
-[SDL 推理演示](sw/ai/README.md#sdl-显示)在同一帧显示输入和续写，计数与耗时保留在终端。Enter 提交，Ctrl+U 清空，F11 全屏，Esc 取消或退出。`make -C sw/ai gui` 同样启动 SDL。
-
-只显示续写文本可用 `make -s -C sw/ai story RUN=build/run128 BACKEND=rtl STREAM=1 TOKENS=8`。也可以在 `infer.py` 后加 `--backend rtl --stream`。首个新 token 要等待预填充完成。用法见[流式输出](sw/ai/README.md#rtl-安静流式输出)。
-
-交互使用 `make -C sw/ai infer`，尝试温度采样和限制重复用 `make -C sw/ai story`。扩训后用 `make -C sw/ai story RUN=build/run128`。默认使用指令模拟器。加 `--backend rtl` 运行耗时更长的逐周期仿真。交互输入、文本文件和模型准备见[推理与训练说明](sw/ai/README.md)。
 
 ## 1. 系统一览
 
@@ -77,7 +81,9 @@ make test                 # 文档一致性 + ISA 参考检查 + 栈模型 + 正
 make check-cli            # 逐个选项跑真实二进制(CLI 矩阵)
 
 # 3) 自定义着色语言
-make sg                   # sw/sg/*.sg → build/sg/*.bin
+make run-sg KERNEL=abs    # 编译并运行 SG 示例，用内置参考结果校验
+make sg                   # sw/sg/*.sg → build/sg/ 下的 .S 和 .bin
+make check-sg             # 编译器、汇编器和 SG 内核回归
 
 # 4) RTL 单元/子系统测试(cocotb + Verilator)
 cd ../../tb && make setup       # 一次性:安装固定版本 Verilator 到 tb/.tools
@@ -94,6 +100,7 @@ make -C sim/run-sim run ARGS="--image clear --warps 8"      # 唯一入口: 参�
 make -C sim/run-sim run ARGS="--image anim --view"          # SDL 窗口逐帧显示
 make -C sim/run-sim run ARGS="--image matmul --fst wave.fst" # 存 FST 波形
 make -C sim/run-sim check     # 5 个内核、2D 场景和 2 个清单
+make -C sim/run-sim check-sg  # 同一套主机参数和校验器，运行 SG 版本的 5 个内核
 make -C sim/run-sim bench     # 21 组性能测试，含 anim 与 GEMM 串行、并行对照
 make -C sim/run-sim check-cli # RTL 侧的 CLI 选项矩阵(与模拟器同一份用例)
 make -C sim/run-sim run ARGS="--manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta"  # 同一份清单跑在 RTL 上
@@ -137,7 +144,7 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 | 写 shader 内核 | [`docs/ISA.md`](docs/ISA.md)(§2 执行模型、§4 指令格式、§5 指令参考、§7 内核示例、附录 A 汇编语法) |
 | 写 host 驱动 / 管理 CP | [`docs/CMDS.md`](docs/CMDS.md)(§2 队列、§3 命令表、§6 命令格式、§7 MMIO、§8 错误码、§10 同步) |
 | 用 2D/3D 引擎画图 | [`docs/GFX.md`](docs/GFX.md)(§2 格式、§3 寄存器、§4 命令编码、§5 光栅化、§6 混合、§10 3D 引擎) |
-| 用 sg 语言写内核 | [`sw/grammer.md`](sw/grammer.md) |
+| 用 SG 写内核 | [入门与示例](sw/sg/README.md) · [语言手册与迁移说明](sw/grammer.md) |
 | 复现性能数据 | [RTL 测试台](sim/run-sim/README.md)、[性能分析](sim/run-sim/PERF.md) |
 | 修改共享参数或模拟器默认值 | [配置指南](docs/CONFIG.md) |
 | 开发矩阵引擎与模型推理 | [TinyGPT 推理设计与使用](docs/TINYGPT.md) |

@@ -1,56 +1,59 @@
-# sw/sg —— 自定义语言(.sg)的编译器与示例
+# 用 SG 写第一个 GPU 内核
 
-| 文件 | 说明 |
-|---|---|
-| [语言手册](../grammer.md) | **语言规格**(词法/类型/声明/表达式/语句/内置函数/限制/错误码) |
-| [compiler.py](../compiler.py) | 编译器: `.sg` → ISA 汇编(`.S`)→ 内核镜像(`.bin`,经 `assembly.py`) |
-| `clear.sg` | 固定颜色填充。回归比较手写 clear.S 的第 0 帧，未实现逐帧变色 |
-| `abs.sg` | 示例: 逐 lane 条件 + FP32 比较与取负(等价于 `sw/kernels/abs.S`) |
-| `relu_swap.sg` | 示例: 共享内存 + 两次 `bar()` + `while` + 谓词化跨 lane 访存 |
-| `mask_low.sg` | 示例: 位运算/移位(`&` `\|` `>>>`)+ `if/else` + `\|\|` 短路条件 |
-
-## 用法
+在仓库根目录运行下面的命令。模拟器会编译 [abs.sg](abs.sg)，准备输入、执行内核并逐字校验结果。
 
 ```bash
-cd sw
-mkdir -p build
-python3 compiler.py sg/clear.sg -o build/clear.S          # 看生成的汇编
-python3 compiler.py sg/clear.sg --image build/clear.bin   # 直接出内核镜像
-python3 compiler.py sg/clear.sg --disasm                  # 编译后反汇编(人工核对)
-python3 compiler.py sg/*.sg --asm-dir build --image-dir build   # 批量
-python3 compiler.py sg/clear.sg --stats                   # 编译报告: 布局 + ISA 指令直方图
-
-cd ../sim/simulator
-make sg                    # 把 ../../sw/sg/*.sg 编译成 build/sg/*.bin
+make -C sim/simulator run-sg KERNEL=abs
 ```
 
-生成器只做**模板展开 + 寄存器分配 + 标签解析**(`grammer.md` §1),不做复杂优化:每个语言构造对应
-一段固定模板,生成的汇编里每条指令都带注释。少数"模板级"的省事规则(`grammer.md` §5)是:
+```sg
+kernel abs(data: float[], n: int):
+    for i in parallel(n):
+        x = data[i]
+        if x < 0.0:
+            data[i] = -x
+```
 
-| 规则 | 效果(汇编后条数) |
+`data` 指向一组浮点数，`n` 是元素数。每个线程取一个下标，只有下标小于 `n` 的线程才读数组。默认启动 4 个 warp，每个 warp 有 8 个线程，因此这一轮最多处理 32 个元素。负零和 NaN 都不满足 `x < 0.0`，原始位型保持不变。
+
+## 数据比线程多时
+
+[fill.sg](fill.sg) 用同一批线程分多轮填色。主机把本次启动的线程总数传给 `stride`。比如启动 64 个线程，线程 0 写入下标 0、64、128，依此类推。最后一轮自动跳过超出范围的下标。
+
+```sg
+kernel fill(n: int, color: int, stride: int):
+    for i in parallel(n, stride):
+        framebuffer[i] = color
+```
+
+`fill` 复用 `clear` 的前三个参数。下面用它的第 0 帧验证 333 个像素，用 `--param 4=...` 改变颜色。
+
+```bash
+make -C sim/simulator run-sg KERNEL=fill ARGS="--kernel clear --fb 37x9 --warps 8 --param 4=0xff3366cc"
+```
+
+## 接着读什么
+
+| 示例 | 可以学到什么 |
 |---|---|
-| 常量折叠 + **立即形式**(`andi/ori/slli/srai/srli`) | 基线 `1dcd87b` 的 clear、abs、relu_swap 分别为 33、22、52 条 |
-| **就地写目标寄存器**(不多做一次位型拷贝) | 同上;谓词化时**不**就地写(算术没有谓词字段,否则条件不成立也会改掉变量) |
-| **常驻常量**(出现最多的 2 个) | 循环体里不再每轮重新装载 `4` 这类常量 |
+| [clear.sg](clear.sg) | 读取帧号和速度，分别计算 RGB 三个通道 |
+| [anim.sg](anim.sg) | 从像素编号得到坐标，画条纹和移动的菱形 |
+| [gouraud.sg](gouraud.sg) | 传入多个缓冲区，用 `fma` 变换顶点坐标 |
+| [matmul.sg](matmul.sg) | 将输出行分给线程，用 `range` 遍历列和内积 |
+| [mask_low.sg](mask_low.sg) | 先检查下标再读数组，区分算术和逻辑右移 |
+| [relu_swap.sg](relu_swap.sg) | 通过共享数组和两次屏障反转一块数据并取绝对值，需启动一个完整 SM |
+| [rms_norm.sg](rms_norm.sg) | 用 `warp_sum`、浮点除法和开方做一行的均方根归一化 |
 
-能力速览:位运算与移位、`&&`/`||` 短路条件、`if/else`、`while`、共享/全局数组、`bar()`、`ass` 插指令、
-`f2i`/`i2f`。四个示例分别覆盖:填充(clear)、逐 lane 条件 + FP32 比较与取负(abs)、
-共享内存 + 屏障 + 跨 lane 交换(relu_swap)、位运算 + 短路条件(mask_low)。
+`abs`、`clear`、`anim`、`gouraud` 和 `matmul` 使用现有的[主机参数表](../kernels/kernel_specs.h)和[校验器](../verify/cases_builtin.h)。其余示例需要指定参数和输入，可参考[测试](../tests/test_sg.py)和[语言手册](../grammer.md)。`rms_norm` 是教学示例，TinyGPT 继续使用[手写的 SM 内核](../ai/sm/README.md)。
 
-## 实现注记
+## 看编译结果
 
-示例在源文件中显式定义 `const -: 0x02000000` 等地址，调整 [硬件地址](../../docs/CONFIG.md) 后需同步修改。用 `make -C sim/simulator test` 检查编译结果、13 个可触发错误码及保留的 `E002`。
+```bash
+make -C sim/simulator sg             # 仅编译，生成 build/sg/ 下的 .S 和 .bin
+python3 sw/compiler.py sw/sg/abs.sg --stats
+make -C sim/simulator check-sg       # 编译器、汇编器、五个内置内核与边界用例
+make -C sim/run-sim check-sg         # 在 RTL 上验证五个内置内核，需 Verilator
+make -C sim/run-sim run-sg KERNEL=anim ARGS="--frames 3 --fb 32x32"
+```
 
-- `E005`/`E006` 依赖一个**均匀性分析**:`tid()`/`wid()` 是"每 lane / 每 warp 不同"的,
-  参数、常量与由它们算出的量是所有 lane 一致的。`while` 的条件必须均匀(循环次数标量),
-  `bar()` 不能出现在不均匀条件的 `if`/`when`/`while` 体内 —— 但**均匀条件的块里可以**,
-  可参考 `relu_swap.sg` 里"循环里带 `bar.sync`"成立的原因。
-- `E013`:声明为 `shared`(跨 warp 可见)的共享数组必须有 `bar()` 保护,否则编译期报错。
-- `E010`:常量区偏移/常量地址的对齐在编译期检查;共享/全局数组元素是 4B 所以天然对齐。
-
-## 其它限制(与 §8 一致)
-
-- 一个 `.sg` 文件只能有一个 `kernel`(无函数调用);语法按行组织,一条语句一行。
-- 条件由比较式或它们的 `&&`、`||` 短路组合构成。单比较可谓词化，复合 `when` 会退化为分支。见 [mask_low.sg](mask_low.sg)。
-- 变量放寄存器:31 个可用(`r0` 恒零);表达式临时寄存器用尽报 `E001`。
-- sg 的浮点 `/`、`%` 报 `E012`，`ceildiv` 是整数运算。汇编层有 `fdiv` 和 `fsqrt`。
+先对照 `sim/simulator/build/sg/abs.S` 里的源代码行，再用 `--disasm` 查看展开后的机器指令。手写内核的镜像仍放在 `sim/simulator/build/` 下。

@@ -1,1569 +1,795 @@
 #!/usr/bin/env python3
-"""
-SimpleGPU 自定义语言(sg)编译器
-=============================================
-把 grammer.md 定义的结构化 SIMT 汇编编译成 ISA.md 的指令序列, 再交给 assembly.py 汇编成内核镜像。
-
-设计原则(照 grammer.md §1): **只做模板展开、寄存器分配和标签解析, 不做复杂优化** ——
-每个语言构造对应一段固定的指令模板, 生成的汇编能一眼对应回源码。
-
-用法:
-    python3 compiler.py sg/clear.sg -o build/clear.sg.S      # 生成汇编
-    python3 compiler.py sg/clear.sg --image build/clear.bin  # 直接出内核镜像
-    python3 compiler.py sg/*.sg --image-dir build/           # 批量
-    python3 compiler.py sg/abs.sg --disasm                   # 编译 + 反汇编(人工核对)
-
-错误码与检查见 grammer.md §9(E001..E014); 模板展开见 §6; 内置函数见 §7。
-"""
+"""SimpleGPU SG → 带源码注释的 .S → SGK1 镜像。语言和示例见 sw/grammer.md。"""
 
 import argparse
-import os
-import re
+import operator
 import struct
 import sys
-from dataclasses import dataclass, field, fields, is_dataclass
-from typing import Dict, List, Optional, Tuple
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
-import assembly  # noqa: E402  复用仓库里的汇编器: 插入指令校验 + 镜像生成
+if __package__:
+    from . import assembly, sg_parser as sg
+else:
+    import assembly
+    import sg_parser as sg
 
-# ── grammer.md §9 错误码 ────────────────────────────────────────────────
-ERRORS = {
-    'E001': '寄存器溢出', 'E002': '谓词溢出', 'E003': '未知指令/函数',
-    'E004': '类型不匹配', 'E005': '循环次数非标量', 'E006': '发散路径里 bar()',
-    'E007': '未定义标签', 'E008': '重复定义标签', 'E009': '未定义符号',
-    'E010': '未对齐地址', 'E011': '共享内存溢出', 'E012': 'FP 除法/开方不支持',
-    'E013': '共享内存跨 warp 未同步', 'E014': '插入指令非法',
-}
-
-SHARED_SIZE = 16 * 1024          # 每 SM 16KB(ISA §3.2)
-NUM_REGS = 32                    # r0..r31, r0 恒零
-NUM_PREDS = 4                    # p0..p3, p0 恒真不可写
+SgError = sg.SgError
+HW = assembly.HW
 WORD = 4
 
-
-class SgError(Exception):
-    """带错误码的编译错误(code=None 表示语法/用法错误, 不在 §9 的表里)。"""
-
-    def __init__(self, code: Optional[str], line: int, msg: str):
-        self.code, self.line, self.msg = code, line, msg
-        super().__init__(f"{code}: {msg}" if code else msg)
-
-    def format(self, path: str) -> str:
-        tag = f"{self.code} {ERRORS[self.code]}" if self.code else "语法错误"
-        return f"{path}:{self.line}: {tag}: {self.msg}"
-
-
-# ────────────────────────────── 词法(§2) ──────────────────────────────
-
-KEYWORDS = {'kernel', 'var', 'param', 'goto', 'when', 'uniform', 'if', 'else', 'end',
-            'while', 'bar', 'exit', 'int', 'float', 'floar', '__shared__', '__global__',
-            'ass', 'per_warp', 'shared'}
-
-SYMBOLS = ['-:', '==', '!=', '<=', '>=', '&&', '||', '>>>', '<<', '>>',
-           '=', '+', '-', '*', '/', '%', '&', '|', '^', '~', '<', '>',
-           '(', ')', '[', ']', ',', ':', '@']
-
-NUM_RE = re.compile(r'0[xX][0-9a-fA-F]+|(?:\d+\.\d*|\.\d+|\d+)[fF]?')
-ID_RE = re.compile(r'[A-Za-z_]\w*')
-
-
-@dataclass
-class Token:
-    kind: str          # NUM | FLOAT | ID | KW | SYM | NEWLINE | EOF
-    text: str
-    line: int
-    value: object = None
-
-
-def tokenize(src: str) -> List[Token]:
-    toks: List[Token] = []
-    lines = src.splitlines()
-    for lineno, raw in enumerate(lines, 1):
-        line = raw.split('#', 1)[0]                     # `#` 到行尾是注释(§2)
-        i = 0
-        while i < len(line):
-            ch = line[i]
-            if ch in ' \t\r':
-                i += 1
-                continue
-            m = NUM_RE.match(line, i)
-            if m:
-                txt = m.group(0)
-                is_float = txt[-1] in 'fF' or '.' in txt
-                if is_float:
-                    val = float(txt.rstrip('fF'))
-                else:
-                    val = int(txt, 0)
-                toks.append(Token('FLOAT' if is_float else 'NUM', txt, lineno, val))
-                i = m.end()
-                continue
-            m = ID_RE.match(line, i)
-            if m:
-                txt = m.group(0)
-                toks.append(Token('KW' if txt in KEYWORDS else 'ID', txt, lineno, txt))
-                i = m.end()
-                continue
-            for sym in SYMBOLS:
-                if line.startswith(sym, i):
-                    toks.append(Token('SYM', sym, lineno, sym))
-                    i += len(sym)
-                    break
-            else:
-                raise SgError(None, lineno, f"无法识别的字符 {ch!r}")
-        toks.append(Token('NEWLINE', '', lineno))
-    toks.append(Token('EOF', '', len(lines) + 1))
-    return toks
-
-
-# ────────────────────────────── 语法树 ──────────────────────────────
-
-@dataclass
-class Expr:
-    line: int
-
-
-@dataclass
-class Num(Expr):
-    value: object
-    is_float: bool
-
-
-@dataclass
-class Sym(Expr):            # @name / @name[off]
-    name: str
-    off: Optional[Expr] = None
-
-
-@dataclass
-class Var(Expr):
-    name: str
-    index: Optional[Expr] = None
-
-
-@dataclass
-class Call(Expr):
-    name: str
-    args: List[Expr]
-
-
-@dataclass
-class Bin(Expr):
-    op: str
-    lhs: Expr
-    rhs: Expr
-
-
-@dataclass
-class Un(Expr):
-    op: str
-    operand: Expr
-
-
-@dataclass
-class Stmt:
-    line: int
-
-
-@dataclass
-class Assign(Stmt):
-    target: Var
-    value: Expr
-
-
-@dataclass
-class CallStmt(Stmt):
-    call: Call
-
-
-@dataclass
-class Goto(Stmt):
-    label: str
-    cond: Optional[Expr] = None
-    uniform: bool = False
-
-
-@dataclass
-class WhenStmt(Stmt):
-    cond: Expr
-    body: Stmt
-
-
-@dataclass
-class If(Stmt):
-    cond: Expr
-    then_body: List[Stmt]
-    else_body: List[Stmt]
-
-
-@dataclass
-class While(Stmt):
-    cond: Expr
-    body: List[Stmt]
-
-
-@dataclass
-class LabelStmt(Stmt):
-    name: str
-
-
-@dataclass
-class AssStmt(Stmt):
-    text: str
-
-
-@dataclass
-class VarDecl(Stmt):
-    names: List[str]
-    vtype: str
-
-
-@dataclass
-class ParamDecl(Stmt):
-    names: List[str]
-    vtype: str
-    base: str
-    offs: List[Expr]
-
-
-@dataclass
-class ArrayDecl(Stmt):
-    name: str
-    vtype: str
-    length: int
-    scope: str          # per_warp | shared
-    space: str          # shared | global
-
-
-@dataclass
-class Kernel:
-    name: str
-    decls: List[Stmt]
-    body: List[Stmt]
-
-
-class Parser:
-    def __init__(self, toks: List[Token]):
-        self.toks = toks
-        self.pos = 0
-
-    # ── 记号流 ──
-    def peek(self, k: int = 0) -> Token:
-        return self.toks[min(self.pos + k, len(self.toks) - 1)]
-
-    def next(self) -> Token:
-        t = self.toks[self.pos]
-        self.pos += 1
-        return t
-
-    def skip_newlines(self) -> None:
-        while self.peek().kind == 'NEWLINE':
-            self.pos += 1
-
-    def at(self, text: str) -> bool:
-        t = self.peek()
-        return t.text == text and t.kind in ('SYM', 'KW', 'ID')
-
-    def expect(self, text: str) -> Token:
-        t = self.peek()
-        if t.text != text or t.kind not in ('SYM', 'KW', 'ID'):
-            raise SgError(None, t.line, f"期望 {text!r}, 实际 {t.text!r}")
-        return self.next()
-
-    def expect_id(self) -> Token:
-        t = self.peek()
-        if t.kind not in ('ID', 'KW'):
-            raise SgError(None, t.line, f"期望标识符, 实际 {t.text!r}")
-        return self.next()
-
-    def at_line_end(self) -> bool:
-        return self.peek().kind in ('NEWLINE', 'EOF')
-
-    def end_statements(self) -> None:
-        if not self.at_line_end():
-            t = self.peek()
-            raise SgError(None, t.line, f"语句之后出现多余记号 {t.text!r}")
-
-    # ── 顶层: 常量定义 + kernel ──
-    def parse(self) -> Tuple[Dict[str, int], Kernel]:
-        consts: Dict[str, int] = {}
-        kernel: Optional[Kernel] = None
-        self.skip_newlines()
-        while self.peek().kind != 'EOF':
-            t = self.peek()
-            if t.kind in ('ID', 'KW') and self.peek(1).text == '-:':
-                name = self.next().text
-                self.next()
-                val = self.next()
-                if val.kind not in ('NUM', 'FLOAT'):
-                    raise SgError(None, val.line, "常量值必须是数字")
-                if name in consts:
-                    raise SgError(None, t.line, f"常量重复定义: {name}")
-                consts[name] = int(val.value)
-                self.end_statements()
-            elif t.text == 'kernel':
-                if kernel is not None:
-                    raise SgError(None, t.line, "一个文件只能有一个 kernel(§8: 无函数调用)")
-                kernel = self.parse_kernel()
-            else:
-                raise SgError(None, t.line, f"顶层只允许 `-:` 常量定义与 kernel, 实际 {t.text!r}")
-            self.skip_newlines()
-        if kernel is None:
-            raise SgError(None, 1, "文件里没有 kernel")
-        return consts, kernel
-
-    def parse_kernel(self) -> Kernel:
-        self.expect('kernel')
-        name = self.expect_id().text
-        decls: List[Stmt] = []
-        body: List[Stmt] = []
-        self.skip_newlines()
-        while True:
-            t = self.peek()
-            if t.kind == 'EOF':
-                raise SgError(None, t.line, "kernel 没有对应的 `end`")
-            if t.text == 'end':
-                self.next()
-                self.end_statements()
-                break
-            st = self.parse_statement()
-            if st is None:
-                continue
-            (decls if isinstance(st, (VarDecl, ParamDecl, ArrayDecl)) else body).append(st)
-            self.skip_newlines()
-        return Kernel(name, decls, body)
-
-    # ── 语句 ──
-    def parse_block(self, stops: Tuple[str, ...] = ('end',)) -> List[Stmt]:
-        out: List[Stmt] = []
-        self.skip_newlines()
-        while True:
-            t = self.peek()
-            if t.kind == 'EOF':
-                raise SgError(None, t.line, "块没有 `end` 收尾")
-            if t.text in stops and t.kind in ('KW', 'ID'):
-                return out
-            st = self.parse_statement()
-            if st is not None:
-                out.append(st)
-            self.skip_newlines()
-
-    def parse_statement(self) -> Optional[Stmt]:
-        t = self.peek()
-        if t.kind == 'NEWLINE':
-            self.next()
-            return None
-        if t.kind in ('ID', 'KW') and self.peek(1).text == ':' and self.peek(1).kind == 'SYM':
-            name = self.next().text
-            self.next()
-            return LabelStmt(t.line, name)
-        if t.text == 'var':
-            return self.parse_var()
-        if t.text == 'param':
-            return self.parse_param()
-        if t.text in ('__shared__', '__global__'):
-            return self.parse_array(t.text)
-        if t.text == 'ass':
-            self.next()
-            parts = []
-            while not self.at_line_end():
-                parts.append(self.next().text)
-            return AssStmt(t.line, ' '.join(parts))
-        if t.text == 'goto':
-            self.next()
-            lbl = self.expect_id()
-            self.end_statements()
-            return Goto(t.line, lbl.text)
-        if t.text == 'when':
-            self.next()
-            cond = self.parse_expr()
-            if self.at(':'):
-                self.next()
-                body = self.parse_statement()
-                if body is None:
-                    raise SgError(None, t.line, "`when ... :` 之后需要有语句")
-                return WhenStmt(t.line, cond, body)
-            self.expect('goto')
-            lbl = self.expect_id()
-            self.end_statements()
-            return Goto(t.line, lbl.text, cond, False)
-        if t.text == 'uniform':
-            self.next()
-            self.expect('when')
-            cond = self.parse_expr()
-            self.expect('goto')
-            lbl = self.expect_id()
-            self.end_statements()
-            return Goto(t.line, lbl.text, cond, True)
-        if t.text == 'if':
-            self.next()
-            cond = self.parse_expr()
-            self.expect(':')
-            then_body = self.parse_block(stops=('end', 'else'))
-            else_body: List[Stmt] = []
-            if self.at('else'):
-                self.next()
-                self.expect(':')
-                else_body = self.parse_block(stops=('end',))
-            self.expect('end')
-            self.end_statements()
-            return If(t.line, cond, then_body, else_body)
-        if t.text == 'while':
-            self.next()
-            cond = self.parse_expr()
-            self.expect(':')
-            body = self.parse_block(stops=('end',))
-            self.expect('end')
-            self.end_statements()
-            return While(t.line, cond, body)
-        if t.text == 'exit':
-            self.next()
-            self.end_statements()
-            return CallStmt(t.line, Call(t.line, 'exit', []))
-        if t.text == 'bar':
-            self.next()
-            self.expect('(')
-            self.expect(')')
-            self.end_statements()
-            return CallStmt(t.line, Call(t.line, 'bar', []))
-        if t.kind in ('ID', 'KW'):
-            name = self.next().text
-            if self.at('('):
-                call = self.parse_call(name, t.line)
-                self.end_statements()
-                return CallStmt(t.line, call)
-            target = Var(t.line, name)
-            if self.at('['):
-                self.next()
-                target.index = self.parse_expr()
-                self.expect(']')
-            self.expect('=')
-            value = self.parse_expr()
-            self.end_statements()
-            return Assign(t.line, target, value)
-        raise SgError(None, t.line, f"无法解析的语句: {t.text!r}")
-
-    def parse_var(self) -> Stmt:
-        t = self.expect('var')
-        names = [self.expect_id().text]
-        while self.at(','):
-            self.next()
-            names.append(self.expect_id().text)
-        vtype = 'int'
-        if self.at(':'):
-            self.next()
-            vtype = self.expect_id().text
-        self.end_statements()
-        if vtype == 'floar':                    # grammer.md §2 的关键字表里写的是 floar
-            vtype = 'float'
-        if vtype not in ('int', 'float'):
-            raise SgError('E004', t.line, f"未知类型 {vtype!r}(只支持 int / float)")
-        return VarDecl(t.line, names, vtype)
-
-    def parse_param(self) -> Stmt:
-        t = self.expect('param')
-        names, types, bases, offs = [], [], [], []
-        while True:
-            names.append(self.expect_id().text)
-            self.expect(':')
-            types.append(self.expect_id().text)
-            self.expect('@')
-            bases.append(self.expect_id().text)
-            off: Expr = Num(t.line, 0, False)
-            if self.at('['):
-                self.next()
-                off = self.parse_expr()
-                self.expect(']')
-            offs.append(off)
-            if self.at(','):
-                self.next()
-                continue
-            break
-        self.end_statements()
-        if len(set(types)) != 1 or len(set(bases)) != 1:
-            raise SgError('E004', t.line, "同一条 param 声明里的类型与基址必须一致")
-        for ty in types:
-            if ty not in ('int', 'float'):
-                raise SgError('E004', t.line, f"未知类型 {ty!r}")
-        return ParamDecl(t.line, names, types[0], bases[0], offs)
-
-    def parse_array(self, space: str) -> Stmt:
-        t = self.next()
-        name = self.expect_id().text
-        self.expect(':')
-        vtype = self.expect_id().text
-        self.expect('[')
-        ln = self.next()
-        if ln.kind != 'NUM':
-            raise SgError(None, ln.line, "数组长度必须是整数字面量")
-        self.expect(']')
-        scope = 'per_warp'
-        if self.peek().kind in ('ID', 'KW') and self.peek().text in ('per_warp', 'shared'):
-            scope = self.next().text
-        self.end_statements()
-        if vtype == 'floar':
-            vtype = 'float'
-        if vtype not in ('int', 'float'):
-            raise SgError('E004', t.line, f"未知类型 {vtype!r}")
-        if int(ln.value) <= 0:
-            raise SgError(None, ln.line, "数组长度必须 ≥ 1")
-        return ArrayDecl(t.line, name, vtype, int(ln.value), scope,
-                         'shared' if space == '__shared__' else 'global')
-
-    def parse_call(self, name: str, line: int) -> Call:
-        self.expect('(')
-        args: List[Expr] = []
-        if not self.at(')'):
-            args.append(self.parse_expr())
-            while self.at(','):
-                self.next()
-                args.append(self.parse_expr())
-        self.expect(')')
-        return Call(line, name, args)
-
-    # ── 表达式 ──
-    PRECEDENCE = [('||',), ('&&',), ('|',), ('^',), ('&',), ('==', '!='),
-                  ('<', '<=', '>', '>='), ('<<', '>>', '>>>'),
-                  ('+', '-'), ('*', '/', '%')]
-
-    def parse_expr(self, level: int = 0) -> Expr:
-        if level >= len(self.PRECEDENCE):
-            return self.parse_unary()
-        lhs = self.parse_expr(level + 1)
-        while True:
-            t = self.peek()
-            if t.kind == 'SYM' and t.text in self.PRECEDENCE[level]:
-                self.next()
-                rhs = self.parse_expr(level + 1)
-                lhs = Bin(t.line, t.text, lhs, rhs)
-            else:
-                return lhs
-
-    def parse_unary(self) -> Expr:
-        t = self.peek()
-        if t.kind == 'SYM' and t.text in ('-', '+', '!', '~'):
-            self.next()
-            operand = self.parse_unary()
-            if t.text == '+':
-                return operand
-            if t.text == '!':
-                return Un(t.line, 'not', operand)
-            if t.text == '~':
-                return Un(t.line, 'bitnot', operand)
-            if isinstance(operand, Num):
-                return Num(t.line, -operand.value, operand.is_float)
-            return Un(t.line, '-', operand)
-        return self.parse_primary()
-
-    def parse_primary(self) -> Expr:
-        t = self.next()
-        if t.kind in ('NUM', 'FLOAT'):
-            return Num(t.line, t.value, t.kind == 'FLOAT')
-        if t.kind == 'SYM' and t.text == '@':
-            name = self.expect_id().text
-            off = None
-            if self.at('['):
-                self.next()
-                off = self.parse_expr()
-                self.expect(']')
-            return Sym(t.line, name, off)
-        if t.kind == 'SYM' and t.text == '(':
-            e = self.parse_expr()
-            self.expect(')')
-            return e
-        if t.kind in ('ID', 'KW'):
-            if self.at('('):
-                return self.parse_call(t.text, t.line)
-            v = Var(t.line, t.text)
-            if self.at('['):
-                self.next()
-                v.index = self.parse_expr()
-                self.expect(']')
-            return v
-        raise SgError(None, t.line, f"表达式里出现意外记号 {t.text!r}")
-
-
-# ────────────────────────────── 符号/类型 ──────────────────────────────
-
-@dataclass
-class VarInfo:
-    name: str
-    vtype: str
-    line: int
-    reg: int = 0
-    uniform: bool = True            # 值是否所有 lane/warp 相同 ⇒ bar()/循环次数的判据(§6.8/§8)
-    is_array: bool = False
-    base: int = 0                   # 数组基址: 共享内存偏移 或 全局地址
-    length: int = 0
-    scope: str = 'per_warp'
-    space: str = 'shared'
-
-
-# 内置函数(§7): 名字 → (参数个数, 返回类型 / None = 由上下文决定)
-BUILTINS = {
-    'tid': (0, 'int'), 'wid': (0, 'int'),
-    'ldx': (1, None), 'lds': (1, None), 'stx': (2, None), 'sts': (2, None),
-    'ceildiv': (2, 'int'), 'f2i': (1, 'int'), 'i2f': (1, 'float'),
-    'bar': (0, None), 'exit': (0, None),
+INT_OP = {'+': 'add', '-': 'sub', '*': 'mul', '/': 'div', '%': 'rem',
+          '&': 'and', '|': 'or', '^': 'xor', '<<': 'sll', '>>': 'sra', '>>>': 'srl'}
+FP_OP = {'+': 'fadd', '-': 'fsub', '*': 'fmul', '/': 'fdiv'}
+IMM_OP = {'+': 'addi', '-': 'addi', '&': 'andi', '|': 'ori', '^': 'xori',
+          '<<': 'slli', '>>': 'srai', '>>>': 'srli'}
+COMPARE = {'==': 'eq', '!=': 'ne', '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge'}
+FOLD = {'+': operator.add, '-': operator.sub, '*': operator.mul, '&': operator.and_,
+        '|': operator.or_, '^': operator.xor, '<<': operator.lshift, '>>': operator.rshift,
+        '>>>': lambda a, b: (a & 0xffffffff) >> b}
+
+# 只有显式调用 fma 才做单次舍入的乘加。
+FUNCTIONS = {
+    'sqrt': ('fsqrt', 'float', ('float',)),
+    'fma': ('fma.f32', 'float', ('float', 'float', 'float')),
+    'min': ('fmin', 'float', ('float', 'float')),
+    'max': ('fmax', 'float', ('float', 'float')),
+    'float': ('i2f', 'float', ('int',)),
+    'int': ('f2i', 'int', ('float',)),
+    'warp_sum': ('reduce.add.f32', 'float', ('float', 'float')),
+    'warp_max': ('reduce.max.f32', 'float', ('float', 'float')),
 }
-
-# ISA 里没有谓词字段的指令(ISA §4.2): 谓词化时只能谓词化"写回/访存"那一端
-KNOWN_MNEMONICS = (set(assembly.INT_ALU) | set(assembly.FP_ALU) | set(assembly.FMA) |
-                   set(assembly.IMM_ALU) | set(assembly.SETP) |
-                   {'mov', 'not', 'neg', 'nop', 'j', 'ipdom', 'br.simt', 'bar.sync',
-                    'exit', 'tmov', 'wmov', 'imad', 'lui', 'ld.g', 'ld.s', 'st.g', 'st.s'})
+SHUFFLES = {'shuffle': 'shfl.idx', 'shuffle_down': 'shfl.down', 'shuffle_xor': 'shfl.xor'}
+ALIASES = {'tid': 'lane_id', 'wid': 'warp_id', 'i2f': 'float', 'f2i': 'int', 'bar': 'barrier'}
+VARYING = {'thread_id', 'lane_id', 'warp_id', 'ldx', 'lds', 'warp_sum', 'warp_max'} | set(SHUFFLES)
 
 
-def _walk(node):
-    """深度遍历语法树里的所有节点(表达式与语句)。"""
-    yield node
-    if is_dataclass(node):
-        for f in fields(node):
-            v = getattr(node, f.name)
-            if isinstance(v, (Expr, Stmt)):
-                yield from _walk(v)
-            elif isinstance(v, list):
-                for x in v:
-                    if isinstance(x, (Expr, Stmt)):
-                        yield from _walk(x)
+def signed(n):
+    return assembly.sext(n & 0xffffffff, 32)
 
 
-class FuncGen:
-    """一个 kernel 的代码生成(§5/§6/§7 的模板展开 + 寄存器/谓词分配)。"""
+def uniform(e, varying):
+    """常量、参数和仅由它们计算的值对所有线程一致。"""
+    if isinstance(e, sg.Var):
+        return e.index is None and e.name not in varying
+    if isinstance(e, sg.Call):
+        return (ALIASES.get(e.name, e.name) not in VARYING
+                and all(uniform(arg, varying) for arg in e.args))
+    if isinstance(e, sg.Bin):
+        return uniform(e.lhs, varying) and uniform(e.rhs, varying)
+    if isinstance(e, sg.Un):
+        return uniform(e.operand, varying)
+    return True
 
-    def __init__(self, kernel: Kernel, consts: Dict[str, int], global_base: int, path: str):
-        self.k = kernel
-        self.consts = dict(consts)
-        self.global_base = global_base
-        self.path = path
-        self.out: List[str] = []
-        self.vars: Dict[str, VarInfo] = {}
-        self.labels: Dict[str, int] = {}
-        self.label_refs: List[Tuple[str, int]] = []
-        self.used_regs: List[int] = []
-        self.used_preds: List[int] = []
-        self.free_regs = list(range(1, NUM_REGS))
-        self.free_preds = list(range(1, NUM_PREDS))
-        self.temp_regs: List[int] = []
-        self.const_cache: Dict[int, int] = {}
-        self.pinned: Dict[int, int] = {}          # 常驻常量(见 plan_pinned)
+
+def varying_names(body):
+    """保守检查循环回边和条件赋值，防止第二轮才发散的屏障。"""
+    varying = set()
+
+    def visit(stmts, divergent=False):
+        for st in stmts:
+            if isinstance(st, sg.Assign):
+                if divergent or not uniform(st.value, varying):
+                    varying.add(st.target.name)
+            elif isinstance(st, sg.If):
+                branch = divergent or not uniform(st.cond, varying)
+                visit(st.then_body, branch)
+                visit(st.else_body, branch)
+            elif isinstance(st, sg.WhenStmt):
+                visit([st.body], divergent or not uniform(st.cond, varying))
+            elif isinstance(st, sg.While):
+                visit(st.body, divergent or not uniform(st.cond, varying))
+            elif isinstance(st, sg.For):
+                uneven = st.iterator.name == 'parallel' or not uniform(st.iterator, varying)
+                if uneven:
+                    varying.add(st.name)
+                visit(st.body, divergent or uneven)
+
+    while True:
+        count = len(varying)
+        visit(body)
+        if len(varying) == count:
+            return varying
+
+
+@dataclass
+class Value:
+    reg: str
+    ty: str
+    readonly: bool = False
+
+
+@dataclass
+class Array:
+    ty: str
+    space: str                 # g 或 s
+    base: int = 0              # 固定地址或共享区字节偏移
+    pointer: Optional[str] = None  # 由参数传入的基址寄存器
+    length: Optional[int] = None
+    per_warp: bool = False
+
+
+class Generator:
+    def __init__(self, kernel, constants, global_base, source, comments):
+        self.kernel = kernel
+        self.lines = source.splitlines()
+        self.comments = comments
+        self.out = []
+        self.line = 1
         self.seq = 0
-        self.cur_pred: Optional[int] = None          # §6.4: 当前语句是否被谓词化
-        self.shared_total = 0
-        self.shared_arrays: List[VarInfo] = []
-        self.uses_bar = False
-        self.in_divergent = False
-        self.n_instr = 0
-        self.comments = True
+        self.labels = {}
+        self.references = []
+        self.varying = varying_names(kernel.body)
+        self.divergent = False
+        self.pred = ''  # 旧式 when 单语句的访存与最终写回
+        self.pred_used = False
+        self.next_reg = 1
+        self.peak = 0
+        self.shared = 0
+        self.global_base = global_base
+        self.cross_warp = []
+        self.has_barrier = False
+        self.params = {}
+        self.vars = {'framebuffer': Array('int', 'g', base=HW['FB_BASE'])}
+        self.constants = {k: HW[k] for k in ('WARP_SIZE', 'WARPS_PER_SM', 'NUM_SM',
+                                            'CONST_BASE', 'FB_BASE', 'DDR_BASE')}
+        self.constants['SM_THREADS'] = HW['WARP_SIZE'] * HW['WARPS_PER_SM']
+        for name, val in constants.items():
+            self.check_name(name, 1)
+            self.constants[name] = val
 
-    # ── 输出 ──
-    def emit(self, text: str, comment: str = '') -> None:
-        line = f"    {text}"
+    def emit(self, text, comment=''):
+        line = '    ' + text
         if comment and self.comments:
             line = f"{line:<36}; {comment}"
         self.out.append(line)
-        self.n_instr += 1
 
-    def label(self, name: str) -> None:
-        self.out.append(f"{name}:{' ' * max(1, 12 - len(name))}; "
-                        f"{'用户标签' if not name.startswith('__') else '编译器内部标签'}")
+    def label(self, name):
+        self.out.append(name + ':')
 
-    def new_label(self, kind: str) -> str:
+    def new_label(self, kind):
         self.seq += 1
-        return f"__{kind}{self.seq}"
+        return f'__{kind}{self.seq}'
 
-    # ── 寄存器 / 谓词 ──
-    def alloc_reg(self, line: int, why: str) -> int:
-        if not self.free_regs:
-            raise SgError('E001', line, f"寄存器溢出: 32 个寄存器用尽({why}; §8 要求变量放寄存器)")
-        r = self.free_regs.pop(0)
-        if r not in self.used_regs:
-            self.used_regs.append(r)
-        return r
+    def alloc(self):
+        if self.next_reg >= HW['NUM_GPR']:
+            raise SgError('E001', self.line, f"可用的 {HW['NUM_GPR'] - 1} 个寄存器已用完")
+        reg = f'r{self.next_reg}'
+        self.peak = max(self.peak, self.next_reg)
+        self.next_reg += 1
+        return reg
 
-    def temp(self, line: int, why: str) -> int:
-        r = self.alloc_reg(line, why)
-        self.temp_regs.append(r)
-        return r
+    @contextmanager
+    def temps(self):
+        """表达式和语句按栈分配临时寄存器，结束时整体归还。"""
+        mark = self.next_reg
+        yield
+        self.next_reg = mark
 
-    def release(self, r: int) -> None:
-        if r in self.temp_regs:
-            self.temp_regs.remove(r)
-            if r not in self.free_regs:
-                self.free_regs.append(r)
-                self.free_regs.sort()
+    @contextmanager
+    def scope(self, divergent=False):
+        outer, prev = self.vars, self.divergent
+        self.vars = outer.copy()
+        self.divergent |= divergent
+        with self.temps():
+            yield
+        self.vars, self.divergent = outer, prev
 
-    def save_temps(self) -> List[int]:
-        return list(self.temp_regs)
+    def check_name(self, name, line):
+        if name in self.vars or name in self.constants or name.startswith('__'):
+            raise SgError('E008', line, f"{name} 已声明或是保留名称")
 
-    def restore_temps(self, mark: List[int]) -> None:
-        for r in list(self.temp_regs):
-            if r not in mark:
-                self.release(r)
-        for v, r in list(self.const_cache.items()):
-            if r not in self.temp_regs:
-                del self.const_cache[v]
-
-    def alloc_pred(self, line: int, why: str) -> int:
-        if not self.free_preds:
-            raise SgError('E002', line, f"谓词溢出: p1..p3 全部在用({why}; p0 恒真不可写)")
-        p = self.free_preds.pop(0)
-        if p not in self.used_preds:
-            self.used_preds.append(p)
-        return p
-
-    def free_pred(self, p: int) -> None:
-        if p not in self.free_preds:
-            self.free_preds.append(p)
-            self.free_preds.sort()
-
-    # ── 常量折叠(只折叠纯整型常量表达式; float 不折, 免得舍入语义被改写) ──
-    def const_int(self, e: Expr) -> Optional[int]:
-        if isinstance(e, Num):
-            return None if e.is_float else int(e.value)
-        if isinstance(e, Sym) and e.off is None and e.name in self.consts:
-            return int(self.consts[e.name])
-        if isinstance(e, Var) and e.index is None and e.name in self.consts \
-                and e.name not in self.vars:            # 偏移里直接写常量名: @const[slot]
-            return int(self.consts[e.name])
-        if isinstance(e, Un):
-            v = self.const_int(e.operand)
-            if v is None:
-                return None
-            return {'-': lambda x: -x, '~': lambda x: ~x}.get(e.op, lambda x: None)(v)
-        if isinstance(e, Bin):
-            a, b = self.const_int(e.lhs), self.const_int(e.rhs)
-            if a is None or b is None:
-                return None
-            try:
-                v = {'+': a + b, '-': a - b, '*': a * b, '&': a & b, '|': a | b, '^': a ^ b,
-                     '<<': a << b, '>>': a >> b, '>>>': (a & 0xFFFFFFFF) >> b,
-                     '/': int(a / b) if (b and (a % b == 0 or a * b > 0)) else None,
-                     '%': a % b if b else None}[e.op]
-            except (KeyError, OverflowError):
-                return None
-            return None if v is None else int(v)
+    def constant(self, e):
+        """仅折叠纯整数运算。除法、余数交给 GPU，保留其舍入及除零语义。"""
+        if isinstance(e, sg.Num) and not e.is_float:
+            if not -(1 << 31) <= e.value < (1 << 32):
+                raise SgError('E004', e.line, "整数超出 32 位")
+            return signed(e.value)
+        if isinstance(e, sg.Var) and e.index is None and e.name in self.constants:
+            return signed(self.constants[e.name])
+        if isinstance(e, sg.Sym) and e.off is None:
+            return signed(self.base(e.name, e.line))
+        if isinstance(e, sg.Un) and e.op in ('-', '~'):
+            a = self.constant(e.operand)
+            if a is not None:
+                return signed(-a if e.op == '-' else ~a)
+        if isinstance(e, sg.Bin) and e.op in FOLD:
+            a, b = self.constant(e.lhs), self.constant(e.rhs)
+            if a is not None and b is not None:
+                if e.op in ('<<', '>>', '>>>'):
+                    b &= 31
+                return signed(FOLD[e.op](a, b))
         return None
 
-    @staticmethod
-    def _lui_lit(hi20: int) -> str:
-        """lui 的 imm20 按 ISA 是**有符号**的(rd = sext(imm20) << 12), 汇编器要求写成 -0x80000 这种形式。"""
-        hi20 &= 0xFFFFF
-        return f"0x{hi20:x}" if hi20 < 0x80000 else f"-0x{0x100000 - hi20:x}"
+    def base(self, name, line):
+        if name not in self.constants:
+            raise SgError('E009', line, f"未定义符号 @{name}")
+        addr = self.constants[name]
+        if addr % WORD:
+            raise SgError('E010', line, f"@{name} 未按 4 字节对齐")
+        return addr
 
-    # ── 常量装载(ISA §5.5: 非 4KB 对齐的常量要 2~3 条指令) ──
-    def load_imm(self, rd: int, value: int, comment: str = '') -> None:
-        v = value & 0xFFFFFFFF
-        sval = v - (1 << 32) if v >= (1 << 31) else v
-        if -256 <= sval <= 255:
-            self.emit(f"addi r{rd}, r0, {sval}", comment or f"= {sval}")
-            return
-        hi20, lo12 = (v >> 12) & 0xFFFFF, v & 0xFFF
-        if lo12 == 0:
-            self.emit(f"lui r{rd}, {self._lui_lit(hi20)}", comment or f"= 0x{v:08x}")
-            return
-        if lo12 <= 255:
-            self.emit(f"lui r{rd}, {self._lui_lit(hi20)}")
-            self.emit(f"addi r{rd}, r{rd}, {lo12}", comment or f"= 0x{v:08x}")
-            return
-        if lo12 >= 3840:                        # lui(hi+1) + addi(lo-4096) ∈ [-256,-1]
-            self.emit(f"lui r{rd}, {self._lui_lit(hi20 + 1)}")
-            self.emit(f"addi r{rd}, r{rd}, {lo12 - 4096}", comment or f"= 0x{v:08x}")
-            return
-        # 一般情形: lui + (低 12 位拆成"高位块 << 8"与低 8 位)
-        rt = self.alloc_reg(0, '常量构造')
-        self.temp_regs.append(rt)
-        self.emit(f"lui r{rd}, {self._lui_lit(hi20)}")
-        self.emit(f"addi r{rt}, r0, {lo12 >> 8}", "常量构造: 低 12 位的高位块")
-        self.emit(f"slli r{rt}, r{rt}, 8")
-        self.emit(f"add r{rd}, r{rd}, r{rt}")
-        self.emit(f"addi r{rd}, r{rd}, {lo12 & 0xFF}", comment or f"= 0x{v:08x}(4 条)")
-        self.release(rt)
+    def parameter_address(self, name, offset):
+        base = self.base(name, offset.line)
+        off = self.constant(offset)
+        if off is None or off < 0 or off % WORD or base + off >= 1 << 32:
+            raise SgError('E010', offset.line, "偏移必须是 4 字节对齐的非负整数常量")
+        if base == HW['CONST_BASE'] and off >= HW['CONST_SIZE']:
+            raise SgError('E010', offset.line, "偏移超出常量区")
+        return base, off
 
-    def const_value(self, value: int, line: int, dest: Optional[int] = None
-                    ) -> Tuple[int, str, bool]:
-        """把一个整型常量放进寄存器(优先复用常驻寄存器, 其次目标寄存器, 最后临时寄存器)。"""
-        v = int(value) & 0xFFFFFFFF
-        sv = v - (1 << 32) if v >= (1 << 31) else v
-        if v in self.pinned:
-            return self.pinned[v], 'int', True
-        if dest is not None:
-            if sv == 0:
-                return 0, 'int', True
-            self.load_imm(dest, sv)
-            return dest, 'int', True
-        return self.const_reg(sv, line), 'int', True
+    def declare(self):
+        for d in self.kernel.decls:
+            self.line = d.line
+            if isinstance(d, sg.VarDecl):
+                for n in d.names:
+                    self.check_name(n, d.line)
+                    self.vars[n] = Value(self.alloc(), d.vtype)
+            elif isinstance(d, sg.ArrayDecl):
+                self.check_name(d.name, d.line)
+                length = self.constant(d.length)
+                if length is None or length < 1:
+                    raise SgError('E010', d.line, "数组长度必须是正整数常量")
+                if d.space == 'shared':
+                    private = d.scope == 'per_warp'
+                    a = Array(d.vtype, 's', self.shared, length=length, per_warp=private)
+                    self.shared += length * WORD * (HW['WARPS_PER_SM'] if private else 1)
+                    if self.shared > HW['SHARED_MEM_SIZE']:
+                        raise SgError('E011', d.line, f"需要 {self.shared} B，每个 SM 只有 "
+                                      f"{HW['SHARED_MEM_SIZE']} B")
+                    if not private:
+                        self.cross_warp.append(d)
+                else:
+                    a = Array(d.vtype, 'g', self.global_base, length=length)
+                    self.global_base += length * WORD
+                    if self.global_base > 1 << 32:
+                        raise SgError('E010', d.line, "全局数组超出地址空间")
+                self.vars[d.name] = a
 
-    # ── 常驻常量: 把出现最多的两个整型常量长期占住寄存器 ──
-    def plan_pinned(self) -> None:
-        """统计整型常量出现次数, 最多常驻 2 个(只在还剩 ≥4 个空闲寄存器时)。
-
-        奖励是多轮循环里的重复装载: `imad rd, ri, r4, rb` 需要"4"在寄存器里,
-        每轮都 `addi rt, r0, 4` 是纯浪费。
-        """
-        from collections import Counter
-        cnt: Counter = Counter()
-        for node in _walk(self.k):
-            if isinstance(node, Expr) and not isinstance(node, (Num, Sym)):
-                cv = self.const_int(node)
-                if cv is not None:
-                    cnt[cv & 0xFFFFFFFF] += 1
-            elif isinstance(node, Num) and not node.is_float:
-                cnt[int(node.value) & 0xFFFFFFFF] += 1
-            elif isinstance(node, Sym) and node.off is None and node.name in self.consts:
-                cnt[int(self.consts[node.name]) & 0xFFFFFFFF] += 1
-        for value, _times in cnt.most_common(2):
-            if value == 0 or len(self.free_regs) < 5:       # 变量优先: 留够寄存器
+        # 参数从常量区依次读取。超过 imm9 的偏移换一个基址寄存器值。
+        loads = []
+        for d in self.kernel.decls:
+            if not isinstance(d, sg.ParamDecl):
                 continue
-            r = self.alloc_reg(0, '常驻常量')
-            self.load_imm(r, value, f"常驻常量 0x{value:08x}")
-            self.pinned[value] = r
+            self.line = d.line
+            if d.name in self.params:
+                raise SgError('E008', d.line, f"参数 {d.name} 重复")
+            if self.kernel.legacy and d.name in self.vars:
+                old = self.vars[d.name]
+                if not isinstance(old, Value) or old.ty != d.vtype:
+                    raise SgError('E004', d.line, f"参数 {d.name} 与原声明不一致")
+                reg = old.reg
+            else:
+                self.check_name(d.name, d.line)
+                reg = self.alloc()
+                self.vars[d.name] = (Array(d.vtype, 'g', pointer=reg) if d.is_array
+                                     else Value(reg, d.vtype))
+            base, off = self.parameter_address(d.base, d.offset)
+            self.params[d.name] = off
+            loads.append((d, reg, base + off, off))
+        if loads:
+            with self.temps():
+                ptr, current = self.alloc(), None
+                for d, reg, addr, off in loads:
+                    if current is None or not -256 <= addr - current <= 255:
+                        current = addr & ~255
+                        self.emit(f'li {ptr}, {current:#x}', '参数区基址')
+                    self.emit(f'ld.g {reg}, {addr - current}({ptr})',
+                              f"{d.name}: {d.vtype}{'[]' if d.is_array else ''} (+{off} B)")
 
-    def const_reg(self, value: int, line: int) -> int:
-        """常量放寄存器, 同一条语句内复用(§5 的 imad/fma 需要寄存器形式的操作数)。"""
-        v = int(value) & 0xFFFFFFFF
-        if v in self.pinned:
-            return self.pinned[v]
-        if v in self.const_cache and self.const_cache[v] in self.temp_regs:
-            return self.const_cache[v]
-        r = self.temp(line, '常量寄存器')
-        self.load_imm(r, value)
-        self.const_cache[value] = r
+    def load_int(self, n):
+        if n == 0:
+            return 'r0'
+        r = self.alloc()
+        self.emit(f'li {r}, {n}')
         return r
 
-    # ── 声明 ──
-    def declare(self) -> None:
-        for d in self.k.decls:
-            if isinstance(d, VarDecl):
-                for n in d.names:
-                    if n in self.vars:
-                        continue
-                    self.vars[n] = VarInfo(n, d.vtype, d.line, self.alloc_reg(d.line, f"变量 {n}"))
-        for d in self.k.decls:
-            if isinstance(d, ArrayDecl):
-                self.declare_array(d)
-        for d in self.k.decls:                  # param 可能引用已声明的名字
-            if isinstance(d, ParamDecl):
-                for n in d.names:
-                    if n not in self.vars:
-                        self.vars[n] = VarInfo(n, d.vtype, d.line, self.alloc_reg(d.line, f"参数 {n}"))
+    def address(self, a, target):
+        if target.index is None:
+            raise SgError('E004', target.line, f"请为数组 {target.name} 指定下标")
+        idx = self.constant(target.index)
+        if idx is not None and (idx < 0 or (a.length is not None and idx >= a.length)):
+            raise SgError('E010', target.line, f"{target.name}[{idx}] 越界")
+        i = self.typed(target.index, 'int')
+        base = a.pointer or self.load_int(a.base)
+        addr = self.alloc()
+        if a.per_warp:
+            # wid 是全局编号，SM1 和 SM0 的共享区各自从 0 开始。
+            slot = self.alloc()
+            self.emit(f'wmov {slot}, wid')
+            count = self.load_int(HW['WARPS_PER_SM'])
+            self.emit(f'remu {slot}, {slot}, {count}')
+            size = self.load_int(a.length * WORD)
+            self.emit(f'imad {slot}, {slot}, {size}, {base}', f'{target.name} 的 warp 分区')
+            base = slot
+        self.emit(f'slli {addr}, {i}, 2', '字下标转为字节偏移')
+        if base != 'r0':
+            self.emit(f'add {addr}, {base}, {addr}', f'{target.name} 的元素地址')
+        return addr
 
-    def declare_array(self, d: ArrayDecl) -> None:
-        if d.name in self.vars:
-            raise SgError(None, d.line, f"{d.name} 重复声明")
-        if d.space == 'shared':
-            size = d.length * WORD * (4 if d.scope == 'per_warp' else 1)
-            off = self.shared_total
-            self.shared_total += size
-            if self.shared_total > SHARED_SIZE:
-                raise SgError('E011', d.line,
-                              f"共享内存溢出: {self.shared_total}B > 16KB/SM"
-                              f"(per_warp 数组按 ×4 计, §4.4/§8)")
-            v = VarInfo(d.name, d.vtype, d.line, is_array=True, base=off, length=d.length,
-                        scope=d.scope, space='shared', uniform=(d.scope == 'shared'))
-            self.shared_arrays.append(v)
-        else:
-            v = VarInfo(d.name, d.vtype, d.line, is_array=True, base=self.global_base,
-                        length=d.length, scope='shared', space='global', uniform=False)
-            self.global_base += d.length * WORD
-        self.vars[d.name] = v
+    def typed(self, e, ty):
+        v = self.expr(e, want=ty)
+        if v.ty != ty:
+            raise SgError('E004', e.line, f"需要 {ty}，得到 {v.ty}")
+        return v.reg
 
-    # ── 表达式 → (寄存器, 类型, 是否 uniform) ──
-    def gen_expr(self, e: Expr, want: Optional[str] = None,
-                 dest: Optional[int] = None) -> Tuple[int, str, bool]:
-        """dest 给定时, 能把结果直接算进这个寄存器(省掉一次拷贝)。"""
-        if dest is not None and isinstance(e, (Num, Sym)):
-            return self.gen_leaf_into(e, want, dest)
-        if not isinstance(e, (Num, Sym)):
-            cv = self.const_int(e)                      # 常量折叠: 4*8、@base+8 之类
-            if cv is not None:
-                return self.const_value(cv, e.line, dest)
-        if isinstance(e, Num):
-            t = 'float' if e.is_float else 'int'
-            if float(e.value) == 0.0:            # 0/0.0 的位型都是 0 ⇒ 直接用 r0(§3.1)
-                if want == 'float' and t == 'int':
-                    pass                          # 走下面的提升路径(0 → 0.0 也是 0)
+    def expr(self, e, dest=None, want=None):
+        """want 仅解释旧语法的无类型读。数组始终使用声明中的元素类型。"""
+        if isinstance(e, sg.Var) and e.name not in self.constants:
+            var = self.vars.get(e.name)
+            if var is None:
+                raise SgError('E009', e.line, f"请先给 {e.name} 赋值或声明为参数")
+            if isinstance(var, Value):
+                if e.index is not None:
+                    raise SgError('E004', e.line, f"{e.name} 是标量，不能加下标")
+                return var
+        n = self.constant(e)
+        if n is not None or isinstance(e, sg.Num):
+            ty = 'int'
+            if n is None:
+                ty = 'float'
+                try:
+                    n = int.from_bytes(struct.pack('<f', e.value), 'little')
+                except OverflowError:
+                    raise SgError('E004', e.line, '浮点常量超出 FP32 范围')
+            if not n:
+                return Value('r0', ty)
+            rd = dest or self.alloc()
+            self.emit(f'li {rd}, {n}', str(e.value) if ty == 'float' else '')
+            return Value(rd, ty)
+
+        rd = dest or self.alloc()
+        with self.temps():
+            if isinstance(e, sg.Var):
+                a = self.vars.get(e.name)
+                if not isinstance(a, Array):
+                    raise SgError('E004', e.line, f"{e.name} 不是数组")
+                if self.kernel.legacy and e.index is None:
+                    addr = self.address(a, sg.Var(e.line, e.name, sg.Num(e.line, 0, False)))
+                    self.emit(f'mov {rd}, {addr}')
+                    return Value(rd, 'int')
+                addr = self.address(a, e)
+                self.emit(f'{self.pred}ld.{a.space} {rd}, 0({addr})', e.name)
+                return Value(rd, a.ty)
+            if isinstance(e, sg.Sym):
+                base, off = self.parameter_address(e.name, e.off)
+                addr = self.load_int(base + off)
+                self.emit(f'{self.pred}ld.g {rd}, 0({addr})')
+                return Value(rd, want or 'int')
+            if isinstance(e, sg.Bin) and e.op in INT_OP:
+                return self.binary(e, rd)
+            if isinstance(e, sg.Un) and e.op in ('~', '-'):
+                x = self.expr(e.operand, want=want)
+                if e.op == '~':
+                    if x.ty != 'int':
+                        raise SgError('E004', e.line, '~ 只支持 int')
+                    self.emit(f'not {rd}, {x.reg}')
+                elif x.ty == 'int':
+                    self.emit(f'neg {rd}, {x.reg}')
                 else:
-                    return 0, t, True
-            if want == 'float' and t == 'int':
-                r = self.temp(e.line, '字面量提升')
-                self.load_imm(r, int(e.value))
-                self.emit(f"i2f r{r}, r{r}", "int → float 提升(§3)")
-                return r, 'float', True
-            if want == 'int' and t == 'float':
-                raise SgError('E004', e.line, f"浮点字面量 {e.value} 不能当 int 用(需要 f2i())")
-            r = self.temp(e.line, '字面量')
-            if t == 'float':
-                self.load_imm(r, int.from_bytes(struct.pack('<f', float(e.value)), 'little'),
-                              f"= {e.value}(FP32 位型)")
+                    mask = self.load_int(0x80000000)
+                    self.emit(f'xor {rd}, {x.reg}, {mask}', '翻转 FP32 符号位')
+                return Value(rd, x.ty)
+            if isinstance(e, sg.Call):
+                return self.call(e, rd, want)
+        raise SgError('E004', e.line, '比较和逻辑运算只能用在条件中')
+
+    def promote(self, left, right):
+        if left.ty == right.ty:
+            return left, right
+        integer = left if left.ty == 'int' else right
+        converted = Value(self.alloc(), 'float')
+        self.emit(f'i2f {converted.reg}, {integer.reg}', '混合运算提升为 float')
+        return (converted, right) if left.ty == 'int' else (left, converted)
+
+    def binary(self, e, rd):
+        left = self.expr(e.lhs)
+        # 先判断立即形式，避免为同一个右操作数再生成一次装载。
+        if left.ty == 'int' and e.op in IMM_OP:
+            imm = self.constant(e.rhs)
+            if imm is not None:
+                op = IMM_OP[e.op]
+                if e.op == '-':
+                    imm = -imm
+                if op in assembly.SHIFTS:
+                    imm &= 31
+                if -256 <= imm <= 255:
+                    self.emit(f'{op} {rd}, {left.reg}, {imm}')
+                    return Value(rd, 'int')
+        left, right = self.promote(left, self.expr(e.rhs))
+        ops = FP_OP if left.ty == 'float' else INT_OP
+        if e.op == '%' and left.ty == 'float':
+            raise SgError('E012', e.line, '% 只支持 int')
+        if e.op not in ops:
+            raise SgError('E004', e.line, f"{e.op} 只支持 int")
+        self.emit(f'{ops[e.op]} {rd}, {left.reg}, {right.reg}')
+        return Value(rd, left.ty)
+
+    @staticmethod
+    def arity(call, *counts):
+        if len(call.args) not in counts:
+            want = ' 或 '.join(map(str, counts))
+            raise SgError('E003', call.line, f"{call.name}() 需要 {want} 个参数")
+
+    def thread_id(self, rd):
+        with self.temps():
+            warp = self.alloc()
+            self.emit(f'tmov {rd}, tid')
+            self.emit(f'wmov {warp}, wid')
+            lanes = self.load_int(HW['WARP_SIZE'])
+            self.emit(f'imad {rd}, {warp}, {lanes}, {rd}', '全局线程编号')
+
+    def call(self, e, rd, want):
+        name = ALIASES.get(e.name, e.name)
+        if name in ('thread_id', 'lane_id', 'warp_id'):
+            self.arity(e, 0)
+            if name == 'thread_id':
+                self.thread_id(rd)
             else:
-                self.load_imm(r, int(e.value))
-            return r, t, True
-        if isinstance(e, Sym):
-            if e.name not in self.consts:
-                raise SgError('E009', e.line, f"未定义符号 @{e.name}")
-            base = self.consts[e.name]
-            if e.off is None:
-                if base % 4:
-                    raise SgError('E010', e.line, f"常量 {e.name}=0x{base:x} 未 4B 对齐")
-                r = self.temp(e.line, '常量')
-                self.load_imm(r, base, f"@{e.name}")
-                return r, 'int', True
-            off = self.const_int(e.off)
-            if off is None:
-                raise SgError('E010', e.line, "常量区偏移必须是编译期常量(要检查对齐)")
-            if off % 4:
-                raise SgError('E010', e.line, f"@{e.name}[{off}] 未 4B 对齐")
-            if off < 0:
-                raise SgError('E010', e.line, f"@{e.name}[{off}] 偏移为负")
-            ty = want or 'int'
-            r = self.temp(e.line, '常量区载入')
-            cr = self.const_reg(base, e.line)
-            self.emit_pred(f"ld.g r{r}, {off}(r{cr})", f"@{e.name}[{off}] → {ty}")
-            return r, ty, True
-        if isinstance(e, Var):
-            if e.name not in self.vars:
-                if e.name in BUILTINS:
-                    raise SgError(None, e.line, f"{e.name} 是内置函数, 要写成 {e.name}(...)")
-                raise SgError(None, e.line, f"未声明的变量 {e.name}")
-            v = self.vars[e.name]
-            if not v.is_array:
-                return v.reg, v.vtype, v.uniform
-            addr = self.array_addr(v, e.index, e.line)
-            if e.index is None:
-                return addr, 'int', v.uniform
-            rd = self.temp(e.line, '数组载入')
-            op = 'ld.s' if v.space == 'shared' else 'ld.g'
-            ty = want or v.vtype
-            self.emit_pred(f"{op} r{rd}, 0(r{addr})", f"{v.name}[i] → {ty}")
-            return rd, ty, False
-        if isinstance(e, Un):
-            if e.op == 'not':
-                return self.gen_not(e)
-            if e.op == 'bitnot':
-                r, t, uni = self.gen_expr(e.operand, 'int')
-                if t != 'int':
-                    raise SgError('E004', e.line, "~ 只支持 int(按位取反)")
-                rd = dest if dest is not None else self.temp(e.line, '按位取反')
-                self.emit(f"xori r{rd}, r{r}, -1", "int 按位取反 = 异或全 1(§3)")
-                return rd, 'int', uni
-            r, t, uni = self.gen_expr(e.operand, want)
-            rd = dest if dest is not None else self.temp(e.line, '取负')
-            if t == 'int':
-                self.emit(f"sub r{rd}, r0, r{r}", "int 取负 = 0 - x(§3)")
-                return rd, 'int', uni
-            if t == 'float':
-                m = self.const_reg(0x80000000, e.line)
-                self.emit(f"xor r{rd}, r{r}, r{m}", "float 取负 = 异或符号位(§3)")
-                return rd, 'float', uni
-            raise SgError('E004', e.line, "取负只能用于 int / float")
-        if isinstance(e, Bin):
-            return self.gen_bin(e, want, dest)
-        if isinstance(e, Call):
-            return self.gen_call_expr(e, want, dest)
-        raise SgError(None, e.line, "无法生成的表达式")
-
-    def gen_leaf_into(self, e: Expr, want: Optional[str], dest: int) -> Tuple[int, str, bool]:
-        """把叶子表达式(Num / @sym)直接放进目标寄存器。"""
-        if isinstance(e, Num):
-            if float(e.value) == 0.0:
-                return 0, ('float' if e.is_float or want == 'float' else 'int'), True
-            if want == 'float' and not e.is_float:
-                self.load_imm(dest, int(e.value))
-                self.emit(f"i2f r{dest}, r{dest}", "int → float 提升(§3)")
-                return dest, 'float', True
-            if want == 'int' and e.is_float:
-                raise SgError('E004', e.line, f"浮点字面量 {e.value} 不能当 int 用(需要 f2i())")
-            if e.is_float:
-                self.load_imm(dest, int.from_bytes(struct.pack('<f', float(e.value)), 'little'),
-                              f"= {e.value}(FP32 位型)")
-                return dest, 'float', True
-            self.load_imm(dest, int(e.value))
-            return dest, 'int', True
-        # @name / @name[off]
-        assert isinstance(e, Sym)
-        if e.name not in self.consts:
-            raise SgError('E009', e.line, f"未定义符号 @{e.name}")
-        base = self.consts[e.name]
-        if e.off is None:
-            if base % 4:
-                raise SgError('E010', e.line, f"常量 {e.name}=0x{base:x} 未 4B 对齐")
-            self.load_imm(dest, base, f"@{e.name}")
-            return dest, 'int', True
-        off = self.const_int(e.off) if e.off is not None else 0
-        if off is None or off % 4 or off < 0:
-            raise SgError('E010', e.line, f"@{e.name}[...] 的偏移必须是 4B 对齐的非负编译期常量")
-        cr = self.const_reg(base, e.line)
-        ty = want or 'int'
-        self.emit_pred(f"ld.g r{dest}, {off}(r{cr})", f"@{e.name}[{off}] → {ty}")
-        return dest, ty, True
-
-    def gen_not(self, e: Un) -> Tuple[int, str, bool]:
-        """`!` 只支持比较式取反(§3 的表里只有比较谓词)。"""
-        inner = e.operand
-        if isinstance(inner, Bin) and inner.op in ('==', '!=', '<', '<=', '>', '>='):
-            flip = {'==': '!=', '!=': '==', '<': '>=', '<=': '>', '>': '<=', '>=': '<'}
-            return self.gen_compare(Bin(inner.line, flip[inner.op], inner.lhs, inner.rhs))
-        raise SgError('E004', e.line, "`!` 只能用于比较式(§3)")
-
-    def array_addr(self, v: VarInfo, index: Optional[Expr], line: int) -> int:
-        """A[i] → 地址寄存器(per_warp: base + wid×分区; 全局: 分配到的地址)"""
-        ra = self.temp(line, '数组地址')
-        if v.space == 'shared' and v.scope == 'per_warp':
-            wr = self.temp(line, 'wid')
-            self.emit(f"wmov r{wr}, wid")
-            part = self.const_reg(v.length * WORD, line)
-            self.emit(f"imad r{ra}, r{wr}, r{part}, r0", "每 warp 私有分区(§4.4)")
-            if index is None:
-                return ra
-            ri, _, _ = self.gen_expr(index, 'int')
-            four = self.const_reg(WORD, line)
-            self.emit(f"imad r{ra}, r{ri}, r{four}, r{ra}", f"&{v.name}[i]")
-            return ra
-        br = self.const_reg(v.base, line)
-        if index is None:
-            self.emit(f"add r{ra}, r{br}, r0", f"&{v.name}")
-            return ra
-        ri, _, _ = self.gen_expr(index, 'int')
-        four = self.const_reg(WORD, line)
-        op = 'imad' if v.space == 'shared' else 'imad'
-        self.emit(f"{op} r{ra}, r{ri}, r{four}, r{br}",
-                  f"&{v.name}[i] = 0x{v.base:x} + i*4")
-        return ra
-
-    def gen_call_expr(self, e: Call, want: Optional[str],
-                      dest: Optional[int] = None) -> Tuple[int, str, bool]:
-        name = e.name
-        if name not in BUILTINS:
-            raise SgError('E003', e.line, f"未知函数 {name}()")
-        nargs, ret = BUILTINS[name]
-        if len(e.args) != nargs:
-            raise SgError('E003', e.line, f"{name}() 需要 {nargs} 个参数, 实际 {len(e.args)}")
-        if name in ('tid', 'wid'):
-            rd = self.temp(e.line, name)
-            self.emit(f"tmov r{rd}, tid" if name == 'tid' else f"wmov r{rd}, wid",
-                      f"{name}()" + ("" if name == 'tid' else "(每个 warp 一个值, 非标量)"))
-            return rd, 'int', False
+                self.emit(f'tmov {rd}, tid' if name == 'lane_id' else f'wmov {rd}, wid')
+            return Value(rd, 'int')
         if name in ('ldx', 'lds'):
-            ty = want or 'int'
-            ra, _, _ = self.gen_expr(e.args[0], 'int')
-            rd = dest if dest is not None else self.temp(e.line, name)
+            self.arity(e, 1)
+            addr = self.typed(e.args[0], 'int')
             op = 'ld.g' if name == 'ldx' else 'ld.s'
-            self.emit_pred(f"{op} r{rd}, 0(r{ra})", f"{name}() → {ty}")
-            return rd, ty, False
+            self.emit(f'{self.pred}{op} {rd}, 0({addr})')
+            return Value(rd, want or 'int')
         if name == 'ceildiv':
-            ra, _, ua = self.gen_expr(e.args[0], 'int')
-            rb, _, ub = self.gen_expr(e.args[1], 'int')
-            rt = self.temp(e.line, 'ceildiv 临时')
-            rd = dest if dest is not None else self.temp(e.line, 'ceildiv')
-            self.emit(f"addi r{rt}, r{rb}, -1", "ceildiv = (a + b - 1) / b(§7)")
-            self.emit(f"add r{rt}, r{ra}, r{rt}")
-            self.emit(f"divu r{rd}, r{rt}, r{rb}", "标量循环次数由标量算出(§8)")
-            return rd, 'int', ua and ub
-        if name in ('f2i', 'i2f'):
-            src, sty, uni = self.gen_expr(e.args[0])
-            if name == 'f2i' and sty != 'float':
-                raise SgError('E004', e.line, "f2i() 的参数必须是 float")
-            if name == 'i2f' and sty != 'int':
-                raise SgError('E004', e.line, "i2f() 的参数必须是 int")
-            rd = dest if dest is not None else self.temp(e.line, name)
-            self.emit(f"{name} r{rd}, r{src}", f"{name}() 显式转换(§3)")
-            return rd, ret, uni
-        raise SgError('E003', e.line, f"{name}() 不能用在表达式里")
-
-    def gen_bin(self, e: Bin, want: Optional[str],
-                dest: Optional[int] = None) -> Tuple[int, str, bool]:
-        if e.op in ('==', '!=', '<', '<=', '>', '>='):
-            return self.gen_compare(e)
-        if e.op in ('&&', '||'):
-            raise SgError('E004', e.line, "`&&`/`||` 请改写成比较式的组合或用嵌套 if(§3)")
-        lr, lt, lu = self.gen_expr(e.lhs, want)
-        rr, rt, ru = self.gen_expr(e.rhs, want if want else lt)
-        res_t = 'float' if 'float' in (lt, rt) else 'int'
-        uni = lu and ru
-        if res_t == 'float' and e.op in ('&', '|', '^', '<<', '>>', '>>>'):
-            raise SgError('E004', e.line, f"{e.op} 只支持 int(按位/移位运算)")
-        if res_t == 'float':
-            if lt == 'int':
-                nr = self.temp(e.line, '提升')
-                self.emit(f"i2f r{nr}, r{lr}", "int → float 提升(§3)")
-                lr = nr
-            if rt == 'int':
-                nr = self.temp(e.line, '提升')
-                self.emit(f"i2f r{nr}, r{rr}", "int → float 提升(§3)")
-                rr = nr
-        rd = dest if dest is not None else self.temp(e.line, '运算结果')
-        if res_t == 'int':
-            # §5: a * b + c 合成一条 imad
-            if e.op == '+' and isinstance(e.lhs, Bin) and e.lhs.op == '*':
-                a, _, _ = self.gen_expr(e.lhs.lhs, 'int')
-                b, _, _ = self.gen_expr(e.lhs.rhs, 'int')
-                self.emit(f"imad r{rd}, r{a}, r{b}, r{rr}", "a*b + c → imad(§5)")
-                return rd, 'int', uni
-            table = {'+': 'add', '-': 'sub', '*': 'mul', '/': 'div', '%': 'rem',
-                     '&': 'and', '|': 'or', '^': 'xor', '<<': 'sll', '>>': 'sra', '>>>': 'srl'}
-            if e.op not in table:
-                raise SgError('E004', e.line, f"int 不支持运算符 {e.op}")
-            # 立即形式(ISA §5.4): 移位量与位掩码常常是常量 ⇒ 省一条常量装载。
-            # `>>` 是算术右移(sra, 符号位扩展), `>>>` 是逻辑右移(srl)。
-            imm_op = {'&': 'andi', '|': 'ori', '^': 'xori', '<<': 'slli',
-                      '>>': 'srai', '>>>': 'srli'}.get(e.op)
-            cv = self.const_int(e.rhs)
-            if imm_op and cv is not None and -256 <= cv <= 255 and cv >= 0:
-                self.emit(f"{imm_op} r{rd}, r{lr}, {cv}",
-                          f"int {e.op} 立即形式(§5.4: 移位量/掩码是常量)")
-                return rd, 'int', uni
-            self.emit(f"{table[e.op]} r{rd}, r{lr}, r{rr}",
-                      f"int {e.op}" + ("(有符号除法)" if e.op in ('/', '%') else
-                                       "(算术右移)" if e.op == '>>' else
-                                       "(逻辑右移)" if e.op == '>>>' else ""))
-            return rd, 'int', uni
-        if e.op in ('/', '%'):
-            raise SgError('E012', e.line, f"FP {'除法' if e.op == '/' else '取余'}不支持(§8)")
-        # §5: a * b + c 合成一条 fma.f32
-        if e.op == '+' and isinstance(e.lhs, Bin) and e.lhs.op == '*':
-            a, _, _ = self.gen_expr(e.lhs.lhs, 'float')
-            b, _, _ = self.gen_expr(e.lhs.rhs, 'float')
-            self.emit(f"fma.f32 r{rd}, r{a}, r{b}, r{rr}", "a*b + c → fma.f32(单次舍入, §5)")
-            return rd, 'float', uni
-        table = {'+': 'fadd', '-': 'fsub', '*': 'fmul'}
-        if e.op not in table:
-            raise SgError('E004', e.line, f"float 不支持运算符 {e.op}")
-        self.emit(f"{table[e.op]} r{rd}, r{lr}, r{rr}", f"float {e.op}")
-        return rd, 'float', uni
-
-    def gen_compare(self, e: Bin) -> Tuple[int, str, bool]:
-        lr, lt, lu = self.gen_expr(e.lhs)
-        rr, rt, ru = self.gen_expr(e.rhs)
-        ty = 'float' if 'float' in (lt, rt) else 'int'
-        if ty == 'float':
-            if lt == 'int':
-                nr = self.temp(e.line, '提升')
-                self.emit(f"i2f r{nr}, r{lr}", "比较前提升(§3)")
-                lr = nr
-            if rt == 'int':
-                nr = self.temp(e.line, '提升')
-                self.emit(f"i2f r{nr}, r{rr}", "比较前提升(§3)")
-                rr = nr
-            cond = {'==': 'feq', '!=': 'fne', '<': 'flt', '<=': 'fle', '>': 'fgt', '>=': 'fge'}[e.op]
+            self.arity(e, 2)
+            a, b = [self.typed(arg, 'int') for arg in e.args]
+            tmp = self.alloc()
+            self.emit(f'addi {tmp}, {b}, -1')
+            self.emit(f'add {tmp}, {a}, {tmp}')
+            self.emit(f'divu {rd}, {tmp}, {b}')
+            return Value(rd, 'int')
+        if name in SHUFFLES:
+            self.arity(e, 2)
+            x = self.expr(e.args[0])
+            lane = self.typed(e.args[1], 'int')
+            self.emit(f'{self.pred}{SHUFFLES[name]} {rd}, {x.reg}, {lane}')
+            return Value(rd, x.ty)
+        if name not in FUNCTIONS:
+            raise SgError('E003', e.line, f"表达式中不能调用 {e.name}()")
+        op, result, types = FUNCTIONS[name]
+        if name in ('warp_sum', 'warp_max') and len(e.args) == 1:
+            x = self.typed(e.args[0], 'float')
+            seed = 'r0' if name == 'warp_sum' else self.load_int(0xff800000)
+            regs = [x, seed]
         else:
-            cond = {'==': 'eq', '!=': 'ne', '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge'}[e.op]
-        p = self.alloc_pred(e.line, f"{e.op} 比较")
-        self.emit(f"setp.{cond} p{p}, r{lr}, r{rr}", f"{ty} {e.op} → p{p}(§3)")
-        return p, 'pred', lu and ru
+            self.arity(e, len(types))
+            regs = [self.typed(arg, ty) for arg, ty in zip(e.args, types)]
+        prefix = self.pred if op in assembly.WARP_ALU else ''
+        self.emit(f"{prefix}{op} {rd}, {', '.join(regs)}")
+        return Value(rd, result)
 
-    # ── 语句 ──
-    def gen_stmts(self, stmts: List[Stmt]) -> None:
+    def condition(self, e):
+        """结果放 p1。短路时，跳过右式的 lane 在收敛后仍保有左式的 p1。"""
+        self.pred_used = True
+        if isinstance(e, sg.Bin) and e.op in ('&&', '||'):
+            end = self.new_label('short')
+            self.condition(e.lhs)
+            self.branch(end, end, e.op == '||')
+            self.condition(e.rhs)
+            self.label(end)
+        elif isinstance(e, sg.Un) and e.op == '!':
+            self.condition(e.operand)
+            with self.temps():
+                # 不直接把 < 换成 >=，否则 NaN 的结果会改变。
+                tmp = self.alloc()
+                self.emit(f'mov {tmp}, r0')
+                self.emit(f'@p1 addi {tmp}, r0, 1')
+                self.emit(f'setp.eq p1, {tmp}, r0')
+        elif isinstance(e, sg.Bin) and e.op in COMPARE:
+            with self.temps():
+                a, b = self.promote(self.expr(e.lhs), self.expr(e.rhs))
+                kind = 'f' if a.ty == 'float' else ''
+                self.emit(f'setp.{kind}{COMPARE[e.op]} p1, {a.reg}, {b.reg}')
+        else:
+            raise SgError('E004', e.line, '条件需要比较式，如 i < n')
+
+    def branch(self, target, join, sense=False):
+        self.pred_used = True
+        prefix = '@p1' if sense else '@!p1'
+        self.emit(f'{prefix} br.simt {target}, {join}', '汇编器在分支前插入 ipdom')
+
+    def assign(self, st):
+        t = st.target
+        var = self.vars.get(t.name)
+        if isinstance(var, Array):
+            with self.temps():
+                addr = self.address(var, t)
+                src = self.typed(st.value, var.ty)
+                self.emit(f'{self.pred}st.{var.space} 0({addr}), {src}', t.name)
+            return
+        if t.index is not None:
+            raise SgError('E004' if var else 'E009', t.line, f"{t.name} 没有声明为数组")
+        if var is None:
+            self.check_name(t.name, t.line)
+            if self.kernel.legacy:
+                raise SgError('E009', t.line, f"未声明变量 {t.name}")
+        elif var.readonly:
+            raise SgError('E004', t.line, f"循环变量 {t.name} 不能赋值")
+        rd = var.reg if var else self.alloc()
+        with self.temps():
+            src = self.expr(st.value, dest=None if self.pred else rd,
+                            want=var.ty if var else None)
+            if var and src.ty != var.ty:
+                raise SgError('E004', t.line, f"{t.name} 是 {var.ty}，右侧是 {src.ty}，"
+                              f"请用 {var.ty}(...) 显式转换")
+            if rd != src.reg:
+                self.emit(f'{self.pred}mov {rd}, {src.reg}', t.name)
+            if var is None:
+                self.vars[t.name] = Value(rd, src.ty)
+
+    def effect(self, call):
+        name = ALIASES.get(call.name, call.name)
+        if name in ('stx', 'sts'):
+            self.arity(call, 2)
+            addr = self.typed(call.args[0], 'int')
+            val = self.expr(call.args[1])
+            op = 'st.g' if name == 'stx' else 'st.s'
+            self.emit(f'{self.pred}{op} 0({addr}), {val.reg}')
+            return
+        if name not in ('barrier', 'sm_barrier', 'exit'):
+            raise SgError('E003', call.line, f"未知函数或没有使用返回值 {call.name}()")
+        self.arity(call, 0)
+        if self.divergent:
+            raise SgError('E006', call.line, f"{call.name}() 需要所有线程一起执行")
+        self.has_barrier |= name != 'exit'
+        self.emit({'barrier': 'bar.sync', 'sm_barrier': 'bar.sm', 'exit': 'exit'}[name])
+
+    def loop_value(self, e):
+        """循环体可能会改写外层变量，进入循环时先把边界复制到独立寄存器。"""
+        rd = self.alloc()
+        value = self.expr(e, dest=rd)
+        if value.ty != 'int':
+            raise SgError('E004', e.line, '循环范围必须是整数')
+        if value.reg != rd:
+            self.emit(f'mov {rd}, {value.reg}')
+        return rd
+
+    def for_loop(self, st):
+        it = st.iterator
+        parallel = it.name == 'parallel'
+        if not parallel and it.name != 'range':
+            raise SgError('E003', it.line, 'for 需要 range(...) 或 parallel(...)')
+        if parallel:
+            self.arity(it, 1, 2)
+            start, stop = None, it.args[0]
+            step = it.args[1] if len(it.args) == 2 else None
+        else:
+            self.arity(it, 1, 2, 3)
+            start = it.args[0] if len(it.args) > 1 else sg.Num(it.line, 0, False)
+            stop = it.args[1] if len(it.args) > 1 else it.args[0]
+            step = it.args[2] if len(it.args) == 3 else sg.Num(it.line, 1, False)
+        uneven = not uniform(it, self.varying)
+        if parallel and uneven:
+            raise SgError('E005', it.line, 'parallel 的范围和步长需要在所有线程间一致')
+        self.check_name(st.name, st.line)
+        end = self.new_label('end')
+        with self.scope(divergent=parallel or uneven):
+            if parallel:
+                idx = self.alloc()
+                self.thread_id(idx)
+            else:
+                idx = self.loop_value(start)
+            limit = self.loop_value(stop) if step is not None else self.typed(stop, 'int')
+            if step is not None:
+                step_value = self.constant(step)
+                if step_value is not None and step_value <= 0:
+                    raise SgError('E005', it.line, '步长必须大于 0')
+                stride = self.loop_value(step)
+                if step_value is None:
+                    self.emit(f'setp.gt p1, {stride}, r0')
+                    self.branch(end, end)
+            self.emit(f'setp.lt p1, {idx}, {limit}')
+            self.branch(end, end)
+            if step is not None:
+                loop = self.new_label('loop')
+                self.label(loop)
+            self.vars[st.name] = Value(idx, 'int', readonly=True)
+            with self.scope():
+                self.statements(st.body)
+            if step is not None:
+                # 比较剩余距离，避免最后一次 idx + stride 有符号溢出导致死循环。
+                remaining = self.alloc()
+                self.emit(f'sub {remaining}, {limit}, {idx}')
+                self.emit(f'setp.ltu p1, {stride}, {remaining}')
+                self.emit(f'add {idx}, {idx}, {stride}')
+                self.branch(loop, end, True)
+        self.label(end)
+
+    def statements(self, stmts):
         for st in stmts:
-            self.gen_stmt(st)
-            # `when <cond> goto L`(非均匀)之后, 没跳走的 lane 继续走 ⇒ 后续语句在发散路径上
-            if isinstance(st, Goto) and st.cond is not None and not st.uniform \
-                    and not self.goto_uniform.get(id(st), False):
-                self.in_divergent = True
+            self.line = st.line
+            if self.comments:
+                self.out.append(f"; {st.line} | {self.lines[st.line - 1].strip()}")
+            if isinstance(st, sg.Assign):
+                self.assign(st)
+            elif isinstance(st, sg.CallStmt):
+                with self.temps():
+                    self.effect(st.call)
+            elif isinstance(st, sg.If):
+                end = self.new_label('end')
+                other = self.new_label('else') if st.else_body else end
+                self.condition(st.cond)
+                self.branch(other, end)
+                divergent = not uniform(st.cond, self.varying)
+                with self.scope(divergent):
+                    self.statements(st.then_body)
+                if st.else_body:
+                    self.emit(f'j {end}')
+                    self.label(other)
+                    with self.scope(divergent):
+                        self.statements(st.else_body)
+                self.label(end)
+            elif isinstance(st, sg.While):
+                if not uniform(st.cond, self.varying):
+                    raise SgError('E005', st.line, 'while 条件依赖线程编号或内存读取')
+                loop, end = self.new_label('loop'), self.new_label('end')
+                self.label(loop)
+                self.condition(st.cond)
+                self.branch(end, end)
+                with self.scope():
+                    self.statements(st.body)
+                self.emit(f'j {loop}')
+                self.label(end)
+            elif isinstance(st, sg.For):
+                self.for_loop(st)
+            elif isinstance(st, sg.AssStmt):
+                ins = assembly.assemble(st.text)
+                if not ins.instrs or ins.errors:
+                    raise SgError('E014', st.line, ' '.join(ins.errors) or '请给出一条指令')
+                if any(i.mnemonic in assembly.MUST_P0 for i in ins.instrs):
+                    if self.divergent:
+                        raise SgError('E006', st.line, "发散路径中不能插入屏障或退出")
+                    self.has_barrier |= any(i.mnemonic.startswith('bar.') for i in ins.instrs)
+                self.emit(st.text)
+            else:
+                self.legacy_control(st)
 
-    goto_uniform: Dict[int, bool] = {}
-
-    def gen_stmt(self, st: Stmt) -> None:
-        if isinstance(st, LabelStmt):
-            if st.name.startswith('__'):
-                raise SgError('E008', st.line,
-                               f"标签 {st.name} 以 __ 开头: 这是编译器内部标签的前缀(§2)")
-            if st.name in self.labels:
-                raise SgError('E008', st.line, f"标签重复定义: {st.name}")
+    def legacy_control(self, st):
+        """保留旧式 when、goto 与标签。新内核的控制流只由结构化语句生成。"""
+        if isinstance(st, sg.LabelStmt):
+            if st.name.startswith('__') or st.name in self.labels:
+                raise SgError('E008', st.line, f"标签 {st.name} 已声明或是保留名称")
             self.labels[st.name] = st.line
             self.label(st.name)
-            return
-        if isinstance(st, Assign):
-            self.gen_assign(st)
-            return
-        if isinstance(st, CallStmt):
-            self.gen_call_stmt(st)
-            return
-        if isinstance(st, AssStmt):
-            self.gen_ass(st)
-            return
-        if isinstance(st, Goto):
-            self.gen_goto(st)
-            return
-        if isinstance(st, WhenStmt):
-            self.gen_when_stmt(st)
-            return
-        if isinstance(st, If):
-            self.gen_if(st)
-            return
-        if isinstance(st, While):
-            self.gen_while(st)
-            return
-        raise SgError(None, st.line, "无法生成的语句")
-
-    def gen_assign(self, st: Assign) -> None:
-        name = st.target.name
-        if name not in self.vars:
-            if name in self.consts:
-                raise SgError(None, st.line, f"{name} 是常量, 不能赋值")
-            raise SgError(None, st.line, f"未声明的变量 {name}")
-        v = self.vars[name]
-        mark = self.save_temps()
-        try:
-            if v.is_array:
-                if st.target.index is None:
-                    raise SgError(None, st.line, f"数组 {name} 不能整体赋值")
-                addr = self.array_addr(v, st.target.index, st.line)
-                val, vt, _ = self.gen_expr(st.value, v.vtype,
-                                           dest=self.temp(st.line, '数组元素临时'))
-                if vt == 'pred':
-                    raise SgError('E004', st.line, "比较式的结果是谓词, 不能直接赋值")
-                self.check_assign_type(v, vt, st.line)
-                op = 'st.s' if v.space == 'shared' else 'st.g'
-                self.emit_pred(f"{op} 0(r{addr}), r{val}", f"{name}[i] = ...  谓词化写(§6.4)")
+            self.divergent = False
+        elif isinstance(st, sg.Goto):
+            self.references.append(st)
+            if st.cond is None:
+                self.emit(f'j {st.label}')
                 return
-            # 谓词化时不就地写变量(见下), 其余情形直接算进目标寄存器
-            val, vt, uni = self.gen_expr(st.value, v.vtype,
-                                         dest=v.reg if self.cur_pred is None else None)
-            if vt == 'pred':
-                raise SgError('E004', st.line, "比较式的结果是谓词, 不能直接赋值")
-            self.check_assign_type(v, vt, st.line)
-            if val != v.reg:
-                self.emit_pred(f"add r{v.reg}, r{val}, r0", f"{name} = ...  (位型拷贝, 对 float 同样适用)")
-            v.uniform = uni and self.cur_pred is None
-        finally:
-            self.restore_temps(mark)
-            self.cur_pred = None
+            join = st.label
+            if st.label in self.labels:
+                join = next((s.name for s in self.kernel.body
+                             if isinstance(s, sg.LabelStmt) and s.line > st.line), st.label)
+            self.condition(st.cond)
+            self.branch(st.label, join, True)
+            self.divergent |= not st.uniform and not uniform(st.cond, self.varying)
+        elif isinstance(st, sg.WhenStmt):
+            self.condition(st.cond)
+            with self.scope(divergent=not uniform(st.cond, self.varying)):
+                if (isinstance(st.body, sg.Assign) or
+                        isinstance(st.body, sg.CallStmt) and st.body.call.name in ('stx', 'sts')):
+                    self.pred = '@p1 '
+                    self.statements([st.body])
+                    self.pred = ''
+                else:
+                    end = self.new_label('end')
+                    self.branch(end, end)
+                    self.statements([st.body])
+                    self.label(end)
 
-    def check_assign_type(self, v: VarInfo, vt: str, line: int) -> None:
-        if v.vtype != vt:
-            need = 'f2i()' if vt == 'float' else 'i2f()'
-            raise SgError('E004', line, f"{v.name} 是 {v.vtype}, 右侧是 {vt}(需要显式 {need})")
-
-    def emit_pred(self, text: str, comment: str) -> None:
-        """在 `when <cond> : <stmt>` 里, 访存与写回要谓词化(§6.4)。
-
-        算术指令**不加**谓词: ISA §4.2 里 fma/imad/lui 根本没有谓词字段, 而且它们不产生副作用 ——
-        屏蔽 lane 算出垃圾值, 由最后那次谓词化写回挡住(ISA §3.1 的"启动清零"保证垃圾值可复现)。
-        """
-        if self.cur_pred is not None:
-            self.emit(f"@p{self.cur_pred} {text}", comment)
-        else:
-            self.emit(text, comment)
-
-    def gen_call_stmt(self, st: CallStmt) -> None:
-        c, line = st.call, st.line
-        name = c.name
-        if name not in BUILTINS:
-            raise SgError('E003', line, f"未知函数 {name}()")
-        nargs, _ = BUILTINS[name]
-        if len(c.args) != nargs:
-            raise SgError('E003', line, f"{name}() 需要 {nargs} 个参数, 实际 {len(c.args)}")
-        mark = self.save_temps()
-        try:
-            if name in ('stx', 'sts'):
-                ra, _, _ = self.gen_expr(c.args[0], 'int')
-                rv, rvt, _ = self.gen_expr(c.args[1])
-                if rvt == 'pred':
-                    raise SgError('E004', line, "stx/sts 的值不能是比较式")
-                op = 'st.g' if name == 'stx' else 'st.s'
-                self.emit_pred(f"{op} 0(r{ra}), r{rv}", f"{name}()  谓词化访存(§6.4)")
-                return
-            if name in ('ldx', 'lds'):
-                raise SgError('E003', line, f"{name}() 的返回值必须赋给变量")
-            if name == 'bar':
-                if self.in_divergent:
-                    raise SgError('E006', line, "bar() 出现在发散路径里(§6.8)")
-                self.uses_bar = True
-                self.emit("bar.sync", "bar(): 所有 warp 必须执行相同次数(§6.8)")
-                return
-            if name == 'exit':
-                self.emit("exit", "内核结束(必须均匀执行, §8)")
-                return
-            raise SgError(None, line, f"{name}() 的结果没有被使用")
-        finally:
-            self.restore_temps(mark)
-
-    def gen_ass(self, st: AssStmt) -> None:
-        text = st.text.strip()
-        if not text:
-            raise SgError('E014', st.line, "ass 后面没有指令")
-        mn = text.split(None, 1)[0]
-        if mn not in KNOWN_MNEMONICS:
-            raise SgError('E014', st.line, f"未知指令 {mn!r}(ISA.md §5 的指令表)")
-        self.emit(text, "ass: 直接插入(§4.6)")
-
-    def emit_cond_branch(self, cond: Expr, target: str, reconv: str, sense: bool,
-                         force_uniform: bool = False) -> bool:
-        """把条件编译成"满足 sense 时跳到 target"。
-
-        比较式 ⇒ 一条 `setp` + 一条谓词化 `br.simt`;
-        `&&`/`||` ⇒ **短路**:只判到能定论为止(`A && B` 在 A 为假时不再判 B)。
-        返回条件是否对所有 lane 一致(均匀), 供 §6.8 的 bar()/循环次数检查使用。
-        """
-        if isinstance(cond, Bin) and cond.op in ('&&', '||'):
-            trivial = (cond.op == '&&' and not sense) or (cond.op == '||' and sense)
-            if trivial:                      # 顺序判两次: 短路天然成立
-                ua = self.emit_cond_branch(cond.lhs, target, reconv, sense)
-                ub = self.emit_cond_branch(cond.rhs, target, reconv, sense)
-                return ua and ub
-            skip = self.new_label('short')   # 第一个条件已经能定论 ⇒ 跳过第二个
-            ua = self.emit_cond_branch(cond.lhs, skip, skip, not sense)
-            ub = self.emit_cond_branch(cond.rhs, target, reconv, sense)
-            self.label(skip)
-            return ua and ub
-        mark = self.save_temps()
-        try:
-            p, ty, uni = self.gen_expr(cond)
-            if ty != 'pred':
-                raise SgError('E004', cond.line, "条件必须是比较式或它们的 && / || 组合(§3)")
-            if not (uni or force_uniform):
-                self.emit(f"ipdom {reconv}", f"收敛点 = {reconv}(§6.3)")
-            self.emit(f"@p{p} br.simt {target}, {reconv}" if sense
-                      else f"@!p{p} br.simt {target}, {reconv}",
-                      ("条件成立" if sense else "条件不成立") + f"的 lane 跳到 {target}")
-            self.record_label_ref(target, cond.line)
-            if reconv in self.labels:
-                self.record_label_ref(reconv, cond.line)
-            self.free_pred(p)
-            return bool(uni or force_uniform)
-        finally:
-            self.restore_temps(mark)
-
-    def gen_goto(self, st: Goto) -> None:
-        if st.cond is None:
-            self.emit(f"j {st.label}", f"goto {st.label}(§6.2; j 由汇编器展开成 br.simt)")
-            self.record_label_ref(st.label, st.line)
-            return
-        if st.label in self.labels:                 # 向后跳: 收敛点取之后的下一个标签
-            reconv = self.next_label_after(st.line) or st.label
-        else:
-            reconv = st.label
-        uni = self.emit_cond_branch(st.cond, st.label, reconv, True, force_uniform=st.uniform)
-        self.goto_uniform[id(st)] = bool(st.uniform or uni)
-
-    def next_label_after(self, line: int) -> Optional[str]:
-        best, best_line = None, None
-        for st in self.k.body:
-            if isinstance(st, LabelStmt) and st.line > line:
-                if best_line is None or st.line < best_line:
-                    best, best_line = st.name, st.line
-        return best
-
-    def gen_when_stmt(self, st: WhenStmt) -> None:
-        """§6.4: setp + 谓词化指令(不发散)。
-
-        两种情形退化成"分支"而不是谓词化:
-          ① 条件里有 `&&`/`||`(ISA 没有 andp/orp ⇒ 一个谓词存不下两个条件的与);
-          ② 已经在另一个 `when` 体内(同理, 外层条件会被丢掉 ⇒ 必须真的分支)。
-        """
-        simple = (not isinstance(st.cond, Bin) or st.cond.op not in ('&&', '||'))
-        if simple and self.cur_pred is None:
-            mark = self.save_temps()
-            try:
-                p, ty, uni = self.gen_expr(st.cond)
-                if ty != 'pred':
-                    raise SgError('E004', st.line, "when 之后必须是比较式(§6.4)")
-                prev, prev_div = self.cur_pred, self.in_divergent
-                self.cur_pred = p
-                # 谓词化块同样是"部分 lane 执行": 里面 bar() 会死等(§6.8)
-                self.in_divergent = prev_div or not uni
-                self.gen_stmt(st.body)
-                self.cur_pred, self.in_divergent = prev, prev_div
-                self.free_pred(p)
-            finally:
-                self.restore_temps(mark)
-            return
-        # 分支形式: 条件不成立就跳过整个语句(语义与谓词化等价, 代价是一条 br.simt)
-        mark = self.save_temps()
-        try:
-            skip = self.new_label('wskip')
-            uni = self.emit_cond_branch(st.cond, skip, skip, False)
-            prev, prev_div = self.cur_pred, self.in_divergent
-            self.cur_pred = None
-            self.in_divergent = prev_div or not uni
-            self.gen_stmt(st.body)
-            self.cur_pred, self.in_divergent = prev, prev_div
-            self.label(skip)
-        finally:
-            self.restore_temps(mark)
-
-    def gen_if(self, st: If) -> None:
-        """§6.5(极性按手写内核的写法: 条件成立落进 then)"""
-        mark = self.save_temps()
-        try:
-            end_l = self.new_label('end')
-            else_l = end_l if not st.else_body else self.new_label('else')
-            uni = self.emit_cond_branch(st.cond, else_l, end_l, False)
-            was_div = self.in_divergent
-            self.in_divergent = was_div or not uni
-            self.gen_stmts(st.then_body)
-            if st.else_body:
-                self.emit(f"j {end_l}", "then 块结束")
-                self.label(else_l)
-                self.gen_stmts(st.else_body)
-            self.in_divergent = was_div
-            self.label(end_l)
-        finally:
-            self.restore_temps(mark)
-
-    def gen_while(self, st: While) -> None:
-        """§6.6"""
-        loop_l, end_l = self.new_label('loop'), self.new_label('end')
-        self.label(loop_l)
-        mark = self.save_temps()
-        try:
-            uni = self.emit_cond_branch(st.cond, end_l, end_l, False)
-            if not uni:
-                raise SgError('E005', st.line,
-                               "循环条件依赖 tid()/wid() 或访存结果(循环次数必须标量, §8)")
-            was_div = self.in_divergent
-            self.in_divergent = was_div or not uni
-            self.gen_stmts(st.body)
-            self.in_divergent = was_div
-            self.emit(f"j {loop_l}", "回到循环头")
-            self.label(end_l)
-        finally:
-            self.restore_temps(mark)
-
-    def record_label_ref(self, name: str, line: int) -> None:
-        """登记标签引用; `__` 开头的是编译器内部标签, 不参与"用户标签是否定义"的检查。"""
-        if name.startswith('__'):
-            return
-        self.label_refs.append((name, line))
-
-    # ── 入口 ──
-    def gen(self) -> List[str]:
-        k = self.k
-        self.out.append(f"; ── 由 sw/compiler.py 从 {os.path.basename(self.path)} 生成(grammer.md)──")
-        self.out.append(f"; kernel {k.name}: 每个语言构造按 §6 的模板展开, 不做优化(§1)")
+    def generate(self):
+        if self.comments:
+            self.out.append(f"; kernel {self.kernel.name}")
         self.declare()
-        self.plan_pinned()
-        for d in k.decls:
-            if isinstance(d, ParamDecl):
-                if d.base not in self.consts:
-                    raise SgError('E009', d.line, f"未定义符号 @{d.base}")
-                for n, offe in zip(d.names, d.offs):
-                    off = self.const_int(offe)          # 字面量或 -: 常量表达式都可以
-                    if off is None:
-                        raise SgError('E010', d.line, "param 的偏移必须是编译期常量")
-                    if off % 4 or off < 0:
-                        raise SgError('E010', d.line, f"@{d.base}[{off}] 未 4B 对齐")
-                    cr = self.const_reg(self.consts[d.base], d.line)
-                    v = self.vars[n]
-                    self.emit(f"ld.g r{v.reg}, {off}(r{cr})", f"param {n} ← @{d.base}[{off}]")
-        self.gen_stmts(k.body)
-        # 内核没有以 exit 收尾 ⇒ 补一条(否则 PC 会走过镜像末尾, 变成 ILLEGAL_INSTR)
-        last = next((l for l in reversed(self.out) if l.strip() and not l.strip().startswith(';')), '')
-        if 'exit' not in last:
-            self.emit("exit", "编译器补的收尾 exit(§7)")
-        for name, line in self.label_refs:
-            if name not in self.labels:
-                raise SgError('E007', line, f"未定义标签 {name}")
-        cross = [v for v in self.shared_arrays if v.scope == 'shared']
-        if cross and not self.uses_bar:
-            raise SgError('E013', cross[0].line,
-                          f"共享数组 {cross[0].name} 是 shared(跨 warp 可见), "
-                          f"但内核里没有 bar()(§4.4/§6.8)")
-        return self.out
+        self.statements(self.kernel.body)
+        if not self.out or self.out[-1].strip() != 'exit':
+            self.emit('exit')
+        for st in self.references:
+            if st.label not in self.labels:
+                raise SgError('E007', st.line, f"未定义标签 {st.label}")
+        if self.cross_warp and not self.has_barrier:
+            a = self.cross_warp[0]
+            raise SgError('E013', a.line, f"共享数组 {a.name} 需要 barrier() 或 sm_barrier()")
+        return '\n'.join(self.out) + '\n'
 
 
-# ────────────────────────────── 驱动 ──────────────────────────────
+def checked_assembly(text):
+    asm = assembly.assemble(text)
+    if asm.errors:
+        raise SgError(None, 0, '汇编器报错\n' + '\n'.join(asm.errors))
+    size = HW['IMG_HDR_BYTES'] + WORD * len(asm.instrs)
+    if size > HW['INSTR_SRAM_SIZE']:
+        raise SgError('E015', 0, f"镜像需要 {size} B，每个 bank 只有 {HW['INSTR_SRAM_SIZE']} B")
+    return asm
 
-def compile_source(src: str, path: str, global_base: int, comments: bool = True
-                   ) -> Tuple[str, dict]:
-    consts, kernel = Parser(tokenize(src)).parse()
-    gen = FuncGen(kernel, consts, global_base, path)
-    gen.comments = comments
-    text = "\n".join(gen.gen()) + "\n"
-    info = {
-        'kernel': kernel.name,
-        'instrs': gen.n_instr,
-        'pinned': len(gen.pinned),
-        'hist': mnemonic_histogram(text),
-        'regs': len(gen.used_regs),
-        'preds': len(gen.used_preds),
-        'shared': gen.shared_total,
-        'global_used': gen.global_base - global_base,
-        'labels': len(gen.labels),
-    }
+
+def compile_kernel(src, global_base=None, comments=True):
+    if global_base is None:
+        global_base = HW['DDR_BASE']
+    if global_base % WORD or not 0 <= global_base < 1 << 32:
+        raise SgError('E010', 1, "全局基址必须为 4 字节对齐的 32 位地址")
+    constants, kernel = sg.Parser(sg.tokenize(src)).parse()
+    gen = Generator(kernel, constants, global_base, src, comments)
+    text = gen.generate()
+    asm = checked_assembly(text)
+    info = dict(kernel=kernel.name, instrs=len(asm.instrs), hist=Counter(i.mnemonic for i in asm.instrs),
+                regs=gen.peak, preds=int(gen.pred_used), shared=gen.shared, params=gen.params,
+                global_used=gen.global_base - global_base, labels=len(gen.labels))
+    return text, info, asm
+
+
+def compile_source(src, path='<input>', global_base=None, comments=True):
+    """供其他 Python 工具使用，返回汇编文本和统计信息。"""
+    text, info, _ = compile_kernel(src, global_base, comments)
     return text, info
 
 
-def mnemonic_histogram(asm_text: str) -> Dict[str, int]:
-    """统计汇编后的指令直方图(含汇编器补的 ipdom) —— 用来核对"这个内核用到了 ISA 的哪些特性"。"""
-    asm = assembly.assemble(asm_text)
-    hist: Dict[str, int] = {}
-    for ins in asm.instrs:
-        hist[ins.mnemonic] = hist.get(ins.mnemonic, 0) + 1
-    return hist
+def build_image(asm_text):
+    asm = checked_assembly(asm_text)
+    return asm.image(), asm.flags()
 
 
-def build_image(asm_text: str) -> Tuple[bytes, int]:
-    asm = assembly.assemble(asm_text)
-    if asm.errors:
-        raise SgError(None, 0, "汇编器报错:\n    " + "\n    ".join(asm.errors))
-    flags = asm.flags(0)
-    return asm.image(0), flags
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description='SimpleGPU 自定义语言编译器(grammer.md)')
-    ap.add_argument('inputs', nargs='+', help='.sg 源文件')
-    ap.add_argument('-o', '--output', help='输出汇编文件(单个输入时)')
-    ap.add_argument('--image', help='直接产出内核镜像 .bin(单个输入时)')
-    ap.add_argument('--asm-dir', help='批量: 汇编写到 DIR/<名字>.S')
-    ap.add_argument('--image-dir', help='批量: 镜像写到 DIR/<名字>.bin')
-    ap.add_argument('--global-base', default='0x80000000',
-                    help='__global__ 数组的分配基址(默认 DDR 0x80000000)')
-    ap.add_argument('--no-comments', action='store_true', help='生成的汇编不带注释')
+def main():
+    ap = argparse.ArgumentParser(description='SimpleGPU SG 编译器，示例见 sw/sg/')
+    ap.add_argument('inputs', nargs='+', type=Path, help='.sg 源文件')
+    ap.add_argument('-o', '--output', type=Path, help='输出汇编文件')
+    ap.add_argument('--image', type=Path, help='输出 SGK1 镜像')
+    ap.add_argument('--asm-dir', type=Path, help='批量写入 DIR/<文件名>.S')
+    ap.add_argument('--image-dir', type=Path, help='批量写入 DIR/<文件名>.bin')
+    ap.add_argument('--global-base', type=lambda s: int(s, 0), default=HW['DDR_BASE'],
+                    help='global 数组的分配基址，默认为 DDR_BASE')
+    ap.add_argument('--no-comments', action='store_true', help='省略汇编中的源码注释')
     ap.add_argument('--disasm', action='store_true', help='编译后打印反汇编')
-    ap.add_argument('--stats', action='store_true',
-                    help='打印编译报告: 寄存器/共享/全局布局 + ISA 指令直方图')
-    ap.add_argument('-q', '--quiet', action='store_true')
+    ap.add_argument('--stats', action='store_true', help='打印参数偏移、资源用量和指令统计')
+    ap.add_argument('-q', '--quiet', action='store_true', help='省略编译摘要')
     a = ap.parse_args()
-
     if len(a.inputs) > 1 and (a.output or a.image):
-        ap.error('-o/--image 只用于单个输入; 批量请用 --asm-dir/--image-dir')
-    gbase = int(a.global_base, 0)
+        ap.error('批量编译请用 --asm-dir 或 --image-dir')
+    if (a.output and a.asm_dir) or (a.image and a.image_dir):
+        ap.error('同一种输出只能指定一个文件或目录')
 
     rc = 0
-    for src_path in a.inputs:
-        name = os.path.splitext(os.path.basename(src_path))[0]
+    for path in a.inputs:
         try:
-            text, info = compile_source(open(src_path).read(), src_path, gbase,
-                                        comments=not a.no_comments)
-            data = flags = None
-            if a.image or a.image_dir or a.disasm:
-                data, flags = build_image(text)
-            if a.output:
-                open(a.output, 'w').write(text)
-            elif a.asm_dir:
-                os.makedirs(a.asm_dir, exist_ok=True)
-                open(os.path.join(a.asm_dir, name + '.S'), 'w').write(text)
-            elif not (a.image or a.image_dir):
+            src = path.read_text(encoding='utf-8')
+            text, info, asm = compile_kernel(src, a.global_base, not a.no_comments)
+            output = a.asm_dir / (path.stem + '.S') if a.asm_dir else a.output
+            image = a.image_dir / (path.stem + '.bin') if a.image_dir else a.image
+            if output:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(text, encoding='utf-8')
+            elif not image:
                 sys.stdout.write(text)
-            if a.image:
-                open(a.image, 'wb').write(data)
-            if a.image_dir:
-                os.makedirs(a.image_dir, exist_ok=True)
-                open(os.path.join(a.image_dir, name + '.bin'), 'wb').write(data)
-            if not a.quiet:
-                print(f"[sg] {src_path} → kernel {info['kernel']}: {info['instrs']} 条指令, "
-                      f"寄存器 {info['regs']}/31, 谓词 {info['preds']}/3, "
-                      f"共享 {info['shared']}B, 全局 {info['global_used']}B, "
-                      f"用户标签 {info['labels']}"
-                      + (f", flags=0x{flags:x}" if flags is not None else ""), file=sys.stderr)
+            if image:
+                image.parent.mkdir(parents=True, exist_ok=True)
+                image.write_bytes(asm.image())
+            if not a.quiet or a.stats:
+                print(f"[sg] {info['kernel']} 汇编后共 {info['instrs']} 条指令，"
+                      f"寄存器 {info['regs']}/{HW['NUM_GPR']-1}，谓词 {info['preds']}/{HW['NUM_PRED']-1}，"
+                      f"共享 {info['shared']} B，全局 {info['global_used']} B，flags={asm.flags():#x}",
+                      file=sys.stderr)
             if a.stats:
-                hist = info['hist']
-                print(f"[sg] {info['kernel']}: 汇编后共 {sum(hist.values())} 条指令, "
-                      f"用到 {len(hist)} 种;寄存器 {info['regs']}/31(常驻常量 {info['pinned']}), "
-                      f"谓词 {info['preds']}/3, 共享 {info['shared']}B, "
-                      f"全局 {info['global_used']}B(基址 0x{gbase:08x})", file=sys.stderr)
-                for mn, c in sorted(hist.items(), key=lambda kv: (-kv[1], kv[0])):
-                    print(f"       {mn:<10} {c}", file=sys.stderr)
+                for name, offset in info['params'].items():
+                    print(f"  参数 +{offset:3d} B  {name}", file=sys.stderr)
+                for name, count in info['hist'].most_common():
+                    print(f"  {name:<16} {count}", file=sys.stderr)
             if a.disasm:
-                asm = assembly.assemble(text)
-                sys.stderr.write(assembly.disasm_report(asm, asm.flags(0)))
+                sys.stderr.write(assembly.disasm_report(asm, asm.flags()))
         except SgError as e:
-            print(e.format(src_path), file=sys.stderr)
+            print(e.format(str(path)), file=sys.stderr)
+            if 0 < e.line <= len(src.splitlines()):
+                print('    ' + src.splitlines()[e.line-1].strip(), file=sys.stderr)
+            rc = 1
+        except (OSError, UnicodeError) as e:
+            print(f"{path}: {e}", file=sys.stderr)
             rc = 1
     return rc
 

@@ -1,26 +1,17 @@
-# 注释区
-const -: 0x02000000 #设定地址
-fb    -: 0x10000000
+# 主机每帧更新 frame。三个通道以 1、2、3 倍速在 0 和 255 之间往返。
+kernel clear(n: int, base: int, stride: int, frame: int, speed: int):
+    t = frame * speed
+    red = (((base >>> 16) & 255) + t) & 511
+    green = (((base >>> 8) & 255) + 2 * t) & 511
+    blue = ((base & 255) + 3 * t) & 511
 
-kernel clear
-    var N, color, stride, idx, addr, T, i
+    if red > 255:
+        red = 511 - red
+    if green > 255:
+        green = 511 - green
+    if blue > 255:
+        blue = 511 - blue
 
-    param N      : int @const[0]
-    param color  : int @const[4]
-    param stride : int @const[8] 
-    idx    = tid() + wid() * 8
-    addr   = @fb + idx * 4
-    T      = ceildiv(N, stride)
-
-    when T == 0 goto done
-
-    i = 0
-loop:
-    when idx < N: stx(addr, color)
-    addr = addr + stride * 4
-    idx  = idx + stride
-    i    = i + 1
-    when i != T goto loop
-done:
-    exit
-end
+    color = (base & 0xff000000) | (red << 16) | (green << 8) | blue
+    for i in parallel(n, stride):
+        framebuffer[i] = color

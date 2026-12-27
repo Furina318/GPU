@@ -4,7 +4,7 @@ SimpleGPU 在 GPU 上完成从 token ID 到 logits 的前向计算。主机负�
 
 ## 1. 运行推理
 
-在仓库根目录执行。首次联调可用固定权重，无需下载语料或训练模型。
+在仓库根目录运行 `make -C sw/ai help` 查看模型文件和[启动步骤](../sw/ai/README.md#快速开始)。首次联调可用固定权重，无需下载语料或训练模型。
 
 ```bash
 make -C sw/ai test-sm              # 指令模拟器，检查计算结果
@@ -15,11 +15,12 @@ make -C sw/ai check-sm-rtl-debug   # Verilator，检查完整硬件路径
 
 ```bash
 make -C sw/ai infer
+make -C sw/ai infer BACKEND=rtl TOKENS=1
 make -C sw/ai sdl
 make -C sw/ai sdl BACKEND=rtl TOKENS=2
 ```
 
-用 `MODEL=目录` 指定模型。SDL 中按 Enter 提交，Esc 取消或退出，F11 切换全屏。运行信息留在终端。更多输入方式和采样选项见[推理入口](../sw/ai/README.md#输入提示词)。
+用 `MODEL=目录` 指定模型，相对路径从 `sw/ai/` 算起。SDL 中按 Enter 提交，Esc 取消或退出，F11 切换全屏。运行信息留在终端。更多输入方式和采样选项见[推理入口](../sw/ai/README.md#输入提示词)。两种测试台请求格式及输出位置见 [RTL 启动说明](../sim/run-sim/README.md#tinygpt-推理)。
 
 ### 1.1 先跑一笔标量 GEMM
 

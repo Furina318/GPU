@@ -25,13 +25,17 @@ make test-tinygpt                 # 单跑固定权重的 FP32、W8A8 与 CP 生
 make anim DEMO_ARGS="--ascii"     # 动画 demo(sw/demo/anim.cpp, 见 sw/demo/README.md)
 ```
 
-命令行与 `sim/run-sim` **完全一致**: `--image NAME|PATH`、`--warps/--param/--check/--no-check/
---max-cycles/--dump/--json/--manifest`(退出码见 §2)。选项表与解析器在 `sw/frontend/cli.h`,清单格式见
-[`sw/frontend/README.md`](../../sw/frontend/README.md);`--help` 由同一张表生成。
+模拟器与 `sim/run-sim` 共用 [命令行选项表](../../sw/frontend/cli.h)，包括 `--image`、`--warps`、`--param`、`--check`、`--no-check`、`--max-cycles`、`--dump`、`--json` 和 `--manifest`。完整选项见 `--help`，后端专属选项和清单格式见 [前端说明](../../sw/frontend/README.md)。
 
 构建产物:`build/libsimu.a`(除命令行前端外的全部源码)+ `build/simulator` + `build/anim` 等 demo 可执行文件(含 `build/gfx2d`)。
 库的形式是为了让 `sw/demo/` 里的 **host 驱动**能直接链接同一套 Machine/CP API —— 也就是
 host 驱动可写命令、等待引擎完成并读回结果。
+
+## TinyGPT 推理
+
+在 `sim/simulator/` 目录运行 `make -C ../../sw/ai help` 查看模型文件和常用命令。没有训练权重时可运行 `make -C ../../sw/ai test-sm`，它会检查完整前向、输入边界和显示。
+
+已有[导出模型和分词器](../../sw/ai/README.md#快速开始)时，在本目录运行 `make -C ../../sw/ai infer`，输入英文并按 Enter。该入口自动构建 `build/tinygpt-run`。逐周期仿真请看 [RTL 启动说明](../run-sim/README.md#tinygpt-推理)。
 
 ## 1. 运行方式
 

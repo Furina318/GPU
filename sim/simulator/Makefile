@@ -54,10 +54,11 @@ help:
 	@echo "make check-cli                                          逐个选项跑真实二进制(CLI 矩阵)"
 	@echo "make test                                               回归测试(正例 + 错误路径 + 运行模式)"
 	@echo "make test-tinygpt                                       TinyGPT FP32 与 INT8 命令环回归(固定测试权重)"
+	@echo "make -C ../../sw/ai help                                TinyGPT 文本推理、SDL 演示与 RTL 验证"
 	@echo "make anim/cube/pyramid/blocks/split/gfx2d [DEMO_ARGS=...]     运行对应 demo"
 	@echo "make demo                                               只编译 demo(不运行)"
 	@echo "make images                                             只汇编出镜像"
-	@echo "make sg                                                 sw/sg/*.sg → build/sg/*.bin(compiler.py)"
+	@echo "make sg / run-sg KERNEL=abs / check-sg                  编译 SG 示例、运行一个内核、校验 SG"
 	@echo "make clean"
 	@echo
 	@echo "所有目标都可用 ARGS 透传统一选项(--image/--warps/--param/--check/--json ...), 见 sw/frontend/README.md"
@@ -123,7 +124,7 @@ check-cli: $(BUILD)/simulator $(IMAGES)
 $(BUILD)/test_collectives: tests/collectives.cpp $(BUILD)/libsimu.a
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS)
 
-test: $(BUILD)/simulator $(BUILD)/anim $(IMAGES) test-tinygpt $(BUILD)/test_collectives
+test: $(BUILD)/simulator $(BUILD)/anim $(IMAGES) test-tinygpt $(BUILD)/test_collectives check-sg
 	$(BUILD)/test_collectives
 	$(MAKE) check-config
 	python3 tests/doc_consistency_check.py
@@ -153,15 +154,22 @@ $(OBJDIR)/ai_runner.o: ../../sw/ai/runner.cpp $(GPU_HEADER) $(CONFIG_HEADER) | $
 
 images: $(IMAGES)
 
-## make sg → 把 sw/sg/*.sg 用 sw/compiler.py(grammer.md)编译成内核镜像 build/sg/*.bin
+## SG 示例单独放在 build/sg，保留同名手写内核用于对照。
 SG_SRCS := $(wildcard ../../sw/sg/*.sg)
 SG_BINS := $(patsubst ../../sw/sg/%.sg,$(BUILD)/sg/%.bin,$(SG_SRCS))
+SG_COMPILER := ../../sw/compiler.py ../../sw/sg_parser.py
 
-sg: $(SG_BINS)
+sg: $(SG_BINS) $(SG_BINS:.bin=.S)
 
-$(BUILD)/sg/%.bin: ../../sw/sg/%.sg ../../sw/compiler.py $(ASM) $(GPU_DEFINES) $(GPU_GENERATOR) | $(BUILD)
-	@mkdir -p $(BUILD)/sg
-	python3 ../../sw/compiler.py $< --image $@
+$(BUILD)/sg/%.bin $(BUILD)/sg/%.S: ../../sw/sg/%.sg $(SG_COMPILER) $(ASM) $(GPU_DEFINES) $(GPU_GENERATOR) | $(BUILD)
+	python3 ../../sw/compiler.py $< -o $(BUILD)/sg/$*.S --image $(BUILD)/sg/$*.bin
+
+.PHONY: run-sg check-sg
+run-sg: $(BUILD)/simulator $(BUILD)/sg/$(KERNEL).bin
+	$(BUILD)/simulator --image $(BUILD)/sg/$(KERNEL).bin $(ARGS)
+
+check-sg: $(BUILD)/simulator sg
+	SG_BUILD=$(abspath $(BUILD)) python3 ../../sw/tests/test_sg.py
 
 $(BUILD)/%.bin: ../../sw/kernels/%.S $(ASM) $(GPU_DEFINES) $(GPU_GENERATOR) | $(BUILD)
 	python3 $(ASM) $< --format image -o $@

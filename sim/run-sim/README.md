@@ -1,5 +1,7 @@
 # RTL 全系统仿真(`sim/run-sim/`)
 
+**直接运行**　[TinyGPT（Tiny-AI）推理](#tinygpt-推理) · [内核与图形示例](#快速开始) · [测试台参数](#测试台参数) · [性能日志](#软件性能日志)
+
 这里把**整颗 GPU 的 RTL 连起来跑真实程序**:host 通过 AXI4-Lite 敲 CP 的 MMIO,
 CP 从命令队列取命令、把内核镜像搬进指令 SRAM、启动 SM;两个 SM 执行
 `sw/kernels/*.S` 里的内核,访存走共享内存 / 写合并缓冲 / 多主 AXI4 仲裁,
@@ -49,6 +51,50 @@ CP 从命令队列取命令、把内核镜像搬进指令 SRAM、启动 SM;两�
 ```
 
 
+## TinyGPT 推理
+
+下列命令从**仓库根目录**执行。已经在 `sim/run-sim/` 时，把 `make -C sw/ai` 换成 `make -C ../../sw/ai`。在这两个目录中运行 `make help` 都会显示适合当前目录的命令。
+
+### 先验证 RTL，无需训练
+
+这个目标同时构建参考程序和 Verilator 测试台，需要 Python 3、Make、cpp、C++17 编译器、[Linux Kconfig 的 conf](../../docs/CONFIG.md) 和 Verilator。
+
+```bash
+make -C sw/ai check-sm-rtl-debug
+```
+
+这一步自动构建测试台，用固定权重和 4 个输入 ID 生成 2 个新 ID。末尾应看到 `PASS 10 GEMM, 2 tokens, hidden, logits and KV` 和 `生成 ID 101 101`。这是数值校验，无需下载语料、安装分词器或输入提示词。
+
+### 用自己的提示词续写
+
+先运行 `make -C sw/ai help` 查看默认模型文件是否齐全。缺少权重时，按 [TinyStories 训练与导出](../../sw/ai/README.md#tinystories-实验) 准备模型，或用 `MODEL=/绝对路径/prompt0` 指定已有导出目录。只有缺少分词依赖时才需要 `make -C sw/ai setup-infer`。
+
+```bash
+# 终端贪心生成。看到提示后输入 Once 并按 Enter
+make -C sw/ai infer BACKEND=rtl TOKENS=1
+
+# 采样并逐步显示。-s 隐藏 Make 日志
+make -s -C sw/ai story BACKEND=rtl STREAM=1 TOKENS=8
+
+# SDL2 窗口。需要 pkg-config 和 SDL2 开发包，Enter 提交，Esc 取消或退出
+make -C sw/ai sdl BACKEND=rtl TOKENS=2
+```
+
+`make -C sw/ai rtl` 只构建。上述推理命令会自动构建并运行独立的无波形测试台 `sim/run-sim/build/ai/run_sim`。省略 `BACKEND=rtl` 时默认用 C++ 指令模拟器。逐周期仿真要等预填充完成才会显示第一个新 token，建议先用短提示词和 `TOKENS=1`。
+
+终端默认读取 `sw/ai/build/run/prompt0/`，SDL 优先选已导出的 `build/run128`。比较两者时可显式设相同的 `MODEL=build/run/prompt0`，路径相对于 `sw/ai/`。每次终端请求的 `result.json`、`run.log` 和 RTL 的 `perf.log` 在 `sw/ai/build/inference/rtl-*/` 下。更多用法见 [TinyGPT 快速开始](../../sw/ai/README.md#快速开始) 和 [SDL 显示](../../sw/ai/README.md#sdl-显示)。
+
+### 直接调用 run_sim
+
+处理文本请用上面的入口。底层测试台接收已准备好的目录，两种模式的输入不同。
+
+| 选项 | 计算范围 | 传给 `DIR` 的内容 | 输出 |
+|---|---|---|---|
+| `--tinygpt-sm DIR` | 完整前向（C 级），SM 和矩阵引擎协作，KV 驻留显存 | `infer.py` 创建的请求目录，内含 `sm-request.txt`、`sm.bin`、`weights.f32` | `DIR/device/` |
+| `--tinygpt DIR` | 投影对照（B 级），RTL 执行线性投影，主机执行其余算子 | 包含 `request.txt` 和 `weights.f32` 的模型目录 | `DIR/rtl/` |
+
+要重放请求并复核中间结果，见 [SM 重放和检查](../../sw/ai/sm/README.md#重放和检查)。要单独校验投影，可运行 `make -C sw/ai check-rtl-debug`，或用 [已导出模型的联合生成](../../sw/ai/README.md#rtl-联合生成)。`make -C sw/ai help-bench` 列出各项回归和性能对照。
+
 ## 快速开始
 
 在仓库根目录或本目录运行 `make help` 查看目标、构建变量、运行选项和示例，无需先编译。查看各个命令行参数的详细说明可在本目录运行 `make run ARGS="--help"`。
@@ -59,7 +105,7 @@ CP 从命令队列取命令、把内核镜像搬进指令 SRAM、启动 SM;两�
 # 1) 编译 RTL 和 C++ 测试台，首次构建需要较长时间
 make -C sim/run-sim
 
-# 2) 跑内核。运行只有一个入口: make run,参数写进 ARGS
+# 2) 用 make run 跑镜像、清单或场景，测试台参数写进 ARGS
 make -C sim/run-sim run ARGS="--image clear --warps 8"
 make -C sim/run-sim run ARGS="--image gouraud"
 make -C sim/run-sim run ARGS="--image matmul --warps 4"
@@ -202,9 +248,8 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 | 参数 | 含义 |
 |---|---|
 | `--image NAME` | 内核名(`clear`/`gouraud`/`matmul`/`abs`/`anim`,自动找 `sim/simulator/build/<NAME>.bin`)或镜像路径(默认 `clear`) |
-| `--tinygpt DIR` | 用请求 ID 和模型权重在线生成，逐次检查 INT32，输出写入 `DIR/rtl/` |
-| `--tinygpt-sm DIR` | 用 SM 和矩阵引擎执行完整前向，KV 驻留显存。`--no-check` 省略额外张量转储 |
-| `--tinygpt DIR` | 保留 B 级联合生成，主机逐笔核对线性投影 |
+| `--tinygpt-sm DIR` | [完整前向](#直接调用-run_sim)，需要推理请求目录。`--no-check` 省略额外张量转储 |
+| `--tinygpt DIR` | [投影对照](#直接调用-run_sim)，需要模型目录。主机逐笔核对 INT32 |
 | `--manifest FILE` | 运行 `.kmeta` 清单，支持 2D、GEMM 与 shader 混合命令 |
 | `--json FILE` | 清单模式输出机器可读报告(`commands/cycles/checks/failed/ok/exit_code`);非清单模式给 `--json` 是用法错误 |
 | `--update-golden` | 清单模式把读回结果写回 `check` 行的黄金文件(重新生成基线) |
@@ -258,9 +303,7 @@ sim/run-sim/build/run_sim --image clear --warps 8 --no-perf
 
 按 [TinyStories 训练与导出步骤](../../sw/ai/README.md)生成清单，运行 `make -C sw/ai check-qkv` 对拍首层 QKV。`cmd gemm` 接收 word2–15。运行时将大于 CP 默认值的 `--max-cycles` 同步到超时寄存器。性能表的 `A/GEMM` 记录 32 位矩阵 DMA，`B/weights` 记录外积和 GEMV 的 64 位权重读。总读量为两列 read_B 之和。`A/CP` 记录命令流。`B/2D` 保持独立。清单只回放单次投影。
 
-`make -C sw/ai check-rtl-debug` 可直接跑固定权重的 4+2 生成。`make -C sw/ai check-rtl CASE=prompt0` 运行导出后的训练样本，调用 `--tinygpt DIR`。同一 CP 和 RAM 贯穿全部投影，`--max-cycles` 是每次提交的等待上限。主机用 INT32 读回值推进模型，回退算子和计时口径见[联合推理](../../sw/ai/README.md)。
-
-运行 `make -C sw/ai check-sm-rtl-debug` 验证 C 级固定权重样例。导出后可运行 `python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify`。该入口使用独立的无波形构建 `build/ai/run_sim`。默认构建也可传入 `--tinygpt-sm DIR`，请求格式及性能口径见 [SM 前向](../../sw/ai/sm/README.md)。默认双 SM 注意力从镜像的不同入口追加 KV 和处理查询。用 `make -C sw/ai bench-attention` 查看五种模式的周期差异及 SM1 活动。
+[TinyGPT 推理](#tinygpt-推理)中，同一 CP 和 RAM 贯穿全部投影，`--max-cycles` 是每次提交的等待上限。默认双 SM 注意力从镜像的不同入口追加 KV 和处理查询。用 `make -C sw/ai bench-attention` 查看各模式的周期差异及 SM1 活动。
 
 `gemm` 统计 BUSY 拍数、执行乘加的拍数 `mac_cycles` 和有效 `macs`。`lane_pct` 分母是 `64 × mac_cycles`，`busy_pct_used` 分母是 `64 × busy`，后者包含装载和写回等待。`make -C sim/run-sim bench-gemm` 单独扫描阵列，输出 `build/gemm-sweep.csv`。`bench-gemv` 比较固定外积、仅合并、GEMV、装载重叠、GEMV 宽读、写回重叠和外积宽读七组配置，逐形状比较流量和周期。详见[阵列测试与成本](../../hw/rtl/tensor/README.md)。
 

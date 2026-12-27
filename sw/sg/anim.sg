@@ -1,0 +1,19 @@
+# 每个像素画条纹或菱形。画布边长是 2 的幂，mask 和 shift 由主机给出。
+kernel anim(n: int, stride: int, pixels: int[], frame: int,
+            mask: int, shift: int, radius: int, dark: int, light: int, box: int):
+
+    phase = frame * 4
+    bx = frame * 3
+    by = frame * 2
+
+    for i in parallel(n, stride):
+        x = i & mask
+        y = i >>> shift
+        color = dark
+        if ((x + y + phase) & 32) != 0:
+            color = light
+        dx = (x - bx) & mask
+        dy = (y - by) & mask
+        if dx + dy < radius:
+            color = box
+        pixels[i] = color

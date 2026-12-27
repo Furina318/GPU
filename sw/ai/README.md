@@ -1,17 +1,54 @@
 # TinyGPT 训练、推理与回归
 
-## 输入提示词
+## 快速开始
 
-在仓库根目录运行。默认使用本机已导出的 `sw/ai/build/run/prompt0/`，三个验证目录共享相同的模型和分词器。首次使用没有训练权重时，先按下节导出，或用下方的固定测试权重检查软硬件。
+本页命令默认从**仓库根目录**执行。已经在 `sw/ai/` 时，`make -C sw/ai infer` 简写为 `make infer`，`python3 sw/ai/infer.py` 简写为 `python3 infer.py`。
 
 ```bash
+make -C sw/ai help          # 查看终端模型目录、缺少的文件和启动命令
+make -C sw/ai help-bench    # 查看构建、验证和性能测试
+```
+
+### 第一次运行，没有训练权重
+
+克隆仓库后即可用固定权重检查硬件路径。准备 Python 3、Make、cpp、C++17 编译器和 [Linux Kconfig 的 conf](../../docs/CONFIG.md)。RTL 另需 Verilator。下列命令会自动构建，不需要安装训练依赖。
+
+```bash
+make -C sw/ai test-sm              # 先用 C++ 指令模拟器检查计算、输入边界和显示
+make -C sw/ai check-sm-rtl-debug   # 再用 RTL 验证完整前向，输入 4 个 ID，生成 2 个 ID
+```
+
+RTL 末尾出现 `PASS 10 GEMM, 2 tokens, hidden, logits and KV` 和 `生成 ID 101 101` 表示这组固定输入通过。要自己输入英文，需要训练后导出的权重和分词器。没有现成模型时，按 [TinyStories 实验](#tinystories-实验) 从 `setup` 做到 `export`。
+
+### 已有模型，开始续写
+
+终端默认读取 `sw/ai/build/run/prompt0/` 下的 `manifest.json`、`weights.f32` 和 `tokenizer.json`。只有缺少 Python 分词依赖时才需运行 `make -C sw/ai setup-infer`。它会在 `sw/ai/build/venv` 安装依赖，模型文件由 `export` 生成。
+
+| 想做什么 | 从仓库根目录运行 | 运行后 |
+|---|---|---|
+| 在终端试一句 | `make -C sw/ai infer` | 输入 `Once upon a time`，按 Enter，贪心生成 |
+| 逐步查看采样结果 | `make -s -C sw/ai story STREAM=1 TOKENS=8` | 输入英文，等待续写逐步显示 |
+| 跑一次完整 RTL 推理 | `make -C sw/ai infer BACKEND=rtl TOKENS=1` | 输入 `Once`，等待预填充和第一个新 token |
+| 打开图形窗口 | `make -C sw/ai sdl` | 需要 SDL2 开发包和 pkg-config，Enter 提交，Esc 退出 |
+
+`infer`、`story`、`sdl` 默认使用指令模拟器并自动构建。加 `BACKEND=rtl` 切换为 [RTL 全系统仿真](../../sim/run-sim/README.md#tinygpt-推理)。`make -C sw/ai sim` 和 `make -C sw/ai rtl` 只构建程序。`TOKENS` 指新生成的 token 数，v1 模型下三个入口分别默认生成 16、48、32 个。
+
+**换模型**　Make 的相对路径从 `sw/ai/` 算起。`RUN=build/run128 CASE=prompt1` 组合成 `build/run128/prompt1`，也可用 `MODEL=/绝对路径/prompt1` 直接指定目录。`MODEL` 优先。SDL 默认优先选用 `build/run128`，详见 [SDL 显示](#sdl-显示)。直接调用 Python 时，`--model` 的相对路径从当前工作目录算起。
+
+**找结果**　普通终端推理会打印“本次目录”。到 `sw/ai/build/inference/<后端>-*/` 查看 `result.json` 和 `run.log`，RTL 另有 `perf.log`。`STREAM=1` 时日志保存在同一目录，终端只显示文本。SDL 使用临时目录，关闭后清理。
+
+## 输入提示词
+
+模型在英文故事上训练，适合续写短英文前缀。`infer.py` 可以直接读取一行文字或 UTF-8 文件，`--verify` 会用主机参考检查生成结果。
+
+```bash
+python3 sw/ai/infer.py --prompt 'Once' --tokens 2 --verify
 python3 sw/ai/infer.py --prompt 'Once upon a time, a little rabbit' --tokens 16 --verify
-make -C sw/ai infer
 python3 sw/ai/infer.py --prompt-file story.txt --tokens 8
 python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify
 ```
 
-已有导出模型但没有分词器依赖时，运行 `make -C sw/ai setup-infer`，只安装 tokenizers 及其依赖。第一条推理命令在当前检查点上生成 `Once upon a time, a little rabbit named Sally. She was very happy and she loved to play with her friends`。第二条会提示输入一行。已有[扩训权重](#扩大语料并评估续写)时，用 `make -C sw/ai story RUN=build/run128` 交互采样，或用 `make -C sw/ai infer RUN=build/run128` 贪心生成。两条命令都可用 `MODEL=目录` 指定单个导出目录。多行和含 Shell 特殊字符的文本可直接放进 UTF-8 文件。输入由 [infer.py](infer.py) 交给训练时的 ByteLevel BPE。模型在英文故事上训练，适合续写短英文前缀。
+第二条命令在已有检查点上生成过 `Once upon a time, a little rabbit named Sally. She was very happy and she loved to play with her friends`。多行和含 Shell 特殊字符的文本可直接放进 UTF-8 文件。输入由 [infer.py](infer.py) 交给训练时的 ByteLevel BPE。已有[扩训权重](#扩大语料并评估续写)时，用 `make -C sw/ai story RUN=build/run128` 交互采样，或用 `make -C sw/ai infer RUN=build/run128` 贪心生成。
 
 - 默认 `--backend sim` 运行 C++ 指令模拟器，执行与 RTL 相同的 SM 镜像和矩阵命令。第一次自动构建，后续增量构建。`--backend rtl` 使用 Verilator 逐周期运行整个 SoC，长请求可能需要数十分钟。可用 `--no-build` 复用已构建版本。
 - `--model DIR` 选择含 `manifest.json`、`weights.f32` 和 `tokenizer.json` 的导出目录。启动前核对文件哈希。文本模式可用训练环境中的 tokenizers。用 `--fixture` 读取导出的输入 ID，无需分词器。
@@ -185,7 +222,7 @@ make -C sw/ai test-prompt          # 已有导出模型和分词器时检查三�
 make -C sw/ai check-sm-rtl CASE=prompt0
 ```
 
-调试只需要 C++17、Make、cpp、Python 标准库和模拟器构建环境。RTL 另需 Verilator。无波形构建目录位于 `sim/run-sim/build/ai/`，与默认图形仿真隔离。固定样例可依次指定 `prompt0`、`prompt1`、`prompt2`。结果在对应的独立请求目录，不会改写训练记录或 B 级轨迹。
+默认无波形构建目录位于 `sim/run-sim/build/ai/`，与图形仿真隔离。`check-sm-rtl` 可用 `CASE=prompt0`、`prompt1`、`prompt2` 分别检查已导出的请求。结果在对应的独立请求目录，不会改写训练记录或 [B 级投影对照](#rtl-联合生成) 轨迹。
 
 ## TinyStories 实验
 

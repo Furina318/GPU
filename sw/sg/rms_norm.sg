@@ -1,0 +1,6 @@
+# 每个 warp 归一化一行，每行 WARP_SIZE 个 FP32 元素。
+kernel rms_norm(data: float[], epsilon: float):
+    i = thread_id()
+    x = data[i]
+    mean_square = warp_sum(x * x) / float(WARP_SIZE)
+    data[i] = x / sqrt(mean_square + epsilon)

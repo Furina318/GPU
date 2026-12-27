@@ -1,0 +1,4 @@
+# 固定颜色填充。沿用 clear 的前三个参数。
+kernel fill(n: int, color: int, stride: int):
+    for i in parallel(n, stride):
+        framebuffer[i] = color

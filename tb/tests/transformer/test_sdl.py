@@ -22,7 +22,7 @@ def check(model):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp)/"screen.argb"
         args = SimpleNamespace(model=model, tokens=4, backend="sim", display="overlap",
-                               ops="columns", norm="strict", div_slots=2, extra_fadd=False,
+                               schedule="pipeline", ops="columns", norm="strict", div_slots=2, extra_fadd=False,
                                verify=True, greedy=True, check_pixels=True, save_frame=dest)
         window = Window(1, False)
         try:
@@ -42,6 +42,15 @@ def check(model):
                     previous = pixels
                 else:
                     assert pixels == previous
+            # Same process, shorter input, then the original input. --verify
+            # checks the entire KV allocation, including rows beyond length.
+            proc = window.proc
+            state, short = infer_once(window, args, "Hi")
+            assert state == "done" and short != previous
+            state, again = infer_once(window, args, editor.text)
+            assert state == "done" and again == previous and window.proc is proc
+            log = next(Path(window.tmp.name).glob("*/run.log")).read_text()
+            assert "Reused SM image" in log
         finally:
             window.close()
     print("PASS editor, stop, close, repeat, serial and async SDL readback")

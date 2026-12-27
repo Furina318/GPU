@@ -59,23 +59,32 @@ public:
     uint32_t wrapped_at() const { return wrapped_at_; }
     uint32_t wrapped_words() const { return wrapped_words_; }
 
+    // Include the NOP at the end of the ring when the command must wrap.
+    uint64_t span(const cmd::Cmd& c) const {
+        const uint64_t bytes = c.words.size() * 4ull;
+        const uint64_t padded = bytes + padding(off(), bytes);
+        return padded <= room() ? padded : room() + bytes + padding(0, bytes);
+    }
+
     // 写一条命令(命令 + 回绕填充 + pad 填充)。poke 必须能写任意 4B 对齐的字。
     // 失败(剩余空间放不下填充 NOP)时返回 false, 详情见 error(); tail 不变。
     template <class Poke>
     bool push(const cmd::Cmd& c, Poke&& poke)
     {
         wrapped_ = false;
+        if (c.words.size() > size_/4) { error_ = "命令超过队列大小"; return false; }
         const uint32_t words = uint32_t(c.words.size());
         if (words < 2) { error_ = "命令至少 2 个字(CMDS §2.2)"; return false; }
         const uint32_t bytes = words * 4u;
 
         // pad 是先算出来的: 因为"够不够放"要按 命令+pad 一起算。
         // 补齐点由"命令结束后的环内偏移"决定(与 base 是否对齐无关)
-        uint32_t pad = pad_ ? (pad_ - ((off() + bytes) % pad_)) % pad_ : 0;
-        if (pad == 4) pad += pad_;          // 4 字节写不下 NOP(≥2 字)
+        uint32_t pad = padding(off(), bytes);
 
         // 回绕检查: 命令和它的 pad 都必须落在本圈之内
-        if (off() + bytes + pad > size_) {
+        if (uint64_t(bytes) + pad > room()) {
+            pad = padding(0, bytes);
+            if (uint64_t(bytes) + pad > size_) { error_ = "命令和填充超过队列大小"; return false; }
             if (!fill_to_end(poke)) return false;
         }
 
@@ -100,6 +109,11 @@ public:
     }
 
 private:
+    uint32_t padding(uint32_t offset, uint64_t bytes) const {
+        uint32_t pad = pad_ ? (pad_ - ((offset + bytes) % pad_)) % pad_ : 0;
+        return pad == 4 ? pad + pad_ : pad; // 4 字节放不下 NOP
+    }
+
     // 用一条 NOP 填满本圈剩余空间, 然后把 tail 绕回 base
     template <class Poke>
     bool fill_to_end(Poke&& poke)

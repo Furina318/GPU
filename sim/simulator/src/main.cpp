@@ -243,7 +243,8 @@ struct SimManifestBackend final : fe::Backend {
         for (const auto& kv : k.params) pwords[kv.first / 4] = kv.second;
         if (!pwords.empty() && !cp.submit_params(0, pwords, err)) return false;
         const uint32_t flags = k.has_flags ? k.flags : hdr.flags;
-        return cp.submit_launch(hdr.entry_off, k.warps, flags, cmd::SEM_NONE, cmd::SEM_NONE, err);
+        return cp.submit(cmd::launch(hdr.entry_off, k.warps, flags, cmd::SEM_NONE, cmd::SEM_NONE,
+                                     k.async ? cmd::kFlagAsyncLaunch : 0).words, err);
     }
     bool run(uint64_t max_cycles, std::string* err) override {
         cp.set_timeout_cycles(uint32_t(max_cycles));

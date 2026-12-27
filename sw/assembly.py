@@ -317,7 +317,7 @@ class Assembler:
 
         if mn in IMM_ALU:
             self.check_arity(ops, 3, mn)
-            imm = parse_imm(ops[2])
+            imm = HW["WARPS_PER_SM"] if ops[2] == "WARPS_PER_SM" else parse_imm(ops[2])
             if mn in SHIFTS:
                 if not 0 <= imm <= 31:
                     raise AsmError(f"移位量必须是 0..31: {imm}")

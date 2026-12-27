@@ -545,10 +545,8 @@ make -C sim/run-sim   run ARGS="--manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta"
 精灵随帧移动、颜色随帧变化,`FLUSH` 的 `sig=0` 打信号量供下一帧 `WAIT`;demo 内部带一份独立的 CPU
 参考模型做逐帧校验。它演示"应用怎么用 2D 引擎",验收基准仍是上面的清单。
 
-场景的几何、命令序列和参考模型都在 `sw/demo/gfx2d_scene.h`,不依赖模拟器头文件,所以同一份
-场景也能在 RTL 上跑:`make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"`。RTL 侧逐帧把
-这些命令推进 CP 命令环、由真实 2D 引擎执行并读回帧缓冲,用同一个 `gfx2d_scene::Ref` 逐像素比较,
-60 帧约 61 万拍(约 10173 拍/帧)。这样"模型/demo/RTL"三处对同一张画面的定义只有一份,不会漂移。
+场景的几何、命令序列和参考模型共用 [gfx2d_scene.h](../sw/demo/gfx2d_scene.h)。从仓库根目录执行
+`make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"`，RTL 测试台逐帧提交命令，读回帧缓冲并与 CPU 参考逐像素比较。
 
 ### 9.4 混合帧: 清单 v2(`sw/tests/hybrid_frame/`)
 
@@ -565,18 +563,11 @@ cmd    flush
 check  0x10000000 words=3072 file=hybrid_frame.golden
 ```
 
-`sw/tests/hybrid_frame/` 用它验证"2D 底 + shader 着色带 + 2D 精灵"的同一帧:两个后端产出
-同一张黄金图。清单只异步填充底部 36 行,顶部 12 行由 `clear` shader 全覆盖(stride=32),随后
-`BLIT` + `FLUSH`;顶部 shader 与底部 2D 写不相交,因此可以重叠。`FLUSH` 是 2D→`check`/CPU 的显式屏障。RTL 实测 9422 拍(相比最初同步全屏 FILL + shader + BLIT 的 14112 拍约 -33.2%;相比 Stage1 32-bit 的 12922 拍约 -27.1%)。要点:
+[混合帧清单](../sw/tests/hybrid_frame/hybrid_frame.kmeta)让 2D 引擎填充底部 36 行，`clear` 着色器覆盖顶部 12 行。两者写入区域互不相交，可以重叠执行。随后用 `BLIT` 合成精灵，执行 `FLUSH` 后再读回图像。
 
-- 2D 命令带 `cmd_flags[3]=ASYNC_2D` 时 CP 分发后立即推进 `HEAD`;下一条 2D/`WAIT`/`FENCE` 等它完成,
-  `LOAD_KERNEL`/`PARAMS`/`LAUNCH` 可继续,所以 2D 填充能与 kernel 加载/着色重叠。
-- 2D `FLUSH` 必须同步,用来保证所有 ROP 写缓冲已落到帧缓冲。
-- "调度器"的软件意义仍是:**为每道工序挑划算的执行单元,并减少重复固定开销**
-  (FB 寄存器只设一次、精灵常驻、多个 shader 工序合并成一次 `LOAD`),同时利用异步 2D 与 shader 的重叠。
-- 实测判据(64×48,`--warps 4`):2D `FILL` ≈ `1100+2.75N` 拍,shader `clear` ≈ `1750+3.5N` 拍
-  (含 690 拍 `LOAD`),2D `BLIT` ≈ 6.6 拍/像素 ⇒ 凡是引擎能表达的 fill/blit,2D 在**任何尺寸**都更快
-  (1.27–1.31×);shader 只用于引擎表达不了的工序(渐变、几何、逐像素算法)。
+- 2D 命令置 `cmd_flags[3]=ASYNC_2D` 时，CP 在分发后推进 `HEAD`。`LOAD_KERNEL`、`PARAMS` 和 `LAUNCH` 可以继续。下一条 2D 命令、`WAIT` 或 `FENCE` 会等待异步操作完成。
+- `FLUSH` 必须同步执行，保证 ROP 写缓冲已落到帧缓冲。若两道工序读写同一区域，应在依赖处显式同步。
+- 填充和位块复制优先用 2D 引擎。渐变、几何和自定义逐像素计算可用着色器。跨帧复用帧缓冲配置和精灵，避免重复加载。测量方法见[混合帧的异步收益](../sim/run-sim/PERF.md#混合帧的异步收益)。
 
 ---
 

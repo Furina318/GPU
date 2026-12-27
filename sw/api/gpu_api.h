@@ -36,6 +36,7 @@ public:
         port_.mmio_write(driver::kRegQueueSize, size);
         ring_ = driver::Ring(base, size, cmd::QUEUE_PAD);
         ring_.set_tail(base);
+        pending_ = 0;
         return true;
     }
 
@@ -43,6 +44,7 @@ public:
     void rewind()
     {
         ring_.rewind_local();
+        pending_ = 0;
         port_.mmio_write(driver::kRegCmdHead, ring_.base());
         port_.mmio_write(driver::kRegCmdTail, ring_.base());
     }
@@ -69,11 +71,21 @@ public:
 
     // 命令
 
+    // Single producer, synchronous flush. Never publish a full ring as HEAD == TAIL.
+    bool fits(const cmd::Cmd& c, uint32_t following_bytes = 0) const {
+        return pending_ + ring_.span(c) + following_bytes < ring_.size();
+    }
+
     // 只排队, 不敲门(调用方自己决定什么时候 flush)
     bool push(const cmd::Cmd& c)
     {
         err_.clear();
-        if (ring_.push(c, [this](uint32_t a, uint32_t v) { port_.poke(a, v); })) return true;
+        const auto bytes = ring_.span(c);
+        if (pending_ + bytes >= ring_.size()) { err_ = "命令环空间不足，请先提交"; return false; }
+        if (ring_.push(c, [this](uint32_t a, uint32_t v) { port_.poke(a, v); })) {
+            pending_ += bytes;
+            return true;
+        }
         err_ = ring_.error();
         return false;
     }
@@ -107,12 +119,18 @@ public:
     bool launch(const std::vector<uint32_t>& params,
                 uint16_t signal_id = cmd::SEM_NONE, uint16_t wait_id = cmd::SEM_NONE,
                 int num_warps = 0, uint32_t launch_flags = 0xFFFF'FFFFu,
-                uint32_t const_off = 0)
+                uint32_t const_off = 0, uint8_t command_flags = 0)
     {
-        if (!params.empty() && !push(cmd::params(const_off, params))) return false;
         const uint32_t warps  = num_warps > 0 ? uint32_t(num_warps) : warps_;
         const uint32_t flags  = (launch_flags == 0xFFFF'FFFFu) ? image_.flags : launch_flags;
-        return push(cmd::launch(image_.entry_off, warps, flags, signal_id, wait_id));
+        const auto call = cmd::launch(image_.entry_off, warps, flags, signal_id, wait_id, command_flags);
+        if (!params.empty()) {
+            auto p = cmd::params(const_off, params);
+            if (cmd::pack_line(p, call)) return push(p);
+            if (!fits(p, cmd::QUEUE_PAD)) { err_ = "命令环放不下 PARAMS 和 LAUNCH"; return false; }
+            if (!push(p)) return false;
+        }
+        return push(call);
     }
 
     // 追加一条 WAIT: 等 SEM[sem_addr] >= value(内核完成信号量的规范用法)
@@ -130,6 +148,7 @@ public:
         uint32_t st = 0;
         last_rc_ = driver::flush(port_, ring_.tail(), max_cycles, &st);
         last_status_ = st;
+        if (!last_rc_) pending_ = 0;
         return last_rc_;
     }
 
@@ -153,6 +172,7 @@ private:
     driver::ImageHeader image_;
     std::string     err_;
     uint32_t        warps_ = 4;
+    uint32_t        pending_ = 0;
     int             last_rc_ = 0;
     uint32_t        last_status_ = 0;
 };

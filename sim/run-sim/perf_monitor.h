@@ -84,6 +84,9 @@ class Monitor {
     std::string path, mode, name;
     bool quiet;
     uint64_t cycles = 0, sm_busy = 0, gfx_busy = 0, overlap = 0;
+    uint64_t launches = 0, completions = 0, startup = 0, drain = 0, idle = 0, sm_gemm = 0;
+    unsigned selected = 0;
+    bool ran = false;
     Sm sm[2];
     Axi a[4], b, weights;
     Snapshot start;
@@ -101,7 +104,7 @@ class Monitor {
     }
 
 public:
-    uint64_t frames = 0;
+    uint64_t frames = 0, doorbells = 0, polls = 0;
     uint64_t gemm_busy = 0, mac_cycles = 0, macs = 0;
     // The TinyGPT command trace reports aggregate reads in 32-bit words.
     Axi gemm_bus() const {
@@ -133,7 +136,25 @@ public:
         const bool any_sm = r.gpu_system__DOT__u_core0__DOT__warp_run ||
                             r.gpu_system__DOT__u_core1__DOT__warp_run;
         const bool gfx = r.gpu_system__DOT__cp_twod_status & 1;
-        gemm_busy += r.gpu_system__DOT__gemm_status & 1;
+        const bool gemm = r.gpu_system__DOT__gemm_status & 1;
+        gemm_busy += gemm;
+        sm_gemm += any_sm && gemm;
+        idle += !any_sm && !gemm && !gfx;
+        // LAUNCH is a single pulse even when both SMs are selected. Done
+        // remains high until the next launch, so ignore it on that pulse.
+        if (r.gpu_system__DOT__cp_launch_valid) {
+            selected = r.gpu_system__DOT__cp_launch_valid;
+            ++launches;
+            ran = false;
+        } else if (selected && (r.gpu_system__DOT__cp_sm_done & selected) == selected) {
+            selected = 0;
+            ++completions;
+        }
+        if (selected) {
+            ran |= any_sm;
+            startup += !ran;
+            drain += ran && !any_sm;
+        }
         if (r.gpu_system__DOT__u_gemm__DOT__mac_valid) {
             ++mac_cycles;
             macs += r.gpu_system__DOT__u_gemm__DOT__tm * r.gpu_system__DOT__u_gemm__DOT__tn
@@ -185,6 +206,9 @@ public:
             << " neither=" << cycles - (sm_busy + gfx_busy - overlap)
             << " shared_extra=" << end.conflicts - start.conflicts
             << " cmd_hit=" << end.hits - start.hits << " cmd_miss=" << end.misses - start.misses;
+        out << "\nschedule: launches=" << launches << " completions=" << completions
+            << " startup=" << startup << " drain=" << drain << " engines_idle=" << idle
+            << " sm_gemm=" << sm_gemm << " doorbells=" << doorbells << " polls=" << polls;
         if (gemm_busy)
             out << "\ngemm: busy=" << gemm_busy << " mac_cycles=" << mac_cycles
                 << " macs=" << macs << " lane_pct=" << pct(macs, 64*mac_cycles)

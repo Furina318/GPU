@@ -19,6 +19,38 @@ python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify
 - 每个请求新建 `build/inference/<后端>-<随机后缀>/`，也可用 `--output DIR` 更换父目录。这里保留原文、ID 和生成文本的 `result.json`、日志、指向模型的符号链接及[设备记录](sm/README.md)。要保留可重放结果，请同时保留导出目录。
 - `--verify` 额外保存每笔 INT32、各层输出和 KV，在生成后逐位对照同算法标量参考，另报相同前缀下原生数学库的 logits 误差与 ID 差异。正常推理不读回中间张量。
 
+### 命令调度和常驻推理
+
+终端和 SDL 默认使用 `--schedule pipeline`，Makefile 对应 `SCHEDULE=pipeline`。在 v1、`columns`、每 SM 4 个 warp 槽下生效，其他配置自动沿用 `batch`。预填充合并多行归一化与量化，`dual` 和 `history` 直接写入 KV。输入超过 8 行时，第一块 FFN 的还原、GELU 和量化与第二块矩阵乘法重叠。单行 strict 把下一次归一化和打包合入嵌入或残差回写。详见[融合入口与数据依赖](sm/README.md#流水调度)。
+
+| 调度 | 用途 |
+|---|---|
+| `pipeline` | 在依赖允许时融合算子并重叠 SM、GEMM。仅在队列空间不足、回读或采样时等待 |
+| `batch` | 使用原算子序列，预填充每层提交一次，单行每两层提交一次，队列接近满时提前提交 |
+| `immediate` | 原算子逐个提交，便于定位单个内核的周期 |
+
+`--verify` 会在复用缓冲区前等待回读，两端请使用相同的验证选项。`device/operations.tsv` 保留每次实际调用的顺序和 warp 数。批量提交只在末行记录 `batch_cycles`，逐算子的 `cycles` 留空。`result.json` 中的 `compute_waits` 不含装载和最后一次显示刷新。RTL 的 `logical_projections` 统计模型投影数，`gemm_commands` 统计分块后的实际矩阵命令数，`schedule_counters.sm_gemm` 是两个引擎同时工作的周期数。
+
+从仓库根目录复测 [RTL 流水调度](PERF.md#118-单行-gemv-与四个-warp-协作)。两个目标固定使用 v1、history、columns、strict，关闭显示。
+
+- `bench-pipeline` 用 MODEL 下的 `request.txt` 对比 batch 与 pipeline，默认生成 16 个 token。
+- `bench-decode` 只取第一个输入 ID，默认生成 2 个 token，首次前向和后续解码都走单行路径。两侧使用相同的四 warp 归一化，仅改变 GEMV 与后处理是否重叠。
+
+两侧核对输入、镜像、逻辑投影、矩阵流量、ID 和 logits。分段重读的激活单列为 `extra_activation_read_B`，结果写入打印目录下的 `summary.json`。加 `VERIFY=1` 时额外逐字节核对 INT32、每层隐藏状态和 KV，并用标量参考检查两次输出。
+
+```bash
+make -C sw/ai bench-pipeline TOKENS=16
+make -C sw/ai bench-pipeline TOKENS=2 VERIFY=1
+make -C sw/ai bench-decode
+python3 sw/ai/bench_pipeline.py --report "$DIR"  # DIR 为上一次打印的目录
+```
+
+SDL 连续按 Enter 会复用设备、模型、SM 镜像和字形。每次提交独立重置采样器、上下文长度与光标，按上一帧的实际像素更新输入和背景。Esc 中断正在运行的任务时会销毁会话。终端也可测试常驻路径，逐行输入 JSON 字符串，收到 `done` 后可读取输出。后续请求覆盖同一目录里的设备结果。
+
+```bash
+printf '"Hi"\n"A"\n"Hi"\n' | python3 sw/ai/infer.py --resident --tokens 1 --screen --display overlap
+```
+
 ### SDL 显示
 
 项目已有 SDL2 时直接运行。构建使用 C++17、pkg-config、SDL2 开发包和 Python 3。点阵字库随代码提供，使用现有推理环境中的 tokenizers。无浏览器、网络服务或 SDL_ttf 依赖。
@@ -49,7 +81,7 @@ make -C sw/ai test-display-rtl
 SDL_VIDEODRIVER=dummy make -C sw/ai sdl SCALE=1 TOKENS=8 SDL_ARGS='--once --check-pixels --verify --save-frame build/demo.argb'
 ```
 
-终端入口 `infer.py` 默认关闭显示。`--display serial|overlap` 只生成输出区域的矩形。加 `--screen` 还会上传输入和背景，生成 `device/screen.argb`。`--events` 输出 JSON Lines，含输入、token、回读像素、翻页和最终计数。`--stream` 仍只打印文本。以下命令用于[混合显示对照](../../docs/TINYGPT.md#115-宽读融合与混合显示)，完整帧的上板接口见 [FPGA 显示约定](../../fpga/README.md#推理显示帧)。
+终端入口 `infer.py` 默认关闭显示。`--display serial|overlap` 只生成输出区域的矩形。加 `--screen` 还会上传输入和背景，生成 `device/screen.argb`。`--events` 输出 JSON Lines，含输入、token、回读像素、翻页和最终计数。`--stream` 仍只打印文本。以下命令用于[混合显示对照](PERF.md#115-宽读融合与混合显示)，完整帧的上板接口见 [FPGA 显示约定](../../fpga/README.md#推理显示帧)。
 
 ```bash
 python3 sw/ai/infer.py --prompt 'Spot. Spot saw the shiny car and said, "W' --tokens 16 --backend rtl --display overlap --verify --events
@@ -93,7 +125,7 @@ make -C sw/ai bench-attention PRESET=v1   # 4 层，3 个输入和 2 个输出�
 
 ### 其余算子模式
 
-默认 `--ops columns` 保留单行 LayerNorm 与量化融合。v1 单行的两次独立量化改为按列分工，注意力输出用一个 SM 的四个 warp，FFN 下投影用两个 SM 的八个 warp。选择 `--ops fused` 可回到按行量化。多行预填充和 debug 沿用原有分工，详见[分工规则](sm/README.md#其余算子的分工)。`--ops single` 全部使用单 warp，`gelu` 只并行 GELU，`multi` 在 SM0 上并行四项。注意力由 `--attention` 单独控制。
+默认 `--ops columns` 保留单行 LayerNorm 与量化融合。v1 单行的两次独立量化改为按列分工，注意力输出用一个 SM 的四个 warp，FFN 下投影用两个 SM 的八个 warp。选择 `--ops fused` 可回到按行量化。多行预填充取决于调度模式，debug 沿用按行分工，详见[分工规则](sm/README.md#其余算子的分工)。`--ops single` 全部使用单 warp，`gelu` 只并行 GELU，`multi` 在 SM0 上并行四项。注意力由 `--attention` 单独控制。
 
 ```bash
 make -C sw/ai bench-ops
@@ -118,6 +150,8 @@ RTL 默认每 SM 两个除法槽。`--div-slots 4` 使用独立的 `ai-div4` 构
 `--norm strict` 默认从左到右累加，兼容旧请求。`--norm tree` 用一个 warp 执行固定的求和树。`--norm fast` 让同一 SM 的四个 warp 各处理 32 列，执行同一棵树。后两种模式要求 v1 以及 `--ops fused` 或 `--ops columns`，仅改变单行 128 列的融合调用。多行预填充保留按行并行，词表投影前的末行可以使用 fast。详见[归约次序和共享区布局](sm/README.md#单行树形归约)。
 
 `--verify` 使用所选顺序逐位检查 INT32、隐藏状态、KV、logits 和生成 ID。两种树形模式应相同。相对 strict，舍入差异可能改变长序列生成结果。要求复现旧记录时请保留 strict。
+
+`bench-norm` 的 `residual_norm` 行覆盖流水解码的四 warp 严格归一化，包含残差写回。比较不同版本时用 `active` 查看 SM 活跃周期，`barrier` 是各 warp 等待周期之和。
 
 ```bash
 make -C sw/ai check-sm NORM=fast

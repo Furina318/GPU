@@ -203,7 +203,8 @@ def cases(backend):
         add("fst", ["--image", "clear", "--fst", "{work}/wave.fst"],
             files=[("wave.fst", 1)])
         add("vcd", ["--image", "clear", "--vcd", "{work}/wave.vcd"], rc=1, err="trace")
-        add("box", ["--image", "anim", "--box", "8", "--no-check"])
+        add("box", ["--image", "anim", "--box", "8"], out="半径 8")
+        add("box-param", ["anim", "--box", "8", "--param", "24=5"], out="半径 5")
         add("scene", ["--scene", "gfx2d", "--frames", "2", "--quiet"], out="校验通过", timeout=600)
         add("scene-unknown", ["--scene", "bogus"], rc=1, err="未知场景")
         add("scene-mutex", ["--scene", "gfx2d", "--image", "clear"], rc=1, err="不能和")

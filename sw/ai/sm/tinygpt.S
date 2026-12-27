@@ -13,8 +13,13 @@ j gather_scores
 j norm_tree
 j post_gelu
 j quant_columns
+j ffn_rows
+j residual_norm
+j embed_norm
+j post_kv
+j post_stream
 
-; ids, embedding INT8, embedding scales, position, X, rows, width
+; ids, embedding INT8, embedding scales, position, X, rows, width, warps
 embed:
     lui r31, CONST_BASE_HI
     ld.g r1, 0(r31)
@@ -24,6 +29,17 @@ embed:
     ld.g r5, 16(r31)
     ld.g r6, 20(r31)
     ld.g r7, 24(r31)
+    ld.g r25, 28(r31)
+    wmov r24, wid
+    slli r26, r7, 2
+    slli r27, r24, 2
+    add r1, r1, r27
+    sub r6, r6, r24
+    imad r4, r24, r26, r4
+    imad r5, r24, r26, r5
+    addi r27, r25, -1
+    mul r26, r26, r27
+    slli r27, r25, 2
     tmov r8, tid
     slli r9, r8, 2
     add r4, r4, r9
@@ -56,9 +72,11 @@ embed_group:
     setp.ne p1, r15, r0
     @p1 br.simt embed_group, embed_next
 embed_next:
-    addi r1, r1, 4
-    addi r6, r6, -1
-    setp.ne p1, r6, r0
+    add r1, r1, r27
+    add r4, r4, r26
+    add r5, r5, r26
+    setp.ltu p1, r25, r6
+    sub r6, r6, r25
     @p1 br.simt embed_row, embed_end
 embed_end:
     exit
@@ -67,9 +85,11 @@ embed_end:
 ; One warp per row. Each local slot owns 4 KiB, including sum8 scratch.
 norm_quant:
     addi r30, r0, 1
+    wmov r24, wid
     j norm_begin
 norm:
     mov r30, r0
+    wmov r24, wid
 norm_begin:
     lui r31, CONST_BASE_HI
     ld.g r1, 0(r31)
@@ -81,7 +101,6 @@ norm_begin:
     ld.g r7, 76(r31)
     ld.g r8, 64(r31)
     ld.g r25, 24(r31)
-    wmov r24, wid
     andi r21, r24, 3
     slli r21, r21, 12
     sub r5, r5, r24
@@ -91,9 +110,12 @@ norm_begin:
     add r1, r1, r9
     add r2, r2, r9
     i2f r10, r6
+    setp.ne p2, r30, r0
+    mov r23, r6
     slli r6, r6, 2
     imad r1, r24, r6, r1
-    imad r2, r24, r6, r2
+    @!p2 mov r23, r6
+    imad r2, r24, r23, r2
     addi r26, r25, -1
     mul r26, r26, r6
     ; r9/r12 include the warp-private offset. Gamma and beta are shared
@@ -172,7 +194,7 @@ norm_next:
 norm_end:
     exit
 
-; Single 128-channel row. Keep the affine output in this warp's scratch,
+; One 128-channel row per warp. Keep the affine output in private scratch,
 ; accumulate abs maxima and reuse the exact quantization/packing path.
 ; Argument 1 is packed A and argument 7 is the scale destination.
 affine_pack:
@@ -189,18 +211,20 @@ affine_pack_loop:
 affine_peak:
     mov r15, r22
     ld.g r3, 28(r31)
-    mov r4, r25
-    slli r10, r9, 2
+    slli r4, r24, 2
+    add r3, r3, r4
+    sub r10, r9, r21
+    slli r10, r10, 2
+    add r10, r10, r21
     add r13, r10, r6
     ld.g r6, 80(r31)
     ld.g r7, 72(r31)
-    mov r27, r0
-    mov r28, r0
     j peak_reduce
 
 ; input, packed A, row scales, rows, K, warps. K multiple of 32.
 ; One writer per packed word. Adding 1.5*2^23 rounds to nearest even.
 quant:
+    mov r30, r0
     lui r31, CONST_BASE_HI
     ld.g r1, 0(r31)
     ld.g r2, 4(r31)
@@ -291,19 +315,39 @@ pack_loop:
     setp.ne p1, r14, r13
     @p1 br.simt pack_loop, quant_next
 quant_next:
+    ; Fused producers share the packer. Each row reuses a private slot.
+    setp.ne p1, r30, r0
+    @p1 br.simt norm_pack_next, quant_end
     add r1, r1, r27
     add r2, r2, r26
     add r3, r3, r28
     setp.ltu p1, r25, r4
     sub r4, r4, r25
     @p1 br.simt quant_row, quant_end
+    exit
+norm_pack_next:
+    add r24, r24, r25
+    setp.ltu p1, r25, r5
+    @!p1 br.simt quant_end, quant_end
+    addi r11, r0, 1
+    setp.eq p1, r30, r11
+    @p1 br.simt norm_begin, quant_end
+    j ffn_restart
 quant_end:
     exit
 
 ; INT32 C, activation scales, weight scales, bias or 0, residual or 0,
-; output, rows, N, warps. N is a multiple of 8 * warps.
+; output, rows, N, warps, optional KV base. N is a multiple of 8 * warps.
+; For a single-row stream the last three words are tail N, semaphore, ticket.
+post_stream:
+post_kv:
+    lui r31, CONST_BASE_HI
+    ld.g r30, 36(r31)
+    j post_begin
 post:
     lui r31, CONST_BASE_HI
+    mov r30, r0
+post_begin:
     ld.g r1, 0(r31)
     ld.g r2, 4(r31)
     ld.g r3, 8(r31)
@@ -350,7 +394,18 @@ post_group:
     add r9, r9, r18
     setp.ne p1, r9, r20
     @p1 br.simt post_group, post_end
-    j post_end
+    setp.eq p1, r30, r0
+    @p1 br.simt post_end, post_end
+    ld.g r11, 40(r31)
+    ld.g r12, 44(r31)
+    slli r30, r30, 2
+    add r20, r20, r30
+    mov r30, r0
+post_wait:
+    ld.g r13, 0(r11)
+    setp.ne p1, r13, r12
+    @p1 br.simt post_wait, post_group
+    j post_group
 post_prefill:
     ; Stage up to 128 activation scales in each warp's private 512 B.
     ; r19 = wid * 32. Load only the live lanes of the final group.
@@ -380,6 +435,23 @@ post_columns:
     mov r24, r6
     mov r25, r21
     add r26, r21, r7
+    mov r27, r8
+    setp.eq p1, r30, r0
+    @p1 br.simt post_rows, post_next
+    ; Split v1 prefill consumes only Q in work. Write K and V directly
+    ; into eight contiguous [128 positions x 32 channels] cache planes.
+    ; r9 is the byte offset within the interleaved QKV row.
+    addi r28, r0, 128
+    slli r29, r28, 2
+    setp.ltu p1, r9, r29
+    @p1 br.simt post_rows, post_next
+    mov r27, r28
+    sub r29, r9, r29
+    srli r29, r29, 7
+    slli r29, r29, 14
+    andi r24, r9, 127
+    add r24, r24, r29
+    add r24, r24, r30
 post_rows:
     ld.g r14, 0(r22)
     @p3 ld.g r17, 0(r23)
@@ -392,7 +464,7 @@ post_rows:
     st.g 0(r24), r14
     add r22, r22, r8
     add r23, r23, r8
-    add r24, r24, r8
+    add r24, r24, r27
     addi r25, r25, 4
     setp.ne p1, r25, r26
     @p1 br.simt post_rows, post_next
@@ -414,7 +486,22 @@ gelu:
 #undef GELU_LOOP
 #undef GELU_END
 
-; output, INT32 C, row scale, peaks, channel scales, bias
+; Packed down input, up C, up scales, down scales, channel scales, bias, rows.
+ffn_rows:
+    wmov r24, wid
+ffn_restart:
+#define POST_GELU
+#define FFN_ROWS
+#define GELU_LOOP ffn_loop
+#define GELU_END ffn_end
+#include "gelu.inc"
+#undef GELU_LOOP
+#undef GELU_END
+#undef FFN_ROWS
+#undef POST_GELU
+
+; output, INT32 C, row scale, peaks, channel scales, bias, first groups,
+; optional completion semaphore address and ticket
 post_gelu:
 #define POST_GELU
 #define GELU_LOOP post_gelu_loop
@@ -763,3 +850,4 @@ attn_end:
 #include "history.inc"
 
 #include "norm_tree.inc"
+#include "decode_norm.inc"

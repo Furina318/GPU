@@ -76,21 +76,32 @@ def image(root, entry):
 
 
 def run(root, rtl, mode, name, x, gamma, beta):
-    entry = "norm_quant" if mode == "strict" else "norm_tree"
-    warps = 4 if mode == "fast" else 1
+    decode = mode == "residual_norm"
+    entry = mode if decode else ("norm_quant" if mode == "strict" else "norm_tree")
+    warps = 4 if decode or mode == "fast" else 1
     stem = f"{name}_{mode}"
-    args = [0x80300000, 0x80280000, 0x80100000, 0x80101000, 1, 128, warps, 0x80360000]
+    src, packed, g, b, scale = 0x80300000, 0x80280000, 0x80100000, 0x80101000, 0x80360000
+    args = [src, packed, g, b, 1, 128, warps, scale]
+    inputs = {src: x, g: gamma, b: beta}
+    checks = dict(zip((packed, scale), reference(x, gamma, beta, mode in ("tree", "fast"))))
+    if decode:
+        # C = 0 and unit scales preserve X exactly. Check the residual store
+        # as well as the four cooperating warps' packed row and shared scale.
+        c, weights, bias = 0x802c0000, 0x80102000, 0x80103000
+        args = [c, weights, bias, scale, src, packed, g, b, scale]
+        inputs.update({c: [0.]*128, weights: [1.]*128, bias: [0.]*128, scale: [1.]})
+        checks[src] = struct.pack("<128f", *x)
     lines = ["schema 2", "name "+stem]
-    for addr, row in zip((args[0], args[2], args[3]), (x, gamma, beta)):
+    for addr, row in inputs.items():
         path = root / f"{name}-{addr}.dat"
-        path.write_bytes(struct.pack("<128f", *row))
+        path.write_bytes(struct.pack(f"<{len(row)}f", *row))
         lines.append(f"mem {addr:#x} file={path.name}")
     lines.append(f"image {entry}.bin")
-    args.extend([0]*8)
+    args.extend([0]*(16-len(args)))
     args.extend(struct.unpack("<5I", struct.pack("<5f", 1., .5, 12582912., 1e-5, 127.)))
     lines.extend(f"param {4*i} {word:#x}" for i, word in enumerate(args))
     lines.append(f"launch warps={warps}")
-    for addr, data in zip((args[1], args[7]), reference(x, gamma, beta, mode != "strict")):
+    for addr, data in checks.items():
         path = root / f"{stem}-{addr}.golden"
         path.write_bytes(data)
         lines.append(f"check {addr:#x} words={len(data)//4} file={path.name}")
@@ -166,7 +177,7 @@ def main():
     print(root, flush=True)
     check_sm_scope(root, args.rtl)
     ports = check_fp_issue(root, args.rtl)
-    for entry in ("norm_quant", "norm_tree"):
+    for entry in ("norm_quant", "norm_tree", "residual_norm"):
         image(root, entry)
     rows = []
     for case in cases():
@@ -174,6 +185,7 @@ def main():
         if runs[2]["active"] >= min(row["active"] for row in runs[:2]):
             raise RuntimeError(f"four warps did not reduce latency for {case[0]}")
         rows.extend(runs)
+        rows.append(run(root, args.rtl, "residual_norm", *case))
     with (root / "summary.csv").open("w") as out:
         writer = csv.DictWriter(out, fieldnames=rows[0])
         writer.writeheader()

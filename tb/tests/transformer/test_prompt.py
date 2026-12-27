@@ -88,6 +88,10 @@ def check(model, out):
     if (a["ops"], b["ops"]) != ("single", "columns"):
         raise AssertionError("operator mode differs from request")
     assert b["norm"] == "strict" and not b["extra_fadd"]
+    assert b["schedule"] == "pipeline"
+    for schedule in ("batch", "immediate"):
+        other = generate(*options, "--schedule", schedule)
+        assert other["schedule"] == schedule and other["generated_ids"] == b["generated_ids"]
     tree = generate(*options, "--norm", "tree", "--verify")
     fast = generate(*options, "--norm", "fast", "--verify")
     assert tree["norm"] == "tree" and fast["norm"] == "fast"

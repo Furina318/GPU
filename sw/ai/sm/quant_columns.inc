@@ -46,6 +46,7 @@ columns_scan:
     ld.g r17, 32(r20)
     ld.g r18, 64(r20)
     ld.g r19, 96(r20)
+columns_local:
     st.s 0(r22), r16
     st.s 32(r23), r17
     st.s 64(r25), r18

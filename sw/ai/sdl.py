@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 
 class Window:
     def __init__(self, scale, fullscreen):
+        self.proc = self.tmp = self.command = None
         lib = self.lib = ct.CDLL(str(HERE/"build/sdl_window.so"))
         lib.monitor_open.argtypes = [ct.c_int]*4
         lib.monitor_event.argtypes = [ct.c_int]
@@ -36,7 +37,38 @@ class Window:
     def event(self, busy):
         return self.lib.monitor_event(15 if busy else 200).decode("utf-8", "replace")
 
+    def request(self, args, prompt):
+        cmd = [sys.executable, HERE/"infer.py", "--no-build", "--events", "--screen",
+               "--display", args.display, "--resident",
+               "--backend", args.backend, "--model", args.model, "--tokens", str(args.tokens),
+               "--schedule", args.schedule, "--ops", args.ops, "--norm", args.norm, "--div-slots", str(args.div_slots)]
+        if args.extra_fadd:
+            cmd.append("--extra-fadd")
+        if args.verify:
+            cmd.append("--verify")
+        if not args.greedy:
+            cmd.extend(["--temperature", "0.55", "--top-p", "0.9", "--no-repeat-ngram", "4"])
+        if self.command != cmd or self.proc.poll() is not None:
+            self.stop()
+            self.tmp = tempfile.TemporaryDirectory(prefix="minigpu-sdl-")
+            self.proc = subprocess.Popen([*cmd, "--output", self.tmp.name], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, start_new_session=True)
+            self.command = cmd
+            os.set_blocking(self.proc.stdout.fileno(), False)
+        self.proc.stdin.write((json.dumps(prompt)+"\n").encode())
+        self.proc.stdin.flush()
+        return self.proc, Path(self.tmp.name)
+
+    def stop(self):
+        if self.proc:
+            finish_child(self.proc)
+            self.proc = self.command = None
+        if self.tmp:
+            self.tmp.cleanup()
+            self.tmp = None
+
     def close(self):
+        self.stop()
         self.lib.monitor_close()
 
 
@@ -81,6 +113,7 @@ def finish_child(proc):
         except ProcessLookupError:
             pass
     proc.wait()
+    proc.stdin.close()
     proc.stdout.close()
 
 
@@ -88,76 +121,69 @@ def infer_once(window, args, prompt):
     """Service SDL while the child produces newline-delimited device events."""
     pixels, _ = monitor(prompt)
     window.draw(pixels)
-    with tempfile.TemporaryDirectory(prefix="minigpu-sdl-") as tmp:
-        cmd = [sys.executable, HERE/"infer.py", "--no-build", "--events", "--screen",
-               "--display", args.display, "--output", tmp, "--prompt="+prompt,
-               "--backend", args.backend, "--model", args.model, "--tokens", str(args.tokens),
-               "--ops", args.ops, "--norm", args.norm, "--div-slots", str(args.div_slots)]
-        if args.extra_fadd:
-            cmd.append("--extra-fadd")
-        if args.verify:
-            cmd.append("--verify")
-        if not args.greedy:
-            cmd.extend(["--temperature", "0.55", "--top-p", "0.9", "--no-repeat-ngram", "4"])
+    complete = False
+    try:
+        proc, tmp = window.request(args, prompt)
         print(f"\n{args.backend}  {args.norm}  {args.display}  {args.tokens} tokens", flush=True)
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, start_new_session=True)
         pending = b""
         result = None
         frames = 0
-        try:
-            os.set_blocking(proc.stdout.fileno(), False)
-            while True:
-                action = window.event(True)
-                if action in ("quit", "escape"):
-                    print("推理已取消")
-                    return action, pixels
-                if action == "draw":
+        while result is None:
+            action = window.event(True)
+            if action in ("quit", "escape"):
+                print("推理已取消")
+                return action, pixels
+            if action == "draw":
+                window.draw(pixels)
+            try:
+                chunk = os.read(proc.stdout.fileno(), 16384)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            lines = (pending + chunk).split(b"\n")
+            pending = lines.pop()
+            for line in lines:
+                e = json.loads(line)
+                if e["event"] == "start":
+                    print(f"输入 {e['inputs']} tokens，正在预填充…", flush=True)
+                elif e["event"] == "token":
+                    cost = f"  {e['cycles']:,} cycles" if e["cycles"] else ""
+                    print(f"{e['index']+1:3}  ID={e['token']:4}  GEMM={e['gemm']:4}  "
+                          f"SM={e['sm']:4}{cost}", flush=True)
+                elif e["event"] == "clear":
+                    clear_output(pixels, e["y"])
                     window.draw(pixels)
-                try:
-                    chunk = os.read(proc.stdout.fileno(), 16384)
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    break
-                lines = (pending + chunk).split(b"\n")
-                pending = lines.pop()
-                for line in lines:
-                    e = json.loads(line)
-                    if e["event"] == "start":
-                        print(f"输入 {e['inputs']} tokens，正在预填充…", flush=True)
-                    elif e["event"] == "token":
-                        cost = f"  {e['cycles']:,} cycles" if e["cycles"] else ""
-                        print(f"{e['index']+1:3}  ID={e['token']:4}  GEMM={e['gemm']:4}  "
-                              f"SM={e['sm']:4}{cost}", flush=True)
-                    elif e["event"] == "clear":
-                        clear_output(pixels, e["y"])
-                        window.draw(pixels)
-                    elif e["event"] == "frame":
-                        x, y, masks = e["x"], e["y"], bytes.fromhex(e["bits"])
-                        draw_columns(pixels, x, y, masks)
-                        window.draw(pixels, x, y, len(masks), 8)
-                        frames += 1
-                    elif e["event"] == "done":
-                        result = e
-            if proc.wait() or not result or frames != args.tokens:
-                for log in Path(tmp).glob("*/run.log"):
-                    print(log.read_text()[-500:], file=sys.stderr)
-                raise RuntimeError("推理未完成，请检查终端提示")
-            raw = next(Path(tmp).glob("*/device/screen.argb")).read_bytes()
-            if raw != pixels.tobytes():
-                raise RuntimeError("SDL 像素与设备帧不一致")
-            if args.check_pixels and window.lib.monitor_check(pixels.buffer_info()[0]):
-                raise RuntimeError("SDL 渲染器回读与设备帧不一致")
-            if args.save_frame:
-                args.save_frame.write_bytes(raw)
-            print(f"{result['seconds']:.3f} s  {frames} 次局部更新  整帧一致", flush=True)
-            if result["rtl"]:
-                r = result["rtl"]
-                print(f"RTL 总周期 {r['total_cycles']:,}  预填充 {r['prefill_cycles']:,}  "
-                      f"SM 与 2D 重叠 {r['display']['overlap_cycles']:,} 周期", flush=True)
-            return "done", pixels
-        finally:
-            finish_child(proc)
+                elif e["event"] == "frame":
+                    x, y, masks = e["x"], e["y"], bytes.fromhex(e["bits"])
+                    draw_columns(pixels, x, y, masks)
+                    window.draw(pixels, x, y, len(masks), 8)
+                    frames += 1
+                elif e["event"] == "done":
+                    result = e
+        if not result or frames != args.tokens:
+            for log in Path(tmp).glob("*/run.log"):
+                print(log.read_text()[-500:], file=sys.stderr)
+            raise RuntimeError("推理未完成，请检查终端提示")
+        raw = next(Path(tmp).glob("*/device/screen.argb")).read_bytes()
+        if raw != pixels.tobytes():
+            raise RuntimeError("SDL 像素与设备帧不一致")
+        if args.check_pixels and window.lib.monitor_check(pixels.buffer_info()[0]):
+            raise RuntimeError("SDL 渲染器回读与设备帧不一致")
+        if args.save_frame:
+            args.save_frame.write_bytes(raw)
+        state = "复用模型" if result["reused"] else "首次装载"
+        print(f"{state}  {result['seconds']:.3f} s  {result['waits']} 次计算同步  "
+              f"{frames} 次局部更新  整帧一致", flush=True)
+        if result["rtl"]:
+            r = result["rtl"]
+            print(f"RTL 总周期 {r['total_cycles']:,}  预填充 {r['prefill_cycles']:,}  "
+                  f"SM 与 2D 重叠 {r['display']['overlap_cycles']:,} 周期", flush=True)
+        complete = True
+        return "done", pixels
+    finally:
+        if not complete:
+            window.stop()
 
 
 def main():
@@ -166,6 +192,7 @@ def main():
     parser.add_argument("--backend", choices=("sim", "rtl"), default="sim")
     parser.add_argument("--tokens", type=int, default=32)
     parser.add_argument("--display", choices=("serial", "overlap"), default="overlap")
+    parser.add_argument("--schedule", choices=("immediate", "batch", "pipeline"), default="pipeline")
     parser.add_argument("--ops", default="columns")
     parser.add_argument("--norm", default="strict")
     parser.add_argument("--div-slots", type=int, default=2)

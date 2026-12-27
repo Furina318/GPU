@@ -9,27 +9,31 @@
 ; 画布要求: 方形、边长 W 是 2 的幂 ⇒ 用 and/srl 从像素号取出 x/y(非 2 的幂要 divu, 每像素多好几拍)。
 ; 驱动契约: stride_elems 必须严格等于 num_warps*8(理由同 clear.s); 同一份镜像可反复 LAUNCH。
         lui   r9,  CONST_BASE_HI
-        ; warp 私有的 32B 常量暂存。8 个 lane 合并读取一行，再在片上广播。
+        ; 每个 SM 由第一个 warp 合并读两行常量。bar.sm 只等本 SM
+        ; 的参与者，第二个 SM 即使只分到一个 warp 也能独立完成。
         tmov  r16, tid
         wmov  r17, wid
-        slli  r2, r17, 5
+        addi  r2, r0, WARPS_PER_SM
+        setp.eq p1, r17, r0
+        @p1   mov r2, r0
+        setp.eq p1, r17, r2
         slli  r1, r16, 2
         add   r3, r9, r1
-        add   r1, r2, r1
-        ld.g  r4, 0(r3)
-        st.s  0(r1), r4
-        ld.s  r10, 0(r2)          ; N
-        ld.s  r11, 4(r2)          ; stride_elems
-        ld.s  r12, 8(r2)          ; fb_base
-        ld.s  r13, 12(r2)         ; frame
-        ld.s  r22, 16(r2)         ; W_mask
-        ld.s  r25, 20(r2)         ; H_shift
-        ld.s  r31, 24(r2)         ; box_size
-        ld.s  r5, 28(r2)          ; bg0
-        ld.g  r4, 32(r3)          ; 复用同一暂存区读取下一行常量
-        st.s  0(r1), r4
-        ld.s  r6, 0(r2)           ; bg1
-        ld.s  r4, 4(r2)           ; box_color
+        @p1   ld.g r4, 0(r3)
+        @p1   st.s 0(r1), r4
+        @p1   ld.g r4, 32(r3)
+        @p1   st.s 32(r1), r4
+        bar.sm
+        ld.s  r10, 0(r0)          ; N
+        ld.s  r11, 4(r0)          ; stride_elems
+        ld.s  r12, 8(r0)          ; fb_base
+        ld.s  r13, 12(r0)         ; frame
+        ld.s  r22, 16(r0)         ; W_mask
+        ld.s  r25, 20(r0)         ; H_shift
+        ld.s  r31, 24(r0)         ; box_size
+        ld.s  r5, 28(r0)          ; bg0
+        ld.s  r6, 32(r0)          ; bg1
+        ld.s  r4, 36(r0)          ; box_color
         slli  r17, r17, 3
         add   r16, r16, r17       ; idx = tid + wid*8
         slli  r18, r16, 2
@@ -61,15 +65,96 @@
         slli  r1, r20, 26
         add   r20, r20, r1        ; 同时推进条纹相位与 y
         mov   r15, r17            ; 本 warp 在当前列组内的起始像素
+        ; 4/8 warp 已受写带宽限制，保持同一指令流以共享取指。
+        addi  r1, r0, 16
+        setp.ltu p1, r1, r11
 column:
         and   r23, r16, r22       ; x
         srl   r24, r16, r25       ; y
         add   r1, r23, r24
         add   r1, r1, r7          ; 条纹相位
-        sub   r2, r24, r8         ; y - by
         ; r1 的高 6 位存条纹相位，符号位恰是原相位 bit 5。
         ; 低 26 位从非负 dy 开始，迭代中用 W-1 取模，不会向高位进位。
         slli  r1, r1, 26
+        mov   r21, r18            ; 当前列的首地址
+        mov   r17, r15
+        ipdom next_column
+        @p1   br.simt box_rows, next_column
+        ; 整个 warp 的 x 固定。如果起始 dx >= box_size，且 8 个 lane
+        ; 都不绕回 x 原点，整列只画背景。判定只用 warp 首像素，分支一致。
+        sub   r2, r15, r9
+        and   r2, r2, r22
+        setp.ltu p2, r2, r31
+        addi  r2, r2, 7
+        @p2   mov r2, r14          ; S > W_mask，强制走带块的分支
+        setp.ltu p2, r22, r2
+        ipdom next_column
+        @p2   br.simt box_rows, next_column
+stripes:
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        setp.lt p2, r1, r0
+        mov   r28, r5
+        @p2   mov r28, r6
+        st.g  0(r21), r28
+        add   r21, r21, r19
+        add   r1, r1, r20
+
+        add   r17, r17, r12
+        setp.ltu p3, r17, r10
+        ipdom next_column
+        @p3   br.simt stripes, next_column
+        j     next_column
+
+box_rows:
+        sub   r2, r24, r8         ; y - by
         and   r2, r2, r22
         or    r1, r1, r2
         sub   r3, r23, r9
@@ -77,8 +162,6 @@ column:
         setp.ltu p2, r31, r3
         sub   r3, r31, r3
         @p2   mov r3, r0            ; dy < max(box_size - dx, 0)
-        mov   r21, r18            ; 当前列的首地址
-        mov   r17, r15
 rows:
         ; 展开 8 步。每条 st.g 覆盖连续的 8 个像素，组内不需要边界检查。
         setp.lt p2, r1, r0

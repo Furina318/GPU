@@ -4,17 +4,18 @@
 //   1. 参数块: 布局(与内核常量区一一对应)与每帧怎么算
 //   2. 参考模型校验
 //   3. demo 特有选项
-// 其余样板 —— 选项解析、镜像加载(LOAD_KERNEL)、逐帧 PARAMS→LAUNCH→WAIT 循环、
+// 其余样板 —— 选项解析、镜像加载(LOAD_KERNEL)、逐帧 PARAMS→LAUNCH 循环、
 // 帧缓冲读回、--ascii/--ppm-dir/--view 三种显示、统计与限速 —— 全在本文件。
 //
 // 框架约定:
-//   - 一帧 = PARAMS(0, params) → LAUNCH(entry, warps, flags, signal_id=0) → WAIT(SEM[0] >= frame+1)
+//   - 单个同步内核在 doorbell 返回后即可读取。附加命令仍保留显式 WAIT。
 //   - signal_id=0 被框架占用: LAUNCH 完成时 SEM[0] += 1(CMDS §4.3), 出错不打信号量
 //   - 退出码: 0 正常 / 1 用法·命令错误 / 2 SM 架构错误 / 3 画面校验不符
 
 #pragma once
 
 #include "cp.hpp"
+#include "driver/cmd_builder.h"
 #include "log.hpp"
 #include "machine.hpp"
 #if defined(SIMU_HAVE_SDL)
@@ -55,6 +56,7 @@ struct Spec {
     std::function<std::string(int w, int h)> check_canvas;
     // 每帧参数块: 与内核常量布局一一对应(驱动契约: stride 类参数必须 = warps*8)
     std::function<std::vector<uint32_t>(const FrameCtx&)> params_for;
+    size_t static_words = 0; // 首帧后保持不变的常量前缀
     // 每帧的**附加命令**: 在 LAUNCH 之后、WAIT 之前提交。
     // 它们排在同一队列里 ⇒ 天然"等内核算完顶点再画",
     // 也应当用 wait_id 显式表达依赖。返回 false ⇒ 报错退出。
@@ -263,8 +265,9 @@ inline int run(int argc, char** argv, const Spec& spec) {
         else
             std::printf("  画布 %dx%d(= %d 像素), %d warp = %d 线程, 内核 %s\n",
                         o.w, o.h, o.w * o.h, o.warps, o.warps * WARP_SIZE, o.image.c_str());
-        std::printf("  每帧: %s\n", pure2d ? "2D 命令 → FLUSH(signal) → WAIT ⇒ 画面由 2D 引擎合成"
-                                          : "PARAMS → LAUNCH(signal) → WAIT ⇒ 画面由 shader 重算");
+        std::printf("  每帧: %s\n", pure2d ? "2D 命令 → FLUSH(signal) → WAIT"
+                                    : spec.extra_cmds ? "PARAMS → LAUNCH(signal) → 附加命令 → WAIT"
+                                                      : "PARAMS → LAUNCH(signal)");
         std::printf("  显示: %s%s%s\n", o.view ? "SDL 窗口 " : "", o.ascii ? "终端 ASCII " : "",
                     o.ppm_dir.empty() ? "" : ("PPM→" + o.ppm_dir).c_str());
         std::fflush(stdout);
@@ -295,8 +298,6 @@ inline int run(int argc, char** argv, const Spec& spec) {
     while (!quit && (o.frames == 0 || frame < uint32_t(o.frames))) {
         const Clock::time_point t0 = Clock::now();
 
-        // 一帧 = 三条命令(参数 → 启动 → 等待依赖)。signal_id=0 让 LAUNCH 完成时 SEM[0] += 1,
-        //    下一帧的 WAIT 等 SEM[0] >= frame+1 —— 这就是"顶点算完再跑下一步"的依赖写法。
         const FrameCtx ctx{frame, o.w, o.h, pure2d ? 0 : o.warps, fb};
         const std::vector<uint32_t> params = (pure2d || !spec.params_for) ? std::vector<uint32_t>{}
                                                                           : spec.params_for(ctx);
@@ -305,6 +306,12 @@ inline int run(int argc, char** argv, const Spec& spec) {
             // 纯 2D: 只有附加命令; 最后一条 2D 命令带 sig=0, 完成时 SEM[0] += 1
             submit_ok = spec.extra_cmds && spec.extra_cmds(cp, ctx, &err) &&
                         cp.submit_wait(cp.sem_base(), frame + 1, &err);
+        } else if (!spec.extra_cmds && !params.empty()) {
+            const size_t first = frame && spec.static_words < params.size() ? spec.static_words : 0;
+            auto args = gpu::cmd::params(4*first, {params.begin()+first, params.end()});
+            const auto launch = gpu::cmd::launch(entry, uint32_t(o.warps), flags, 0);
+            const bool packed = gpu::cmd::pack_line(args,launch);
+            submit_ok = cp.submit(args.words,&err) && (packed || cp.submit(launch.words,&err));
         } else {
             submit_ok = !params.empty() && cp.submit_params(0, params, &err) &&
                         cp.submit_launch(entry, uint32_t(o.warps), flags, 0, SEM_NONE, &err) &&

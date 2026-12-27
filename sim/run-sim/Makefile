@@ -92,11 +92,65 @@ ARGS   ?=
 # 运行入口: 不 cd(镜像由测试台自己按名字找), 参数原样透传
 RUN := $(abspath $(BIN))
 
-.PHONY: all run lint check check-cli bench demo demo-headless scene2d clean images clear gouraud matmul abs anim
+.PHONY: all help run lint check check-cli bench demo demo-headless scene2d clean images clear gouraud matmul abs anim
 
 all: $(BIN)
 
 include $(ROOT)/sw/gpu_config.mk
+
+# No prerequisite on run_sim. Keep help usable before installing Verilator.
+HELP_MAKE := $(if $(HELP_FROM_ROOT),make -C sim/run-sim,make)
+define RTL_HELP
+miniGPU RTL 全系统仿真 · Verilator
+用法  $(HELP_MAKE) <目标> [变量=值] [ARGS="运行选项"]
+
+运行示例
+  $(HELP_MAKE) run ARGS="--image clear --warps 8"
+  $(HELP_MAKE) anim W=64 H=64 WARPS=4 FRAMES=8 BOX=12
+  $(HELP_MAKE) demo W=64 H=64 FPS=30 SCALE=6
+  $(HELP_MAKE) run ARGS="--scene gfx2d --frames 3 --perf-log build/gfx.log"
+  $(HELP_MAKE) run ARGS="--manifest ../../sw/tests/hybrid_frame/hybrid_frame.kmeta"
+  $(HELP_MAKE) run ARGS="--image matmul --fst build/wave.fst"
+  $(if $(HELP_FROM_ROOT),make -C sw/ai,make -C ../../sw/ai) sdl BACKEND=rtl TOKENS=2 SCHEDULE=pipeline
+  $(if $(HELP_FROM_ROOT),make -C sw/ai,make -C ../../sw/ai) bench-decode   对照单行 GEMV 与后处理流水
+  SCHEDULE=pipeline|batch|immediate    流水融合、按层批量或逐算子计时
+
+目标
+  all                       编译 run_sim，默认目标
+  images                    汇编内核镜像
+  run                       构建并运行，命令行选项写入 ARGS
+  clear gouraud abs matmul  运行指定内核，可设置 WARPS
+  anim / demo-headless      无窗口动画，默认分别为 4 帧和 60 帧
+  demo / scene2d            SDL2 动画或 2D 精灵场景，默认分别为持续播放和 30 帧
+  lint / check / check-cli  RTL 静态检查、全系统回归、命令行回归
+  check-config              检查软硬件共享配置
+  bench                     21 组性能对照，含 anim 与 GEMM 串行和并行
+  bench-gemm / bench-gemv   矩阵引擎扫描和向量路径对照
+  clean                     删除当前构建目录及本目录下的 FST、VCD 波形
+
+构建与演示变量
+  BUILD=$(BUILD)  THREADS=$(THREADS)  TRACE=$(TRACE)  波形支持可选 fst、vcd、off
+  EXTRA_FADD=$(or $(EXTRA_FADD),0)  DIV_SLOTS=$(or $(DIV_SLOTS),2)             额外浮点加法通路 0/1，除法槽 2/4
+  WARPS=$(WARPS)  W=$(W)  H=$(H)  BOX=$(BOX)         anim 画布须为正方形，边长为 2 的幂
+  FRAMES=$(or $(FRAMES),按目标)  FPS=$(FPS)  SCALE=$(SCALE)    FPS 和 SCALE 供 demo 使用
+  BASELINE=路径             bench 对比上次的 summary.csv
+  切换波形或硬件配置时建议使用独立 BUILD 目录。
+
+运行选项，传给 ARGS，文件路径相对于 sim/run-sim
+  --image FILE|NAME  --kernel NAME  --warps N  --param 字节偏移=值
+  --scene gfx2d  --manifest FILE  --tinygpt-sm DIR  --tinygpt DIR
+  --frames N  --fps N  --view  --scale N  --vsync  --box N
+  --fb WxH  --w W  --h H  --fb-base ADDR  --fb-out FILE  --ppm-dir DIR
+  --ascii  --ascii-cols N  --ascii-rows N  --dump 地址,字数[,文件]
+  --check / --no-check  --init / --no-init  --max-cycles N  --quiet
+  --perf / --no-perf  --perf-log FILE  --json FILE  --trace / --trace-rtl
+  --fst FILE / --vcd FILE   需与编译时的 TRACE 匹配
+  --update-golden           用实际结果覆盖清单中的黄金文件
+  完整参数说明  $(HELP_MAKE) run ARGS="--help"
+endef
+
+help:
+	@$(info $(RTL_HELP)):
 
 $(BIN): $(GPU_HEADER) $(GPU_DEFINES) rtl/gpu_system.sv tb_main.cpp $(ROOT)/sw/ai/tinygpt.cpp $(wildcard $(ROOT)/sw/ai/*.hpp) $(wildcard *.hpp) perf_monitor.h perf.vlt $(SRCS) $(wildcard $(ROOT)/sw/frontend/*.h) \
         $(wildcard $(ROOT)/sw/kernels/*.h) $(wildcard $(ROOT)/sw/verify/*.h) \
@@ -121,6 +175,8 @@ run: $(BIN) images
 	$(RUN) $(ARGS)
 
 # 便捷别名
+clear gouraud matmul abs anim demo demo-headless: images
+
 clear: $(BIN)
 	$(RUN) --image clear --warps $(WARPS) $(ARGS)
 
@@ -177,10 +233,10 @@ check: $(BIN) images
 
 ## make check-cli → 逐个选项跑真实二进制(与模拟器共用同一份矩阵)
 check-cli: $(BIN) images
-	@python3 $(ROOT)/sw/frontend/tests/cli_matrix.py --bin $(RUN) --backend rtl
+	@python3 $(ROOT)/sw/frontend/tests/cli_matrix.py --bin $(RUN) --backend rtl --cwd "$(ROOT)"
 
 bench: $(BIN) images
-	@python3 bench.py $(if $(BASELINE),--baseline "$(BASELINE)")
+	@python3 bench.py --runner "$(RUN)" $(if $(BASELINE),--baseline "$(BASELINE)")
 
 .PHONY: bench-gemm bench-gemv
 # Same 64 multipliers and input capacity. Isolate DMA merging and GEMV.

@@ -10,7 +10,7 @@
 | 未发布 | [SM 前向算子](../sw/ai/sm/README.md#其余算子的分工)按行并行 LayerNorm 和激活量化，按列分组还原投影并计算 GELU。新增四种调度的 RTL 差分，支持[固定词表继续训练和留出故事对照](../sw/ai/README.md#扩大语料并评估续写)。 |
 | 未发布 | [注意力优化](../sw/ai/sm/README.md#注意力分工)在 warp 私有共享区复用概率，双 SM 并行预填充，单步解码按头分工。保留五种调度用于差分，并支持可重放的温度和 top-p 采样。 |
 | 未发布 | [双模式矩阵引擎](../hw/rtl/tensor/README.md)合并连续行突发，同一组 64 个乘法器执行外积或点积。[TinyGPT 前向](../sw/ai/sm/README.md)用常驻镜像执行其余算子，KV 驻留 DDR。增加文本输入、指令模拟器和逐周期两种后端及离线逐层对拍。 |
-| 未发布 | [TinyGPT 联合生成](TINYGPT.md#14-在线联合推理)沿用单 MAC 的命令格式。使用 [8×8 阵列](../hw/rtl/tensor/README.md)复用每个 32 位读回字，控制转置布局和分段的成本。每个请求提交 272 条命令，第 64 条揭示 CP 忽略已回卷 TAIL 的问题。修复硬件与 C++ 的队尾判断，驱动可自然循环提交。 |
+| 未发布 | [TinyGPT 联合生成](../sw/ai/PERF.md#14-在线联合推理)沿用单 MAC 的命令格式。使用 [8×8 阵列](../hw/rtl/tensor/README.md)复用每个 32 位读回字，控制转置布局和分段的成本。每个请求提交 272 条命令，第 64 条揭示 CP 忽略已回卷 TAIL 的问题。修复硬件与 C++ 的队尾判断，驱动可自然循环提交。 |
 | 未发布 | 修正 [2D 清错位序](GFX.md#72-状态寄存器) 和 [满 16 KiB 镜像装载](../hw/rtl/cp/cp.md#93-流式装载)。取指单元在交付 `exit` 后停止预取，真实越界时报告故障 PC。新增容量边界、末字退出与越界、双 SM 启动和清错隔离四项回归。 |
 | v0.42 | `1dcd87b` 统一 [硬件接口与 Kconfig](CONFIG.md)，增加只读性能日志，修复减少 warp 数后残留预取，优化命令提交、矩阵乘和动画。与 `4b16441` 比较的 [性能分析](../sim/run-sim/PERF.md) 区分测试台与内核贡献。 |
 | v0.41 | `4b16441` 修复 SM 部分行旁路、屏障、错误恢复、异步依赖和镜像双缓冲，按实际 warp 数启动 SM1。取指端本地跳转不再遗留分支响应。共享存储按 bank 同步访问，gouraud 连续搬运顶点，anim 预读调色板，matmul 分工读取 B，并经共享区重排后整行写出 C。全系统测试台改按上升沿计周期，旧记录中每个全系统时钟计了两次，独立模块回归口径不变。 |
@@ -41,7 +41,7 @@
 | v0.17 | 前端统一 + 测试收敛：①新增 `sw/frontend/`（`cli.h` 选项表/解析/help、`image_path.h` 镜像查找、`manifest.h` `.kmeta` 解析、`runner.h` 清单执行与 JSON 报告），`sim/simulator` 与 `sim/run-sim` 共用同一套命令行（`--image/--param/--check/--max-cycles/--manifest/--json/--update-golden`）、同一套退出码（0 通过 / 1 用法·IO·命令·CP / 2 SM·引擎 / 3 校验不符）；旧名 `--params/--verify/--no-verify/--cycles/--trace` 保留为别名并告警；②新增 `sw/tests/gfx2d_ops/` 2D 清单用例（`sprite.bin` + `.kmeta` + 黄金图），一条命令在两个后端逐字一致，`make check` 覆盖；③移除 `car`/`balls` 示例（`sw/demo/{car,balls}.cpp`、`sw/kernels/{car,car_vtx,balls}.S` 及 `kernel_specs.h`/`cases_builtin.h`/Makefile/测试中的引用），2D 覆盖改由清单用例承担；④`fe::parse` 统一短选项归一化（`-d` ⇒ `--debug`）；⑤文档同步更新（根 README、两个 sim README、SPEC/ISA/GFX、`sw/demo/README.md`、新增 `sw/frontend/README.md`） |
 ---
 
-**后续设计评估**　D20 中的 16×16 估算使用历史 SIMT 数据。当前 [TinyGPT 实验](TINYGPT.md)按相同乘法器数量、输入容量和总线比较固定外积、仅合并读以及合并读与 GEMV，分开报告逻辑开销和实测周期。
+**后续设计评估**　D20 中的 16×16 估算使用历史 SIMT 数据。当前 [TinyGPT 实验](../sw/ai/PERF.md#15-同资源-gemv-与合并读取)按相同乘法器数量、输入容量和总线比较固定外积、仅合并读以及合并读与 GEMV，分开报告逻辑开销和实测周期。
 
 ## 1. ISA 设计决策记录(ADR D1–D20)
 

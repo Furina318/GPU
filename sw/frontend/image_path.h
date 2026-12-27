@@ -3,7 +3,8 @@
 // 规约: --image 只给名字(clear)时, 依次尝试
 //   1. 当前目录(原样 / 名字.bin)
 //   2. <可执行文件目录>/../../simulator/build/
-//   3. <当前目录>/sim/simulator/build/(站在仓库根目录时)
+//   3. sim/run-sim/build/<配置>/ 下的可执行文件按构建目录定位
+//   4. <当前目录>/sim/simulator/build/(站在仓库根目录时)
 // 每个目录先试 <名字>.bin, 再试裸名字(避免撞上 build/ 里同名的 ELF demo)。
 // 有 '/' 的路径按原样/当前目录解析, 不再拼 .bin。
 #pragma once
@@ -53,6 +54,8 @@ inline std::string resolve_image(const std::string& want, std::vector<std::strin
     dirs.push_back("");
     const std::string ex = fe::exe_dir();
     if (!ex.empty()) dirs.push_back(ex + "/../../simulator/build");
+    const auto nested = ex.rfind("/run-sim/build/");
+    if (nested != std::string::npos) dirs.push_back(ex.substr(0, nested) + "/simulator/build");
     dirs.push_back("sim/simulator/build");
     for (const std::string& d : dirs) {
         const std::string prefix = d.empty() ? std::string() : d + "/";

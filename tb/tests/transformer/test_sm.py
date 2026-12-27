@@ -5,15 +5,111 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[3]
 SIM = ROOT / "sim/simulator/build"
+sys.path.insert(0, str(ROOT / "sw/ai"))
+from profile_sm import step_plan
 
 
 class SmTest(unittest.TestCase):
+    def test_pipeline_matches_batch(self):
+        shutil.copyfile(SIM/"tinygpt/v1/weights.f32", self.weights)
+        names = ("ids.txt", "logits.f32", "results.i32", "hidden.f32", "kv.f32")
+        marker = self.case/"pipeline"
+        # Cover both sides of the FFN split, a partial last warp group,
+        # the largest allowed workspace, and the single-row norm fallback.
+        for rows, steps, norm in ((1, 2, "strict"), (7, 2, "strict"), (8, 1, "strict"),
+                                  (9, 2, "fast"), (16, 3, "strict"), (17, 2, "strict"),
+                                  (128, 1, "strict")):
+            with self.subTest(rows=rows, norm=norm):
+                ids = " ".join(map(str, range(rows)))
+                self.request.write_text(f"v1 {steps} @history +columns /{norm} {ids}\n")
+                (self.case/"batch").touch()
+                self.execute("record")
+                expected = {name: (self.output/name).read_bytes() for name in names}
+                (self.case/"batch").rename(marker)
+                self.execute("record")
+                self.assertIn(f"PASS {17*steps} GEMM", self.execute("check"))
+                for name in names:
+                    self.assertEqual((self.output/name).read_bytes(), expected[name], name)
+                # Without diagnostic drains, no tile pair can straddle a
+                # submission, even when the command ring wraps.
+                self.execute("sim")
+                for name in names[:2]:
+                    self.assertEqual((self.output/name).read_bytes(), expected[name], name)
+                with (self.output/"operations.tsv").open() as f:
+                    trace = list(csv.DictReader(f, delimiter="\t"))
+                plan = []
+                for i in range(steps):
+                    plan.extend(step_plan(4, 4, 1 if i else rows, "history", 4, "columns",
+                                          rows+i-1 if i else 0, norm, pipeline=True))
+                self.assertEqual([(op["op"], int(op["warps"])) for op in trace], plan)
+                single_rows = steps-1 + int(rows == 1)
+                consumers = [i for i, op in enumerate(trace) if op["op"] in ("post_stream", "post_gelu")]
+                self.assertEqual(len(consumers), 9*single_rows)
+                self.assertEqual(sum(op["warps"] == "0" for op in trace),
+                                 17*steps + 4*int(rows > 8) + 9*single_rows)
+                for i in consumers:
+                    self.assertEqual(trace[i-1]["op"], trace[i+1]["op"])
+                    self.assertEqual(trace[i+1]["warps"], "0")
+                    self.assertEqual(trace[i]["batch"], trace[i+1]["batch"])
+                    self.assertFalse(trace[i]["batch_cycles"])
+                tiles = [op for op in trace if op["op"] == "ffn_rows"]
+                self.assertEqual(len(tiles), 8 if rows > 8 else 4 if rows == 8 else 0)
+                if rows > 8:
+                    self.assertTrue(all(not op["batch_cycles"] for op in tiles[::2]))
+                if rows == 16:
+                    self.assertEqual(sum(int(op["warps"]) > 0 for op in trace), 39+2*34)
+                    self.assertEqual(sum(op["op"] == "post_kv" for op in trace), 4)
+                    self.assertEqual(sum(op["op"] == "residual_norm" for op in trace), 16)
+                if rows == 1 or norm == "fast":
+                    serial = self.case/"serial_gemv"
+                    serial.touch()
+                    self.execute("record")
+                    for name in names:
+                        self.assertEqual((self.output/name).read_bytes(), expected[name], name)
+                    with (self.output/"operations.tsv").open() as f:
+                        serial_trace = list(csv.DictReader(f, delimiter="\t"))
+                    self.assertFalse(any(op["op"] == "post_stream" for op in serial_trace))
+                    self.assertEqual(len(serial_trace), len(trace)-9*single_rows)
+                    serial.unlink()
+                marker.unlink()
+
+    def test_pipeline_zero_scale(self):
+        # Exercise both the per-row and cooperative scale=1 fallbacks.
+        self.weights.write_bytes(bytes((SIM/"tinygpt/v1/weights.f32").stat().st_size))
+        (self.case/"pipeline").touch()
+        self.request.write_text("v1 2 @history +columns 0 1 2 3 4 5 6 7 8\n")
+        self.execute("record")
+        self.assertIn("PASS 34 GEMM", self.execute("check"))
+        self.assertFalse(any((self.output/"results.i32").read_bytes()))
+        self.assertEqual((self.output/"ids.txt").read_text().split(), ["0", "0"])
+
+    def test_batch_matches_immediate_across_wrap(self):
+        shutil.copyfile(SIM/"tinygpt/v1/weights.f32", self.weights)
+        self.request.write_text("v1 3 @history +columns " + " ".join(map(str, range(16))) + "\n")
+        names = ("ids.txt", "logits.f32", "results.i32", "hidden.f32", "kv.f32")
+        self.assertIn("Compute waits=192", self.execute("record"))
+        expected = {name: (self.output/name).read_bytes() for name in names}
+        (self.case/"batch").touch()
+        self.assertIn("Compute waits=66", self.execute("record"))
+        self.assertIn("PASS 51 GEMM", self.execute("check"))
+        for name in names:
+            self.assertEqual((self.output/name).read_bytes(), expected[name], name)
+        self.assertIn("Compute waits=8", self.execute("sim"))
+        for name in names[:2]:
+            self.assertEqual((self.output/name).read_bytes(), expected[name], name)
+        with (self.output/"operations.tsv").open() as f:
+            ops = list(csv.DictReader(f, delimiter="\t"))
+        self.assertEqual(len(ops), 192)
+        self.assertEqual([int(op["batch"]) for op in ops if op["batch_cycles"]], list(range(1,9)))
+        self.assertTrue(all(op["cycles"] == "" for op in ops))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

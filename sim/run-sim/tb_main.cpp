@@ -38,7 +38,6 @@
 #include <map>
 #include <memory>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 #if defined(RUNSIM_HAVE_SDL)
@@ -195,8 +194,16 @@ static bool axil_read(uint32_t addr, uint32_t* out)
 struct RtlPort final : gpu::driver::CpPort {
     void poke(uint32_t addr, uint32_t word) override { ram_write(addr, word); }
     uint32_t peek(uint32_t addr) override { return ram_read(addr); }
-    void mmio_write(uint32_t off, uint32_t word) override { axil_write(off, word); }
-    uint32_t mmio_read(uint32_t off) override { uint32_t v = 0; axil_read(off, &v); return v; }
+    void mmio_write(uint32_t off, uint32_t word) override {
+        if (monitor && off == gpu::driver::kRegDoorbell && (word & 1)) ++monitor->doorbells;
+        axil_write(off, word);
+    }
+    uint32_t mmio_read(uint32_t off) override {
+        if (monitor && off == gpu::driver::kRegStatus) ++monitor->polls;
+        uint32_t v = 0;
+        axil_read(off, &v);
+        return v;
+    }
     void tick(uint32_t cycles) override { ::tick(int(cycles)); }   // :: 避免递归到成员
 };
 
@@ -436,72 +443,6 @@ static void write_ppm(const std::string& dir, uint32_t idx,
     std::fclose(g);
 }
 
-// ---- 镜像定位: --image clear 也能用, 不必写 build/clear.bin, 也不必 cd 到 sim/simulator ----
-// 查找顺序: 原样 → 原样+.bin → 测试台所在目录推出来的 <repo>/sim/simulator/build/<名>.bin
-// → 当前目录下的 sim/simulator/build/<名>.bin。找到就用, 找不到再报错(报错时列出试过的路径)。
-static bool file_readable(const std::string& path)
-{
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return false;
-    std::fclose(f);
-    return true;
-}
-
-static std::string exe_dir()
-{
-    char buf[4096] = {0};
-    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n <= 0) return {};
-    std::string p(buf, size_t(n));
-    const size_t slash = p.find_last_of('/');
-    return (slash == std::string::npos) ? std::string{} : p.substr(0, slash);
-}
-
-static std::string strip_bin(std::string name)
-{
-    if (name.size() > 4 && name.compare(name.size() - 4, 4, ".bin") == 0)
-        name.resize(name.size() - 4);
-    return name;
-}
-
-// 返回空串 = 没找到;tried 用于报错时列路径
-static std::string resolve_image(const std::string& want, std::vector<std::string>* tried)
-{
-    std::string base = want;
-    if (base.find('/') == std::string::npos) base = strip_bin(base);   // 只给名字时去掉 .bin
-    std::vector<std::string> dirs;
-    dirs.push_back("");                                       // 原样 / 当前目录
-    const std::string ex = exe_dir();                         // <root>/sim/run-sim/build
-    if (!ex.empty()) dirs.push_back(ex + "/../../simulator/build");
-    dirs.push_back("sim/simulator/build");                    // 站在仓库根目录时
-    // 顺序: 先 <名字>.bin 再裸名字 —— sim/simulator/build/ 里还有同名的
-    // 可执行程序(anim/cube/...), 裸名字会先撞上它们(ELF 头当镜像头用)。
-    for (const std::string& d : dirs) {
-        std::string prefix = d.empty() ? std::string() : d + "/";
-        for (const char* ext : {".bin", ""}) {
-            std::string cand = prefix + base + ext;
-            if (tried) tried->push_back(cand);
-            if (file_readable(cand)) {
-                // 折叠 "a/b/../c" 这类片段, 打印出来的路径才能直接复制使用
-                char canon[4096];
-                if (realpath(cand.c_str(), canon) != nullptr) return std::string(canon);
-                return cand;
-            }
-        }
-    }
-    return {};
-}
-
-static std::string base_name(std::string path)
-{
-    const size_t slash = path.find_last_of("/\\");
-    if (slash != std::string::npos) path = path.substr(slash + 1);
-    const size_t dot = path.find_last_of('.');
-    if (dot != std::string::npos) path = path.substr(0, dot);
-    for (char& c : path) c = char(std::tolower((unsigned char)c));
-    return path;
-}
-
 static void usage(const char* prog)
 {
     fe::print_help(stdout, prog, fe::kRtl, " [IMAGE|NAME] [--manifest FILE] [--scene gfx2d]");
@@ -558,7 +499,8 @@ struct RtlManifestBackend final : fe::Backend {
         std::vector<uint32_t> pwords(size_t(maxoff / 4 + 1), 0);
         for (const auto& kv : k.params) pwords[kv.first / 4] = kv.second;
         const uint32_t flags = k.has_flags ? k.flags : gpu.image().flags;
-        if (!gpu.launch(pwords, gpu::cmd::SEM_NONE, gpu::cmd::SEM_NONE, int(k.warps), flags, 0)) {
+        if (!gpu.launch(pwords, gpu::cmd::SEM_NONE, gpu::cmd::SEM_NONE, int(k.warps), flags, 0,
+                        k.async ? gpu::cmd::kFlagAsyncLaunch : 0)) {
             *err = gpu.error();
             return false;
         }
@@ -735,9 +677,16 @@ static int simulate(int argc, char** argv)
     };
 
     if (sm_model) {
-        start_perf("tinygpt-sm", std::filesystem::path(model_dir).filename().string());
+        const auto name = std::filesystem::path(model_dir).filename().string();
+        start_perf("tinygpt-sm", name);
         try {
-            tinygpt::sm::generate(model_dir, g_port, cyc, max_cycles, !p.has("no-check"));
+            uint64_t previous = 0;
+            tinygpt::sm::generate(model_dir, g_port, cyc, max_cycles, !p.has("no-check"), [&] {
+                if (monitor) monitor->finish(*top, cyc-previous, 0, argc, argv);
+                previous = cyc;
+                start_perf("tinygpt-sm", name);
+            });
+            if (previous) monitor.reset(); // Last request already reported before stdin EOF.
             return 0;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "TinyGPT SM: %s\n", e.what());
@@ -802,7 +751,7 @@ static int simulate(int argc, char** argv)
     // ---- 1. 定位镜像，等输入准备好后只上传一次 ----
     if (scene.empty()) {
         std::vector<std::string> tried;
-        const std::string resolved = resolve_image(image, &tried);
+        const std::string resolved = fe::resolve_image(image, &tried);
         if (resolved.empty()) {
             std::fprintf(stderr, "找不到镜像 %s。试过:\n", image.c_str());
             for (const std::string& t : tried) std::fprintf(stderr, "  %s\n", t.c_str());
@@ -858,6 +807,7 @@ static int simulate(int argc, char** argv)
             kernels::fill(*spec, env, vctx.params);
         }
         gpu::verify::init(kernel.c_str(), vctx);
+        if (kernel == "anim" && p.has("box")) vctx.params[24] = box;
     }
     // 显式覆盖: --param 按字节偏移, --params 的旧写法按字下标依次给值(解析时已折算成偏移)
     for (const auto& kv : params) vctx.params[kv.first] = kv.second;
@@ -938,11 +888,14 @@ static int simulate(int argc, char** argv)
         std::vector<uint32_t> P(maxoff / 4 + 1, 0);
         for (const auto& kv : vctx.params) P[kv.first / 4] = kv.second;
 
-        // 每帧都把环回卷到基址再写: 否则环绕满后 CP 会重放上一轮的旧命令
-        gpu.rewind();
+        // IDLE means HEAD has caught up with TAIL. Keep advancing the ring
+        // across frames, including wrap padding, without rewriting HEAD.
         if (scene.empty()) {
-            // 同步 LAUNCH 在更新 SEM[0] 后才完成。下面的 CP IDLE 已覆盖队尾 WAIT。
-            if (!gpu.launch(P, /*signal_id=*/0, gpu::cmd::SEM_NONE, warps)) {
+            // anim keeps N, stride and framebuffer base unchanged. The
+            // remaining seven words and LAUNCH share one 64-byte line.
+            const uint32_t off = kernel == "anim" && frame && P.size() == 10 ? 12 : 0;
+            if (off) P.erase(P.begin(),P.begin()+off/4);
+            if (!gpu.launch(P, /*signal_id=*/0, gpu::cmd::SEM_NONE, warps, gpu.image().flags, off)) {
                 std::fprintf(stderr, "提交内核失败: %s\n", gpu.error().c_str());
                 return 1;
             }
@@ -957,14 +910,7 @@ static int simulate(int argc, char** argv)
         if (int rc = flush_and_wait(gpu, max_cycles,
                                     scene.empty() ? ((kernel == "anim") ? "动画帧" : "内核") : "2D 场景"))
             return rc;
-        {
-            uint32_t cp_err = 0;
-            axil_read(gpu::cfg::MMIO_CP_ERROR, &cp_err);
-            if (cp_err) {
-                std::fprintf(stderr, "CP 错误: CP_ERROR=%u(帧 %u), 见上面的周期/寄存器诊断\n", cp_err, frame);
-                return (cp_err == 7 || cp_err == 8) ? 2 : 1;  // SM_FAULT / ENGINE_FAULT
-            }
-        }
+        // wait_idle already checked STATUS.ERROR (cp_error != CPERR_NONE).
 
         for (uint32_t i = 0; i < disp_w * disp_h; ++i) fb[i] = ram_read(fb_base + 4 * i);
         ++n_frames;

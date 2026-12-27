@@ -175,7 +175,7 @@ private:
     bool     exec_gemm(const uint32_t* w, CmdInfo& ci);
     bool     exec_2d(uint8_t opcode, CmdInfo& ci, const uint32_t* w);
     bool     exec_3d(uint8_t opcode, CmdInfo& ci, const uint32_t* w);
-    bool     queue_full_for(uint32_t bytes);
+    bool     queue_full_for(uint64_t bytes);
     bool     complete_launch(std::string* err);
     void     set_irq(uint32_t bit);
     bool     queue_empty() const { return head_ == tail_; }
@@ -193,6 +193,7 @@ private:
     bool       sm_fault_ = false;
     int        sm_fault_id_ = -1;
     bool       launch_pending_ = false;
+    bool       pending_async_ = false;
     uint32_t   pending_signal_ = SEM_NONE;
     uint32_t   pending_addr_ = 0;
     uint64_t   cmds_done_ = 0;

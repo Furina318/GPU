@@ -35,7 +35,7 @@ inline constexpr uint32_t SEM_BASE      = gpu::cfg::SEM_BASE;
 inline constexpr uint32_t CONST_BASE    = gpu::cfg::CONST_BASE;   // 常量区(参数)基址
 inline constexpr uint32_t IMG_BASE      = gpu::cfg::KERNEL_IMG_BASE;   // 内核镜像落地地址(LOAD_KERNEL 的 src)
 inline constexpr uint32_t IMG_HDR_BYTES = gpu::cfg::IMG_HDR_BYTES;
-inline constexpr uint32_t QUEUE_PAD     = 64u;            // 驱动契约: 每条命令补到 64B 边界
+inline constexpr uint32_t QUEUE_PAD     = 64u;            // 每次写环补到 64B 边界
 inline constexpr uint32_t IMG_MAGIC     = gpu::cfg::IMG_MAGIC;    // 镜像头 w0 = "SGK1"
 
 // opcode(CMDS §3)
@@ -80,6 +80,17 @@ struct Cmd {
     uint16_t wait_id()   const { return uint16_t(words[1] & 0xFFFFu); }
     uint32_t bytes()     const { return uint32_t(words.size() * 4); }
 };
+
+// Serialize adjacent commands as a single ring write when both fit in one
+// cache line. CP still sees two independent headers. Four spare bytes cannot
+// hold a NOP, so leave that case on the normal individually padded path.
+inline bool pack_line(Cmd& first, const Cmd& next)
+{
+    const size_t bytes = first.bytes() + next.bytes();
+    if (bytes > QUEUE_PAD || bytes == QUEUE_PAD-4) return false;
+    first.words.insert(first.words.end(), next.words.begin(), next.words.end());
+    return true;
+}
 
 // 通用头: 所有 build_* 都从这里出发, 保证 word0/word1 的位域只有一处定义。
 inline Cmd make(uint8_t op, uint16_t len, uint8_t flags = 0,

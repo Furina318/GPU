@@ -61,18 +61,34 @@ public:
 
     uint32_t weight(const Linear& w) const { return addresses.at(&w); }
 
-    gpu::cmd::Cmd descriptor(const Linear& w, size_t m) const {
-        if (!m || m > 4096 || m*w.k > c_addr - a_addr ||
-            m*w.n*4 > base + 0x300000 - c_addr)
+    gpu::cmd::Cmd descriptor(const Linear& w, size_t m, size_t first=0, uint32_t a=a_addr,
+                             uint16_t signal=gpu::cmd::SEM_NONE) const {
+        // A and C use the same row range. B is shared by all row tiles.
+        if (!m || m > 4096 || first > 4096-m || a < a_addr || a >= c_addr ||
+            (first+m)*w.k > c_addr-a || (first+m)*w.n*4 > base + 0x300000 - c_addr)
             throw std::invalid_argument("invalid GEMM workspace");
         uint32_t desc[16] = {};
-        desc[2] = a_addr;
+        desc[2] = a + first*w.k;
         desc[3] = weight(w);
-        desc[4] = c_addr;
+        desc[4] = c_addr + first*w.n*4;
         desc[5] = (uint32_t(w.n) << 16) | uint32_t(m);
         desc[6] = w.k;
         desc[9] = 2u << 8;  // B_TRANSPOSED
-        return gpu::cmd::gemm(desc);
+        return gpu::cmd::gemm(desc,signal);
+    }
+
+    // A transposed-B GEMV can be cut between output channels. Each command
+    // reads the same A row and owns a distinct range of B and C.
+    gpu::cmd::Cmd gemv_slice(const Linear& w, uint32_t first, uint32_t count,
+                             uint16_t signal=gpu::cmd::SEM_NONE) const {
+        if (!count || first >= uint32_t(w.n) || count > uint32_t(w.n)-first ||
+            (first*4)%16 || (first*w.k)%16)
+            throw std::invalid_argument("invalid GEMV channel range");
+        auto cmd = descriptor(w,1,0,a_addr,signal);
+        cmd.words[3] += first*w.k;
+        cmd.words[4] += first*4;
+        cmd.words[5] = (count << 16) | 1;
+        return cmd;
     }
 
     template<class Load>

@@ -19,9 +19,11 @@ FULLSCREEN ?= 0
 SCALE ?= 2
 CHAR_DELAY_MS ?= 25
 OPS ?= columns
+SCHEDULE ?= pipeline
 NORM ?= strict
 DIV_SLOTS ?= 2
-NORM_FLAGS = --ops $(OPS) --norm $(NORM) --div-slots $(DIV_SLOTS) $(if $(filter 1,$(EXTRA_FADD)),--extra-fadd)
+SM_FLAGS = --schedule $(SCHEDULE) --ops $(OPS) --norm $(NORM)
+NORM_FLAGS = $(SM_FLAGS) --div-slots $(DIV_SLOTS) $(if $(filter 1,$(EXTRA_FADD)),--extra-fadd)
 INFER_FLAGS = $(NORM_FLAGS) --display "$(DISPLAY_MODE)" --model "$(MODEL)" --backend "$(BACKEND)" $(if $(TOKENS),--tokens "$(TOKENS)") \
               $(if $(filter 1,$(STREAM)),--stream --char-delay-ms "$(CHAR_DELAY_MS)")
 RTL_BUILD := build/ai$(if $(filter 1,$(EXTRA_FADD)),-add)$(if $(filter 4,$(DIV_SLOTS)),-div4)
@@ -32,6 +34,9 @@ export CCACHE_TEMPDIR ?= $(abspath build/ccache-tmp)
 .PHONY: help setup setup-infer fetch prepare train export check-qkv check-rtl check-rtl-debug
 help:
 	@echo 'Run make sdl for the native display. Use FULLSCREEN=1 for a monitor.'
+	@echo 'SCHEDULE=pipeline (v1 columns), batch (layer groups) or immediate (per operator).'
+	@echo 'Use bench-pipeline TOKENS=2 for an RTL comparison on the selected v1 fixture.'
+	@echo 'Use bench-decode for a one-ID RTL comparison with and without split GEMVs.'
 	@echo 'Use setup-infer for dependencies, infer for greedy text, story for sampling, sim or rtl to build.'
 	@echo 'Stream text without build or device logs with make -s story BACKEND=rtl STREAM=1 TOKENS=8'
 	@echo 'Use test-sm or check-sm-rtl-debug without trained weights. See README.md.'
@@ -152,7 +157,10 @@ test-display-rtl: rtl
 test-prompt: sim
 	$(PYTHON) ../../tb/tests/transformer/test_prompt.py "$(MODEL)"
 
-.PHONY: bench-attention bench-ops
+.PHONY: bench-pipeline bench-decode bench-attention bench-ops
+bench-pipeline bench-decode: rtl
+	$(PYTHON) bench_pipeline.py --model "$(MODEL)" --rtl $(RTL_BIN) $(if $(filter bench-decode,$@),--decode) $(if $(TOKENS),--tokens "$(TOKENS)") $(if $(filter 1,$(VERIFY)),--verify)
+
 PRESET ?= debug
 bench-attention bench-ops: rtl
 	$(MAKE) -C $(SIM) test-tinygpt
@@ -160,7 +168,7 @@ bench-attention bench-ops: rtl
 
 check-sm: sim
 	@set -e; for name in prompt0 prompt1 prompt2; do \
-	    $(PYTHON) infer.py --no-build --fixture --verify --model "$(RUN)/$$name" --ops $(OPS) --norm $(NORM); \
+	    $(PYTHON) infer.py --no-build --fixture --verify --model "$(RUN)/$$name" $(SM_FLAGS); \
 	done
 
 .PHONY: bench-warp bench-warp-rtl

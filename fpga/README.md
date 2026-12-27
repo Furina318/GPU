@@ -1,6 +1,6 @@
 # FPGA 集成与测量准备
 
-本目录尚无板级顶层、器件约束或已验证的 LiteX 工程。现有 [仿真 SoC](../sim/run-sim/rtl/gpu_system.sv) 使用测试台 RAM 和主机旁路。板卡、工具版本、时钟目标与可用 DDR 带宽在 [TinyGPT 第一个里程碑](../docs/TINYGPT.md#2-执行顺序与交付) 确认。
+本目录尚无板级顶层、器件约束或已验证的 LiteX 工程。现有 [仿真 SoC](../sim/run-sim/rtl/gpu_system.sv) 使用测试台 RAM 和主机旁路。板卡、工具版本、时钟目标与可用 DDR 带宽在 [第一个里程碑](../PLAN.md#6-16-周里程碑) 确认。
 
 ## 首次上板顺序
 

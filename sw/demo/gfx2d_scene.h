@@ -93,15 +93,15 @@ inline std::vector<Cmd> frame_cmds(const Scene& sc, uint32_t frame, uint32_t fb_
         reg(gpu::cfg::GFX_REG_FB_HEIGHT, uint32_t(sc.h));
         reg(gpu::cfg::GFX_REG_FB_STRIDE, sc.stride);
         reg(gpu::cfg::GFX_REG_FB_FORMAT, 0 /* ARGB8888 */);
+        // W/H are reset at the end of every frame. Keep the fixed origin
+        // resident while clipping is disabled for the background and band.
+        reg(gpu::cfg::GFX_REG_SCISSOR_X, sc.clip_x());
+        reg(gpu::cfg::GFX_REG_SCISSOR_Y, sc.clip_y());
+        reg(gpu::cfg::GFX_REG_SCISSOR_W, 0);
+        reg(gpu::cfg::GFX_REG_SCISSOR_H, 0);
     }
-    reg(gpu::cfg::GFX_REG_SCISSOR_X, 0);   // 关 scissor: 接下来整屏底 + 横幅不受裁剪
-    reg(gpu::cfg::GFX_REG_SCISSOR_Y, 0);
-    reg(gpu::cfg::GFX_REG_SCISSOR_W, 0);
-    reg(gpu::cfg::GFX_REG_SCISSOR_H, 0);
     fill(0, 0, sc.w, sc.h, sc.bg(frame));
     fill(0, 0, sc.w, 6, sc.band(frame));
-    reg(gpu::cfg::GFX_REG_SCISSOR_X, sc.clip_x());
-    reg(gpu::cfg::GFX_REG_SCISSOR_Y, sc.clip_y());
     reg(gpu::cfg::GFX_REG_SCISSOR_W, sc.clip_w());
     reg(gpu::cfg::GFX_REG_SCISSOR_H, sc.clip_h());
     blit(sc.spr_a_x(frame), sc.spr_a_y(), 1u);                            // COLKEY

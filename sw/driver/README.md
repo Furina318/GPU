@@ -66,7 +66,6 @@ if (!gpu.load_kernel("build/clear.bin"))            // mem_loader: 读 + 校验 
 
 std::vector<uint32_t> params = {32, 0xff00ff00, 32, 0, 6};
 for (int frame = 0; frame < frames; ++frame) {
-    gpu.rewind();                                    // 每帧回到队列基址(HEAD/TAIL 一起写)
     params[3] = frame;
     if (!gpu.launch(params, /*signal_id=*/0)) return fail(gpu.error());
     const int rc = gpu.flush_and_wait(1'000'000);     // 写 TAIL + 敲门 + 等 IDLE
@@ -78,6 +77,8 @@ for (int frame = 0; frame < frames; ++frame) {
 `load_kernel()` 上传镜像并等待加载完成。要将加载、启动和独立的 2D 命令合并提交，可用 `enqueue_kernel()` 代替它，接着调用 `launch()`，最后只调用一次 `flush_and_wait()`。在 CP 读完镜像前，调用方须保留 `src_addr` 处的内容。复用同一上传地址前先等待上一批完成。
 
 `flush_and_wait()` 成功返回 0，CP 报错返回 1，超时返回 -2。同步启动会在进入 IDLE 前更新指定的完成信号量。需要显式等待其他生产者时可用 `wait_sem()`。`launch()` 的 `num_warps=0` 表示用 `set_warps()`，省略 `flags` 会沿用镜像头的值。若 `params` 为空则跳过 `PARAMS`。
+
+在单生产者同步模式下，`Gpu::fits(cmd, following_bytes)` 会计入尚未提交的字节、行填充和回绕 NOP，始终给空环判定留空间。成功等到 IDLE 后继续从当前 TAIL 写入。`push` 空间不足时拒绝写入，调用方应先提交已有命令。短 PARAMS 和 LAUNCH 可通过 `cmd::pack_line` 合并写入一行，两条命令仍独立执行。`launch` 最后的 `command_flags` 参数控制命令头的 `ASYNC_LAUNCH`，与内核镜像的 `launch_flags` 含义不同。
 
 ### 2.3 不用门面（自己拼命令）
 

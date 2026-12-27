@@ -1,6 +1,6 @@
 // sw/demo/anim.cpp —— 动画 demo 的 host 驱动
 //
-// 公共框架(demo.hpp)提供: 选项解析、LOAD_KERNEL、逐帧 PARAMS→LAUNCH→WAIT 循环、
+// 公共框架(demo.hpp)提供: 选项解析、LOAD_KERNEL、逐帧 PARAMS→LAUNCH 循环、
 // 帧缓冲读回、--ascii/--ppm-dir/--view 三种显示、统计与限速。这里只有 anim 独有的一半:
 //   参数块布局(与 sw/kernels/anim.S 的常量区一一对应)、每帧参数、参考模型校验、--box 选项。
 
@@ -77,6 +77,7 @@ int main(int argc, char** argv) {
 
     demo::Spec spec;
     spec.image  = "build/anim.bin";
+    spec.static_words = 3; // N、stride 和 FB 地址只在首帧写入。
     spec.about  = "shader 逐帧重算画面: 斜条纹背景 + 沿对角线弹跳的菱形块";
     spec.check_canvas = [](int w, int h) -> std::string {
         const bool ok = w > 0 && h > 0 && (w & (w - 1)) == 0 && w == h;

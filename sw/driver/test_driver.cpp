@@ -207,6 +207,27 @@ static int test_api()
     CHECK(gpu.tail() != before);
     CHECK(gpu.flush_and_wait(1000) == 0);
     CHECK(p.doorbells == 2);
+
+    // A seven-word update and an asynchronous LAUNCH share a line.
+    constexpr uint32_t base = 0x4000;
+    gpu.configure_queue(base, 256);
+    CHECK(gpu.launch({1,2,3,4,5,6,7},cmd::SEM_NONE,cmd::SEM_NONE,4,0,12,cmd::kFlagAsyncLaunch));
+    CHECK(gpu.tail() == base+64 && p.peek(base+8) == 12);
+    CHECK(p.peek(base+44) == ((5u<<16) | (cmd::kFlagAsyncLaunch<<8) | cmd::kOpLaunch));
+    // A six-word update would leave four unused bytes. Use two lines.
+    CHECK(gpu.launch({1,2,3,4,5,6}));
+    CHECK(gpu.tail() == base+192);
+    auto saved = p.mem;
+    CHECK(!gpu.push(cmd::nop(2)) && p.mem == saved); // full would alias empty
+    CHECK(!gpu.launch({1,2,3,4,5,6}) && gpu.tail() == base+192 && p.mem == saved);
+    CHECK(gpu.flush_and_wait() == 0);
+    // 15 words need an extra line for the NOP. Wrap also consumes 64 B.
+    CHECK(gpu.fits(cmd::nop(15)) && !gpu.fits(cmd::nop(15),64));
+    CHECK(gpu.push(cmd::nop(15)) && gpu.tail() == base+128);
+    CHECK(!gpu.push(cmd::nop(2)));
+    CHECK(gpu.flush_and_wait() == 0 && gpu.push(cmd::nop(2)));
+    gpu.rewind();
+    CHECK(gpu.tail() == base && gpu.push(cmd::nop(32)));
     return 0;
 }
 

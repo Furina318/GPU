@@ -4,7 +4,9 @@
 
 **从这里开始读**:想写内核 → [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D/3D 图形 → [图形引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
 
-[TinyGPT 计划](PLAN.md)的完整前向已接通。输入 ID 后，[SM](sw/ai/sm/README.md) 计算嵌入、归一化、量化、注意力与 GELU，维护显存中的 KV。[矩阵引擎](hw/rtl/tensor/README.md)复用 64 个乘法器执行 GEMM 和单行 GEMV。注意力预填充按头和行分到两个 SM，解码从第 17 个位置开始分段。多行 LayerNorm 和激活量化按行并行，v1 单行独立量化按列分给 4 或 8 个 warp，LayerNorm 可选[同一 SM 内四个 warp 协作](sw/ai/README.md#单行-layernorm)，投影还原与 GELU 按列分组。主机加载模型、分词、提交命令并从 logits 采样。3 组训练权重请求已通过 [C 级全系统 RTL 验收](docs/TINYGPT.md#110-流式输出和访存优化)，共 48 个新 token 与量化参考一致。[预填充宽读、GELU 融合和混合显示](docs/TINYGPT.md#115-宽读融合与混合显示)使用现有两个 SM 和每 SM 两个除法槽。prompt0 的 16+16 严格推理从 8,599,669 降至 8,173,830 周期。
+[TinyGPT 计划](PLAN.md)的完整前向已接通。输入 ID 后，[SM](sw/ai/sm/README.md) 计算嵌入、归一化、量化、注意力与 GELU，维护显存中的 KV。[矩阵引擎](hw/rtl/tensor/README.md)复用 64 个乘法器执行 GEMM 和单行 GEMV。注意力预填充按头和行分到两个 SM，解码从第 17 个位置开始分段。多行 LayerNorm 和激活量化按行并行，v1 单行独立量化按列分给 4 或 8 个 warp，LayerNorm 可选[同一 SM 内四个 warp 协作](sw/ai/README.md#单行-layernorm)，FFN 按行或按列分组。主机加载模型、分词、提交命令并从 logits 采样。3 组训练权重请求已通过 [C 级全系统 RTL 验收](sw/ai/PERF.md#110-流式输出和访存优化)，共 48 个新 token 与量化参考一致。[预填充宽读、GELU 融合和混合显示](sw/ai/PERF.md#115-宽读融合与混合显示)使用现有两个 SM 和每 SM 两个除法槽。
+
+默认流水调度支持[单行 GEMV 与后处理重叠、四个 warp 协作归一化](sw/ai/PERF.md#118-单行-gemv-与四个-warp-协作)。prompt0 的 16+16 严格推理相对上一版流水调度平均每步解码周期减少 9.43%。用 `make -C sw/ai bench-decode` 单独测量 GEMV 分段收益。
 
 ```bash
 # 无需训练，使用固定测试权重
@@ -86,12 +88,13 @@ make dut DUT=cp           # 单个 DUT;可加 TEST=<正则> 过滤用例
 
 cd ..
 # 5) RTL 全系统仿真:整颗 GPU(CP + 2×SM + 内存子系统 + DDR)跑真实内核
+make help                                             # 查看 RTL 仿真选项和示例，无需编译
 make -C sim/run-sim                                   # 编译 RTL 与 C++ 测试台
 make -C sim/run-sim run ARGS="--image clear --warps 8"      # 唯一入口: 参数都写进 ARGS
 make -C sim/run-sim run ARGS="--image anim --view"          # SDL 窗口逐帧显示
 make -C sim/run-sim run ARGS="--image matmul --fst wave.fst" # 存 FST 波形
 make -C sim/run-sim check     # 5 个内核、2D 场景和 2 个清单
-make -C sim/run-sim bench     # 15 组性能测试，保存日志和 CSV
+make -C sim/run-sim bench     # 21 组性能测试，含 anim 与 GEMM 串行、并行对照
 make -C sim/run-sim check-cli # RTL 侧的 CLI 选项矩阵(与模拟器同一份用例)
 make -C sim/run-sim run ARGS="--manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta"  # 同一份清单跑在 RTL 上
 make -C sim/run-sim run ARGS="--manifest ../../sw/tests/hybrid_frame/hybrid_frame.kmeta"  # 2D + shader 混合帧
@@ -137,7 +140,7 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 | 用 sg 语言写内核 | [`sw/grammer.md`](sw/grammer.md) |
 | 复现性能数据 | [RTL 测试台](sim/run-sim/README.md)、[性能分析](sim/run-sim/PERF.md) |
 | 修改共享参数或模拟器默认值 | [配置指南](docs/CONFIG.md) |
-| 开发矩阵引擎与模型推理 | [TinyGPT 里程碑、数值约定与验收](docs/TINYGPT.md) |
+| 开发矩阵引擎与模型推理 | [TinyGPT 推理设计与使用](docs/TINYGPT.md) |
 | 实现/修改 RTL | [`docs/SPEC.md`](docs/SPEC.md)(§2 地址归属、§3 信号级接口)、[`hw/rtl/cp/cp.md`](hw/rtl/cp/cp.md)、[`hw/rtl/fpu/README.md`](hw/rtl/fpu/README.md)、[`tb/README.md`](tb/README.md) |
 | 让整颗 GPU 跑起一个内核 | [`sim/run-sim/README.md`](sim/run-sim/README.md)(系统拓扑、测试台参数、命令流契约) |
 | 查"为什么这么设计" | [`docs/HISTORY.md`](docs/HISTORY.md)(ADR、被否决的方案、跨文档冲突) |
@@ -167,6 +170,6 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 ## 6. 约定
 
 - 文档与实现必须同时改;改动摘要追加到各文档的"变更记录"表,编号唯一递增(`docs/HISTORY.md` 只存档过程,不是权威)。
-- 模块设计见 [硬件目录](hw/README.md)。系统手册描述当前契约，拟议功能与验收指标放在 [TinyGPT 路线](docs/TINYGPT.md)。
+- 模块设计见 [硬件目录](hw/README.md)。系统手册描述当前接口，开发安排见[项目计划](PLAN.md)，实测结果见 [TinyGPT 实验记录](sw/ai/PERF.md)。
 - 每条规则引到具体章节(`§N.M`),交叉引用只指向存在的编号;`sim/simulator/tests/doc_consistency_check.py` 会机械校验这些约束,`make test` 的通过与否以它为准。
 - 仓库面向学习:规模化数字(周期数、吞吐)都是设计目标或实测估算,不是签核数据。

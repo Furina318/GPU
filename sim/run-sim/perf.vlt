@@ -3,6 +3,8 @@
 public_flat_rd -module "gpu_system" -var "fabric_rst"
 public_flat_rd -module "gpu_system" -var "cp_twod_status"
 public_flat_rd -module "gpu_system" -var "sm_core_busy"
+public_flat_rd -module "gpu_system" -var "cp_launch_valid"
+public_flat_rd -module "gpu_system" -var "cp_sm_done"
 public_flat_rd -module "gpu_system" -var "a_*valid"
 public_flat_rd -module "gpu_system" -var "a_*ready"
 public_flat_rd -module "gpu_system" -var "a_wstrb"

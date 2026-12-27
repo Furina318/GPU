@@ -17,6 +17,7 @@ class TokenDisplay {
     static constexpr Word fb = gpu::cfg::FB_BASE, width = 480, stride = width*4;
     Word height = 256, margin = 0, first_row = 0, line_height = 8;
     std::filesystem::path snapshot;
+    std::vector<Word> pixels;
     std::vector<bool> newline;
     bool page = false;
     static constexpr Word ink = 0xff80efcb, paper = 0xff102a31;
@@ -46,26 +47,40 @@ public:
         }
         // Optional monitor layout. Keep the existing headless benchmark free
         // of the one-time prompt and background upload.
-        int top = in.get();
-        if (top < 0) return;
+        if (in.peek() < 0) return;
         height = 270;
         margin = 18;
         line_height = 10;
+        snapshot = dir/"device"/"screen.argb";
+        restart(dir,port);
+    }
+
+    void restart(const std::filesystem::path& dir, gpu::driver::CpPort& port) {
+        index = 0;
+        id = -1;
+        x = y = 0;
+        page = false;
+        if (snapshot.empty()) return;
+        // The font and mode are constant for a session. Only the last byte
+        // (output origin) and the prompt framebuffer change between requests.
+        std::ifstream in(dir/"display.bin",std::ios::binary);
+        in.seekg(-1,std::ios::end);
+        int top = in.get();
         if (top < 48 || top > 200) throw std::invalid_argument("invalid output origin");
         y = first_row = top;
         x = margin;
-        snapshot = dir/"device"/"screen.argb";
         std::ifstream image(dir/"prompt.argb", std::ios::binary);
-        std::vector<Word> pixels(width*height);
-        if (!image.read(reinterpret_cast<char*>(pixels.data()), height*stride) ||
+        std::vector<Word> next(width*height);
+        if (!image.read(reinterpret_cast<char*>(next.data()), height*stride) ||
             image.peek() != std::char_traits<char>::eof())
             throw std::invalid_argument("invalid monitor image");
-        for (Word i=0; i<pixels.size(); ++i) port.poke(fb+4*i,pixels[i]);
+        for (Word i=0; i<next.size(); ++i)
+            if (pixels.empty() || pixels[i] != next[i]) port.poke(fb+4*i,next[i]);
+        pixels.swap(next);
     }
 
-    void save(gpu::driver::CpPort& port) const {
+    void save(gpu::driver::CpPort& port) {
         if (snapshot.empty()) return;
-        std::vector<Word> pixels(width*height);
         for (Word i=0; i<pixels.size(); ++i) pixels[i] = port.peek(fb+4*i);
         std::ofstream out(snapshot,std::ios::binary);
         out.exceptions(std::ios::badbit | std::ios::failbit);

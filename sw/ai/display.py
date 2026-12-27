@@ -106,7 +106,14 @@ def monitor(prompt, cursor=None):
     return pixels, top
 
 
-def write_display(directory, mode, tokenizer, screen_text=None):
+def write_display(directory, mode, tokenizer, screen_text=None, *, reuse=False):
+    if reuse and screen_text is not None:
+        pixels, top = monitor(screen_text)
+        (directory/"prompt.argb").write_bytes(pixels.tobytes())
+        with (directory/"display.bin").open("r+b") as out:
+            out.seek(-1, 2)
+            out.write(bytes([top]))
+        return
     with (directory/"display.bin").open("wb") as out:
         out.write(bytes([{"serial": 1, "overlap": 2}[mode]]))
         for token in range(1024):

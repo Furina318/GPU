@@ -10,6 +10,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iostream>
 #include <utility>
 
 namespace tinygpt::sm {
@@ -100,7 +102,8 @@ class Forward {
     // Four disjoint 128-position score rows, after the 1024 logits.
     static constexpr Word scores = base+0x363000;
     enum Op { Embed, NormOp, Quant, Post, Gelu, Attention, AppendKV, NormQuant,
-              ScoreHalf, GatherScores, NormTree, PostGelu, QuantColumns };
+              ScoreHalf, GatherScores, NormTree, PostGelu, QuantColumns,
+              FfnRows, ResidualNorm, EmbedNorm, PostKV, PostStream };
     gpu::driver::CpPort& port;
     gpu::api::Gpu gpu;
     TokenDisplay display;
@@ -117,6 +120,15 @@ class Forward {
     std::ofstream& trace;
     std::ofstream& integers;
     const uint64_t& ticks;
+    const bool batch, pipeline, stream_gemv;
+    // One private completion counter for this in-order queue. Each async
+    // consumer finishes before the next PARAMS, including across requests.
+    static constexpr uint16_t tail_slot = gpu::cfg::SEM_COUNT-1;
+    static constexpr Word tail_addr = gpu::cmd::SEM_BASE + 4*tail_slot;
+    Word tail_ticket = 0;
+    uint64_t batch_start = 0;
+    struct Operation { std::string name; Word warps; };
+    std::vector<Operation> queued;
 
     Word upload(const Floats& v) {
         if (v.empty()) return 0;
@@ -134,26 +146,57 @@ class Forward {
         if (!gpu.push(cmd)) throw std::runtime_error(gpu.error());
     }
 
-    void finish(const std::string& op, uint64_t start, Word warps=0) {
+    void drain() {
+        if (queued.empty()) return;
         if (gpu.flush_and_wait(budget)) {
             gpu.dump();
-            throw std::runtime_error("CP failed at "+op+" position "+std::to_string(length));
+            throw std::runtime_error("CP failed in batch ending with "+queued.back().name+
+                                     " at position "+std::to_string(length));
         }
-        trace << length << '\t' << op << '\t' << ticks-start << '\t' << warps << '\n';
+        const auto elapsed = ticks - batch_start;
+        ++waits;
+        for (const auto& op : queued) {
+            trace << length << '\t' << op.name << '\t';
+            if (!batch) trace << elapsed;
+            trace << '\t' << op.warps;
+            if (batch) {
+                trace << '\t' << waits << '\t';
+                if (&op == &queued.back()) trace << elapsed;
+            }
+            trace << '\n';
+        }
+        queued.clear();
+        if (display.pending()) display.publish(port);
     }
 
-    void launch(Op op, const std::vector<Word>& args, Word warps=1) {
+    void begin(const gpu::cmd::Cmd& first, Word following_lines = 0) {
+        if (!gpu.fits(first,following_lines*gpu::cmd::QUEUE_PAD)) drain();
+        if (queued.empty()) batch_start = ticks;
+        submit(first);
+    }
+
+    void finish(const std::string& name, Word warps=0) {
+        queued.push_back({name,warps});
+        if (!batch) drain();
+    }
+
+    void launch(Op op, const std::vector<Word>& args, Word warps=1, bool overlap_gemm=false) {
         const char* names[] = {"embed","norm","quant","post","gelu","attention","append_kv","norm_quant",
-                               "score_half","gather_scores","norm_tree","post_gelu","quant_columns"};
-        auto start = ticks;
-        submit(gpu::cmd::params(0,args));
+                               "score_half","gather_scores","norm_tree","post_gelu","quant_columns",
+                               "ffn_rows","residual_norm","embed_norm","post_kv","post_stream"};
         // BLIT and this step's embedding read disjoint regions on B and A.
-        const bool draw = op == Embed && display.pending();
+        const bool draw = (op == Embed || op == EmbedNorm) && display.pending();
+        // Reserve LAUNCH and, if needed, four SETREGs, FILL, BLIT and FLUSH.
+        auto arguments = gpu::cmd::params(0,args);
+        const auto call = gpu::cmd::launch(gpu.image().entry_off + 4*op,warps,gpu.image().flags,
+            gpu::cmd::SEM_NONE,gpu::cmd::SEM_NONE,overlap_gemm ? gpu::cmd::kFlagAsyncLaunch : 0);
+        const bool packed = batch && !draw && gpu::cmd::pack_line(arguments,call);
+        // Keep an async consumer and the next independent GEMM in one submission.
+        begin(arguments,(draw ? 8 : (packed ? 0 : 1)) + overlap_gemm);
         if (draw) display.begin(port,[this](const auto& c){ submit(c); },true);
-        submit(gpu::cmd::launch(gpu.image().entry_off + 4*op,warps,gpu.image().flags));
+        if (!packed) submit(call);
         if (draw) submit(gpu::cmd::two_d(gpu::cmd::kOp2dFlush,{}));
-        finish(names[op],start,warps);
-        if (draw) display.publish(port);
+        finish(names[op],warps);
         ++launches;
     }
 
@@ -176,12 +219,16 @@ class Forward {
         return warps;
     }
 
+    bool split_attention(Word rows) const {
+        return (mode == AttentionMode::Dual || mode == AttentionMode::History) && rows > 1;
+    }
+
     void attend(Word layer_base, Word rows) {
         const Word heads = d/hd;
         const bool parallel = mode != AttentionMode::Serial && mode != AttentionMode::Reuse;
         // Decode owns whole heads. Split prefill alternates query rows between
         // SMs, with a completed KV append before reading another warp's data.
-        const bool split = (mode == AttentionMode::Dual || mode == AttentionMode::History) && rows > 1;
+        const bool split = split_attention(rows);
         const bool history = mode == AttentionMode::History && rows == 1 &&
                              heads == 4 && hd == 32 && length >= 16;
         const Word slots = !parallel ? 1 : (dual_attention() && !split ? heads/2 : heads);
@@ -194,7 +241,7 @@ class Forward {
                 4*d, 4*hd, bits(1.f/std::sqrt(float(hd))), 4*context*hd,
                 slots, split ? 0 : slots, split, mode != AttentionMode::Serial,
                 gpu::cfg::WARPS_PER_SM};
-            if (split) launch(AppendKV,args,warps);
+            if (split && !pipeline) launch(AppendKV,args,warps);
             if (history) {
                 // Cut on a 32-byte boundary. Only the upper worker appends
                 // the new KV. A completed launch publishes both score ranges.
@@ -216,46 +263,140 @@ class Forward {
         return ops == OpMode::Columns && d == 128 && rows == 1 && gpu::cfg::WARPS_PER_SM == 4;
     }
 
-    void project(const Linear& w, Word input, Word output, Word rows, Word residual=0,
-                 const Norm* norm=nullptr, bool activate=false) {
+    void normalize(const Norm& norm, Word input, Word rows) {
         const Word packers = std::min(rows,capacity(Quant));
-        if (norm && (ops == OpMode::Fused || ops == OpMode::Columns) && rows == 1 && d == 128) {
-            const Word warps = norm_mode == NormMode::Fast ? 4 : 1;
-            const Op op = norm_mode == NormMode::Strict ? NormQuant : NormTree;
-            launch(op,{input,GemmLayout::a_addr,params.at(&norm->scale),
-                       params.at(&norm->bias),rows,d,warps,scales},warps);
+        const Word gamma = params.at(&norm.scale), beta = params.at(&norm.bias);
+        if (pipeline || ((ops == OpMode::Fused || ops == OpMode::Columns) && rows == 1 && d == 128)) {
+            const bool tree = rows == 1 && norm_mode != NormMode::Strict;
+            const Word warps = tree && norm_mode == NormMode::Fast ? 4 : packers;
+            launch(tree ? NormTree : NormQuant,{input,GemmLayout::a_addr,gamma,beta,rows,d,warps,scales},warps);
         } else {
-            if (norm) {
-                launch(NormOp,{input,y,params.at(&norm->scale),params.at(&norm->bias),
-                               rows,d,packers},packers);
-                input = y;
-            }
-            if (columns(rows) && !norm && (w.k == 128 || w.k == 512)) {
-                const Word warps = w.k == 512 ? 8 : 4;
-                launch(QuantColumns,{input,GemmLayout::a_addr,scales,Word(w.k),peaks},warps);
-            } else launch(Quant,{input,GemmLayout::a_addr,scales,rows,Word(w.k),packers},packers);
-        }
-        auto start = ticks;
-        submit(layout.descriptor(w,rows));
-        finish(w.name,start);
-        ++projections;
-        // Diagnostic readback is optional. No projection is computed on the host.
-        if (integers.is_open()) dump(integers,GemmLayout::c_addr,rows*w.n);
-        if (activate && columns(rows)) {
-            launch(PostGelu,{output,GemmLayout::c_addr,scales,peaks,
-                            params.at(&w.q.scales),params.at(&w.bias)},8);
-            return;
-        }
-        const Word warps = column_warps(Post,w.n);
-        launch(Post,{GemmLayout::c_addr,scales,params.at(&w.q.scales),
-                     w.bias.empty()?0:params.at(&w.bias),residual,output,rows,Word(w.n),warps},warps);
-        if (activate) {
-            const Word groups = column_warps(Gelu,rows*w.n);
-            launch(Gelu,{output,rows*w.n,groups},groups);
+            launch(NormOp,{input,y,gamma,beta,rows,d,packers},packers);
+            launch(Quant,{y,GemmLayout::a_addr,scales,rows,d,packers},packers);
         }
     }
 
+    void quantize(Word input, Word rows, Word k) {
+        if (columns(rows)) {
+            launch(QuantColumns,{input,GemmLayout::a_addr,scales,k,peaks},k == 512 ? 8 : 4);
+        } else {
+            const Word warps = std::min(rows,capacity(Quant));
+            launch(Quant,{input,GemmLayout::a_addr,scales,rows,k,warps},warps);
+        }
+    }
+
+    void gemm_tile(const Linear& w, Word rows, Word first, Word a) {
+        begin(layout.descriptor(w,rows,first,a));
+        finish(w.name);
+        ++projections;
+    }
+
+    void gemm(const Linear& w, Word rows, Word a=GemmLayout::a_addr) {
+        gemm_tile(w,rows,0,a);
+        if (integers.is_open()) dump(integers,GemmLayout::c_addr,rows*w.n);
+    }
+
+    // Publish prefix C, then let a single SM launch consume both ranges.
+    // Only the second GEMV signals, after its final write response. Every
+    // warp checks that ticket before it reads a channel in the suffix.
+    void gemv_stream(const Linear& w, Word output, Word cut, bool gelu=false) {
+        constexpr Word warps = 8, group = warps*8;
+        if (cut%group || w.n%group) throw std::invalid_argument("partial GEMV warp group");
+        auto prefix = layout.gemv_slice(w,0,cut);
+        auto suffix = layout.gemv_slice(w,cut,w.n-cut,tail_slot);
+        begin(prefix);
+        finish(w.name);
+        ++tail_ticket;
+        const Word weights = params.at(&w.q.scales);
+        const Word bias = w.bias.empty() ? 0 : params.at(&w.bias);
+        if (gelu) {
+            launch(PostGelu,{output,GemmLayout::c_addr,scales,peaks,weights,bias,
+                             cut/group,tail_addr,tail_ticket},warps,true);
+        } else {
+            launch(PostStream,{GemmLayout::c_addr,scales,weights,bias,0,output,1,cut,warps,
+                               Word(w.n)-cut,tail_addr,tail_ticket},warps,true);
+        }
+        begin(suffix);
+        finish(w.name);
+        projections += 2;
+        if (integers.is_open()) dump(integers,GemmLayout::c_addr,w.n);
+    }
+
+    // Up reads at most 128x128 bytes. The fused consumer can write down's
+    // 128x512 packed bytes and 128 scales while the next up tile runs.
+    static constexpr Word down_a = GemmLayout::a_addr + 128*128;
+    static constexpr Word down_scales = scales + 128*4;
+    static_assert(down_a + 128*512 <= GemmLayout::c_addr && down_scales + 128*4 <= peaks);
+
+    void up_tiles(const Linear& w, Word rows) {
+        // Split only between complete 8-row hardware tiles. Bound the number
+        // of SM launches even for a full 128-token prompt.
+        const Word tiles = (rows+7)/8;
+        const Word cut = (tiles/2)*8;
+        Word first = 0;
+        for (Word count : {cut, rows-cut}) {
+            if (!count) continue;
+            gemm_tile(w,count,first,GemmLayout::a_addr);
+            // GEMM is synchronous. CP also waits for the previous async SM
+            // launch before it updates PARAMS for the next tile.
+            launch(FfnRows,{down_a+first*512,GemmLayout::c_addr+4*first*512,
+                            scales+4*first,down_scales+4*first,
+                            params.at(&w.q.scales),params.at(&w.bias),count},
+                   std::min(count,8u),first+count<rows);
+            first += count;
+        }
+        if (integers.is_open()) dump(integers,GemmLayout::c_addr,rows*w.n);
+    }
+
+    void post(const Linear& w, Word rows, Word output, Word residual, Word row_scales, Word kv_dst=0) {
+        const Word warps = column_warps(Post,w.n);
+        std::vector<Word> args = {GemmLayout::c_addr,row_scales,params.at(&w.q.scales),
+                                 w.bias.empty()?0:params.at(&w.bias),residual,output,rows,Word(w.n),warps};
+        if (kv_dst) args.push_back(kv_dst);
+        launch(kv_dst ? PostKV : Post,args,warps);
+    }
+
+    void project(const Linear& w, Word output, Word rows, Word kv_dst=0) {
+        gemm(w,rows);
+        post(w,rows,output,0,scales,kv_dst);
+    }
+
+    // The caller has prepared A. A fused residual also prepares the next A.
+    void residual(const Linear& w, Word rows, const Norm* next_norm, bool packed_down=false) {
+        const Word row_scales = packed_down ? down_scales : scales;
+        gemm(w,rows,packed_down ? down_a : GemmLayout::a_addr);
+        if (next_norm) {
+            launch(ResidualNorm,{GemmLayout::c_addr,params.at(&w.q.scales),params.at(&w.bias),
+                   row_scales,x,GemmLayout::a_addr,params.at(&next_norm->scale),
+                   params.at(&next_norm->bias),scales},4);
+        } else {
+            post(w,rows,x,x,row_scales);
+        }
+    }
+
+    void feed_forward(const Block& b, Word rows, const Norm* next_norm) {
+        const bool tiled = pipeline && rows >= 8;
+        if (tiled) {
+            up_tiles(b.up,rows);
+        } else {
+            if (stream_gemv && rows == 1) {
+                gemv_stream(b.up,work,192,true);
+            } else if (columns(rows)) {
+                gemm(b.up,rows);
+                launch(PostGelu,{work,GemmLayout::c_addr,scales,peaks,
+                                 params.at(&b.up.q.scales),params.at(&b.up.bias),8},8);
+            } else {
+                project(b.up,work,rows);
+                const Word groups = column_warps(Gelu,rows*b.up.n);
+                launch(Gelu,{work,rows*b.up.n,groups},groups);
+            }
+            quantize(work,rows,b.down.k);
+        }
+        residual(b.down,rows,next_norm,tiled);
+    }
+
     void dump(std::ofstream& file, Word addr, Word count) {
+        drain(); // A diagnostic read must see the result before scratch reuse.
         for (Word i=0; i<count; ++i) {
             Word value = port.peek(addr+i*4);
             file.write(reinterpret_cast<const char*>(&value),4);
@@ -263,12 +404,16 @@ class Forward {
     }
 
 public:
-    unsigned projections=0, launches=0;
+    unsigned projections=0, launches=0, waits=0;
+    bool streams_gemv() const { return stream_gemv; }
     Forward(const fs::path& dir, const Model& m, gpu::driver::CpPort& p, uint64_t limit,
-            const uint64_t& cycles, std::ofstream& log, std::ofstream& raw, const Request& req)
+            const uint64_t& cycles, std::ofstream& log, std::ofstream& raw, const Request& req, bool batching)
         : port(p), gpu(p), display(dir,p), model(m), d(m.cfg.width), hd(d/m.cfg.heads), context(m.cfg.context),
           mode(req.attention), ops(req.ops), norm_mode(req.norm), budget(limit), layout(m,[&p](Word a,Word v){p.poke(a,v);}),
-          trace(log), integers(raw), ticks(cycles) {
+          trace(log), integers(raw), ticks(cycles), batch(batching),
+          pipeline(batch && fs::exists(dir/"pipeline") && ops == OpMode::Columns &&
+                   d == 128 && gpu::cfg::WARPS_PER_SM == 4),
+          stream_gemv(pipeline && !fs::exists(dir/"serial_gemv")) {
         const bool both = dual_attention() || capacity(Gelu) > gpu::cfg::WARPS_PER_SM;
         if ((norm_mode == NormMode::Fast && gpu::cfg::WARPS_PER_SM != 4) ||
             (both && gpu::cfg::NUM_SM < 2) || gpu::cfg::WARPS_PER_SM > 4 ||
@@ -278,6 +423,7 @@ public:
         port.mmio_write(gpu::cfg::MMIO_TIMEOUT_CYCLES,Word(std::min<uint64_t>(limit,UINT32_MAX)));
         if (!gpu.load_kernel((dir/"sm.bin").string(),gpu::cmd::IMG_BASE,both?3:1,limit))
             throw std::runtime_error(gpu.error());
+        if (stream_gemv) tail_ticket = port.peek(tail_addr);
         // The constant prefix [0,64) holds launch arguments. Math constants
         // above it are loaded just once, in the order used by sm/*.inc.
         const float constants[] = {1, .5f, 12582912.f, 1.e-5f, 127, .044715f, .79788456f,
@@ -299,25 +445,56 @@ public:
         add_norm(m.final_norm);
     }
 
+    void restart(const fs::path& dir, const Request& req, bool record) {
+        if (req.cfg.width != model.cfg.width || mode != req.attention || ops != req.ops ||
+            norm_mode != req.norm) throw std::invalid_argument("session configuration changed");
+        // The attention bounds exclude old rows. Diagnostic KV dumps also
+        // compare unused rows, so clear the previously written prefix there.
+        if (record)
+            for (Word h=0; h<2*model.cfg.layers*d/hd; ++h)
+                for (Word i=0; i<Word(length)*hd; ++i)
+                    port.poke(kv+4*(h*context*hd+i),0);
+        length = 0;
+        projections = launches = waits = 0;
+        display.restart(dir,port);
+    }
+
     Floats step(const std::vector<int>& ids, std::ofstream& layers) {
         const Word rows = ids.size();
         if (!rows || rows+length > context) throw std::length_error("context overflow");
         for (Word i=0; i<rows; ++i) port.poke(tokens+4*i,ids[i]);
         const auto& emb = model.embedding;
-        launch(Embed,{tokens,layout.weight(emb),params.at(&emb.q.scales),
-                      position+4*d*length,x,rows,d});
+        const bool fuse = pipeline && rows == 1 && norm_mode == NormMode::Strict;
+        if (fuse) {
+            const auto& ln = model.blocks.front().ln1;
+            launch(EmbedNorm,{tokens,layout.weight(emb),params.at(&emb.q.scales),
+                   position+4*d*length,x,GemmLayout::a_addr,params.at(&ln.scale),params.at(&ln.bias),scales},4);
+        } else {
+            const Word warps = pipeline ? std::min(8u,rows) : 1;
+            launch(Embed,{tokens,layout.weight(emb),params.at(&emb.q.scales),
+                          position+4*d*length,x,rows,d,warps},warps);
+        }
         Word layer_base = kv;
+        unsigned layer = 0;
         for (const auto& b : model.blocks) {
-            project(b.qkv,x,work,rows,0,&b.ln1);
+            if (!fuse) normalize(b.ln1,x,rows);
+            if (stream_gemv && rows == 1) gemv_stream(b.qkv,work,256);
+            else project(b.qkv,work,rows,pipeline && split_attention(rows) ? layer_base : 0);
             attend(layer_base,rows);
-            project(b.out,y,x,rows,x);
-            project(b.up,x,work,rows,0,&b.ln2,true);
-            project(b.down,work,x,rows,x);
+            quantize(y,rows,b.out.k);
+            residual(b.out,rows,fuse ? &b.ln2 : nullptr);
+            if (!fuse) normalize(b.ln2,x,rows);
+            const auto& next = layer+1 < model.blocks.size() ? model.blocks[layer+1].ln1 : model.final_norm;
+            feed_forward(b,rows,fuse ? &next : nullptr);
             if (layers.is_open()) dump(layers,x,rows*d);
-            trace.flush();
+            ++layer;
+            if (!pipeline && layer < model.blocks.size() && (rows > 1 || layer%2 == 0)) drain();
             layer_base += 8*context*d;
         }
-        project(emb,x+4*(rows-1)*d,logits,1,0,&model.final_norm);
+        if (!fuse) normalize(model.final_norm,x+4*(rows-1)*d,1);
+        if (stream_gemv && rows == 1) gemv_stream(emb,logits,768);
+        else project(emb,logits,1);
+        drain(); // Logits are consumed by the host sampler.
         length += rows;
         Floats values(emb.n);
         for (int j=0; j<emb.n; ++j) {
@@ -340,7 +517,7 @@ public:
         std::printf("Display tail cycles=%llu\n",(unsigned long long)(ticks-start));
     }
 
-    void save_screen() const { display.save(port); }
+    void save_screen() { display.save(port); }
 
     void dump_cache(std::ofstream& file) {
         dump(file,kv,2*model.cfg.layers*context*d);
@@ -348,41 +525,61 @@ public:
 };
 
 inline void generate(const fs::path& dir, gpu::driver::CpPort& port,
-                     const uint64_t& ticks, uint64_t budget, bool record) {
+                     const uint64_t& ticks, uint64_t budget, bool record,
+                     const std::function<void()>& report = {}) {
     Request req(dir);
-    Sampler sampler(dir,req.ids);
     Model model=read_model(dir,req.cfg);
+    const bool batch = fs::exists(dir/"batch") || fs::exists(dir/"pipeline");
+    const bool resident = fs::exists(dir/"resident");
     auto output=dir/"device";
     fs::create_directories(output);
     std::ofstream trace, raw, hidden, cache, logits, ids;
     for (auto f : {&trace,&raw,&hidden,&cache,&logits,&ids})
         f->exceptions(std::ios::badbit | std::ios::failbit);
-    if (record) {
-        raw.open(output/"results.i32",std::ios::binary);
-        hidden.open(output/"hidden.f32",std::ios::binary);
-        cache.open(output/"kv.f32",std::ios::binary);
-    }
-    logits.open(output/"logits.f32",std::ios::binary);
-    ids.open(output/"ids.txt");
-    trace.open(output/"operations.tsv");
-    trace << "position\top\tcycles\twarps\n";
     auto begin = ticks;
-    Forward forward(dir,model,port,budget,ticks,trace,raw,req);
-    std::printf("Loaded SM image and model, cycles=%llu warp_slots=%u\n",
-                (unsigned long long)(ticks-begin),unsigned(gpu::cfg::WARPS_PER_SM));
-    for (int i=0; i<req.steps; ++i) {
-        auto start = ticks;
-        Floats values = forward.step(req.ids,hidden);
-        int id = sampler.pick(values);
-        req.ids.assign(1,id);
-        ids << id << std::endl;
-        logits.write(reinterpret_cast<const char*>(values.data()),values.size()*sizeof(float));
-        std::printf("Step %d id=%d GEMM=%u SM=%u cycles=%llu\n",i,id,forward.projections,
-                    forward.launches,(unsigned long long)(ticks-start));
-        std::fflush(stdout);  // A pipe to the text frontend can be block-buffered.
-        forward.present(id,i+1 == req.steps);
+    Forward forward(dir,model,port,budget,ticks,trace,raw,req,batch);
+    bool reused = false;
+    for (;;) {
+        Sampler sampler(dir,req.ids);
+        if (record) {
+            raw.open(output/"results.i32",std::ios::binary);
+            hidden.open(output/"hidden.f32",std::ios::binary);
+            cache.open(output/"kv.f32",std::ios::binary);
+        }
+        logits.open(output/"logits.f32",std::ios::binary);
+        ids.open(output/"ids.txt");
+        trace.open(output/"operations.tsv");
+        trace << "position\top\tcycles\twarps" << (batch ? "\tbatch\tbatch_cycles" : "") << '\n';
+        std::printf("%s SM image and model, cycles=%llu warp_slots=%u stream_gemv=%d\n",
+                    reused ? "Reused" : "Loaded",(unsigned long long)(ticks-begin),
+                    unsigned(gpu::cfg::WARPS_PER_SM),forward.streams_gemv());
+        for (int i=0; i<req.steps; ++i) {
+            auto start = ticks;
+            Floats values = forward.step(req.ids,hidden);
+            int id = sampler.pick(values);
+            req.ids.assign(1,id);
+            ids << id << std::endl;
+            logits.write(reinterpret_cast<const char*>(values.data()),values.size()*sizeof(float));
+            std::printf("Step %d id=%d GEMM=%u SM=%u cycles=%llu\n",i,id,forward.projections,
+                        forward.launches,(unsigned long long)(ticks-start));
+            std::fflush(stdout);  // A pipe to the text frontend can be block-buffered.
+            forward.present(id,i+1 == req.steps);
+        }
+        forward.save_screen();
+        if (record) forward.dump_cache(cache);
+        for (auto f : {&trace,&raw,&hidden,&cache,&logits,&ids})
+            if (f->is_open()) f->close();
+        std::printf("Compute waits=%u\n",forward.waits);
+        if (!resident) break;
+        if (report) report();
+        std::cout << "Request complete" << std::endl;
+        std::string command;
+        if (!std::getline(std::cin,command)) break;
+        if (command != "RUN") throw std::invalid_argument("expected RUN");
+        req = Request(dir);
+        begin = ticks;
+        forward.restart(dir,req,record);
+        reused = true;
     }
-    forward.save_screen();
-    if (record) forward.dump_cache(cache);
 }
 } // namespace tinygpt::sm

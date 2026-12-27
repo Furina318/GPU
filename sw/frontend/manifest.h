@@ -34,6 +34,7 @@ struct Check {
 // 一次内核调用(schema 2): image 行给镜像, param 行给常量区, launch 行提交。
 struct KernelCall {
     std::string image;
+    bool async = false;  // Header ASYNC_LAUNCH, independent of image flags.
     std::vector<std::pair<uint32_t, uint32_t>> params;   // (常量区字节偏移, 值)
     uint32_t    warps = 4;
     bool        has_flags = false;
@@ -208,6 +209,7 @@ inline bool parse_manifest(const std::string& path, Manifest* m, std::string* er
             if (m->schema < 2) return fail("launch 行需要 schema 2");
             if (!pending_image) return fail("launch 没有对应的 image");
             for (size_t i = 1; i < tok.size(); ++i) {
+                if (tok[i] == "async") { pending.async = true; continue; }
                 const size_t eq = tok[i].find('=');
                 if (eq == std::string::npos) return fail("launch 需要 k=v 形式");
                 const std::string k = tok[i].substr(0, eq);

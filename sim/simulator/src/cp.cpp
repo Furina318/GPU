@@ -119,7 +119,7 @@ uint32_t CommandProcessor::gemm_status() const {
 
 // ─────────────────────────── 驱动侧: 追加命令 ───────────────────────────
 
-bool CommandProcessor::queue_full_for(uint32_t bytes) {
+bool CommandProcessor::queue_full_for(uint64_t bytes) {
     const uint32_t used = (tail_ - head_ + queue_size_) % queue_size_;
     if (used + bytes + 4 > queue_size_) {
         set_err(CpErr::CMD_ERROR, "命令队列满(used=" + std::to_string(used) +
@@ -133,13 +133,14 @@ bool CommandProcessor::submit(const std::vector<uint32_t>& words, std::string* e
     auto fail = [&](const std::string& why) { if (err) *err = why; return false; };
     if (words.size() < 2)            return fail("命令至少 2 个字(CMDS §2.2)");
     if (machine_.active())           return fail("内核运行中不能追加命令");
-    if (queue_full_for(uint32_t(words.size() * 4))) return fail(err_detail_);
 
     // 回绕 NOP 填充 + pad 补齐 + 写命令: 与 sim/run-sim 的 host 侧共用同一份实现
     // (sw/driver/ring.h)。这里只需要提供一个"写进本模型内存"的 poke。
     gpu::driver::Ring ring(queue_base_, queue_size_, submit_pad_);
     ring.set_tail(tail_);
-    if (!ring.push(cmd::Cmd{words}, [this](uint32_t a, uint32_t v) { qwrite(a, v); })) {
+    const cmd::Cmd packet{words};
+    if (queue_full_for(ring.span(packet))) return fail(err_detail_);
+    if (!ring.push(packet, [this](uint32_t a, uint32_t v) { qwrite(a, v); })) {
         set_err(CpErr::CMD_ERROR, ring.error());
         return fail(ring.error());
     }
@@ -301,7 +302,7 @@ int CommandProcessor::process(bool run_kernels, std::string* err) {
         if (err_ != CpErr::NO_ERROR) break;
         if (launch_pending_) {
             if (!run_kernels) break;                 // 调试模式: 内核留给用户单步
-            if (!complete_launch(err)) break;
+            if ((!pending_async_ || queue_empty()) && !complete_launch(err)) break;
         }
         if (queue_empty()) break;                    // 注意: 队列空但还有未完成的 LAUNCH 时不能退出
 
@@ -311,10 +312,6 @@ int CommandProcessor::process(bool run_kernels, std::string* err) {
         ci.len      = uint16_t(w0 >> 16);
         ci.flags    = uint8_t(w0 >> 8);
         ci.opcode   = uint8_t(w0);
-        const uint32_t w1 = qread(head_ + 4);
-        ci.signal_id = uint16_t(w1 >> 16);
-        ci.wait_id   = uint16_t(w1);
-
         if (ci.len < 2) { set_err(CpErr::CMD_ERROR, "命令长度 < 2 个字"); break; }
         const uint32_t after = head_ + ci.len * 4u;
         const uint32_t end = queue_base_ + queue_size_;
@@ -327,6 +324,20 @@ int CommandProcessor::process(bool run_kernels, std::string* err) {
             std::snprintf(e, sizeof(e), "命令(0x%08x 起 %u 字)越过 CMD_TAIL=0x%08x(§2.1)", head_, ci.len, tail_);
             set_err(CpErr::CMD_ERROR, e);
             break;
+        }
+        const uint32_t w1 = qread(head_ + 4);
+        ci.signal_id = uint16_t(w1 >> 16);
+        ci.wait_id   = uint16_t(w1);
+        if (launch_pending_) {
+            // The functional SM runs to completion. Retire one independent
+            // GEMM before running an async consumer that may poll its signal.
+            // Only plain ring padding can intervene. Other commands (including
+            // PARAMS and a GEMM with a wait dependency) still drain the SM.
+            const bool padding = ci.opcode == CMD_NOP && !ci.flags &&
+                                 ci.wait_id == SEM_NONE && ci.signal_id == SEM_NONE;
+            if (ci.opcode == CMD_GEMM && ci.wait_id == SEM_NONE && !(ci.flags & cmd::kFlagSync))
+                pending_async_ = false;
+            else if (!padding && !complete_launch(err)) break;
         }
         uint8_t allowed_flags = cmd::kFlagSync | cmd::kFlagIrqOnDone;
         if (ci.opcode == CMD_LAUNCH) allowed_flags |= cmd::kFlagAsyncLaunch;          // ASYNC_LAUNCH
@@ -574,6 +585,7 @@ bool CommandProcessor::exec_launch(const uint32_t* w, CmdInfo& ci) {
     pending_signal_ = ci.signal_id;
     pending_addr_   = ci.addr;
     launch_pending_ = true;
+    pending_async_  = ci.flags & cmd::kFlagAsyncLaunch;
 
     char b[256];
     std::snprintf(b, sizeof(b), "LAUNCH kernel_pc=0x%03x num_warps=%u(= %u 线程) flags=0x%x%s",
@@ -603,6 +615,7 @@ bool CommandProcessor::finish_launch(std::string* err) {
 
 bool CommandProcessor::complete_launch(std::string* err) {
     launch_pending_ = false;
+    pending_async_ = false;
     if (!machine_.launched()) return true;
 
     const StopReason st = machine_.run(timeout_cycles_);
@@ -859,6 +872,7 @@ void CommandProcessor::reset() {
     head_ = tail_;                       // 丢弃未处理命令(§7.3 第 2 条)
     irq_status_ = 0;
     launch_pending_ = false;
+    pending_async_ = false;
     pending_signal_ = SEM_NONE;
     gemm_busy_ = false;
     gemm_done_ = false;

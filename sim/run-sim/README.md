@@ -51,6 +51,8 @@ CP 从命令队列取命令、把内核镜像搬进指令 SRAM、启动 SM;两�
 
 ## 快速开始
 
+在仓库根目录或本目录运行 `make help` 查看目标、构建变量、运行选项和示例，无需先编译。查看各个命令行参数的详细说明可在本目录运行 `make run ARGS="--help"`。
+
 硬件参数和 MMIO 偏移统一维护在 [defines.vh](../../hw/rtl/defines.vh)。构建时自动同步驱动头文件，接口检查可运行 `make check-config`。详见[配置指南](../../docs/CONFIG.md)。
 
 ```bash
@@ -103,7 +105,7 @@ make check                     # 5 个内核、2D 场景和 2 个清单
 make check-cli                 # 逐个选项跑真实二进制(CLI 矩阵,与模拟器共用同一份用例)
 ```
 
-`make demo` 每帧提交 PARAMS 和 LAUNCH，等待 CP 空闲，再将帧缓冲送到 SDL。该目标默认 32×32、4 warp。`--image anim` 的预设为 64×64，4 warp 单帧的 `work` 基线为 6,327 拍。仿真运行秒数受主机和波形开关影响。需要缩小画布时可运行 `make demo W=16 H=16 SCALE=16`。
+`make demo` 每帧提交 PARAMS 和 LAUNCH，等待 CP 空闲，再将帧缓冲送到 SDL。该目标默认 32×32、4 warp。`--image anim` 的预设为 64×64，4 warp 首帧的 `work` 为 6,354 拍，连续四帧平均 6,300 拍。仿真运行秒数受主机和波形开关影响。需要缩小画布时可运行 `make demo W=16 H=16 SCALE=16`。
 
 ### 显示、校验、波形
 
@@ -246,7 +248,9 @@ sim/run-sim/build/run_sim --image clear --warps 8 --no-perf
 - **SM**　`active%` 分母为 `work`。`warp_cy`、`bar_cy`、`fp_wait` 分别累计未退休、处于屏障、请求 FPU 未获准的 warp 拍数，可超过墙钟拍数。`fp_issue` 统计 FPU 接受的标量请求，`fp%` 分母是本 SM 的活动拍数。`make -C sim/run-sim EXTRA_FADD=1` 生成 `build/extra-add/run_sim`，启用第二条加减通路。两个端口每拍合计最多接受 2 个请求，因此该比例可能高于 100%。`lsu_cy` 是共享、全局或冲刷调度器忙的拍数，可能与计算重叠。`fetch_gr` 统计获得取指授权的 warp 数。`shared_extra` 和命令缓存命中、缺失取自顶层计数器的窗口差值。
 - **AXI**　A 口按 CP、SM0、SM1、GEMM 分列，B 口按 2D、矩阵权重分列。`AR/AW` 计地址握手，`AR_wait/AW_wait` 计上游 valid 为高而 ready 为低的拍数。`R%/W%` 是读、写数据握手拍数各占 `work` 的比例。读字节按拍宽计算，写字节按有效字节选通统计，`strobe%` 表示写数据拍的字节利用率。无分母时显示 0。软件合计与 RTL 两口的事务数和字节数按低 32 位核对，结果见 `AXI vs RTL`。
 
-运行 `make -C sim/run-sim bench` 可复测 15 组负载，明细日志和汇总 CSV 会保存在新的 `build/perf/bench-*/` 目录。用 `BASELINE=/path/to/summary.csv` 可与上次的 work 周期比较。实测对照和瓶颈分析见[性能分析](PERF.md)。
+运行 `make -C sim/run-sim bench` 可复测 21 组负载，明细日志和汇总 CSV 保存在当前构建的 `perf/bench-*/` 目录。用 `BASELINE=/path/to/summary.csv` 可与上次的 work 周期比较。实测对照和瓶颈分析见[性能分析](PERF.md)。
+
+`schedule` 行统计 CP 启动脉冲、全部所选 SM 完成、DOORBELL 写入和 STATUS 读取次数。一次双 SM 启动计一次。`startup` 从分发计到首次 warp 活跃之前，`drain` 统计已运行过但无活跃 warp 且未全部完成的周期。`engines_idle` 是 SM、GEMM 和 2D 都未活跃的周期，包含上传和轮询。`sm_gemm` 统计至少一个 warp 活跃且 GEMM 忙的周期。各计数可能相交。
 
 ### 矩阵引擎回归
 
@@ -274,10 +278,7 @@ sim/run-sim/build/run_sim --image clear --warps 8 --no-perf
 - `LAUNCH` 的 `flags` 必须与镜像头 word3 一致,否则 CP 按 `CMDS.md` §5 判
   `CMD_ERROR`。
 
-**逐帧 demo 的环管理**:每帧开始前测试台把 `CMD_HEAD`/`CMD_TAIL` 都写回队列基址
-(`CMDS.md` §7 允许 host 直写 `CMD_HEAD`),再写这一帧的命令。不这么做的话,
-环绕满一圈后 CP 会先把基址残留的旧命令再读一遍(相当于重放整段历史),而测试台
-同时在同一个位置写新帧 —— 命令与参数就错配了,表现为内核跑到一半卡死。
+**逐帧 demo 的环管理**　每帧等到 IDLE 后从当前 TAIL 继续追加，环尾按需填 NOP 并自动折回。anim 的像素数、步长和 FB 基址在首帧上传，后续从偏移 12 开始更新七个字，和 LAUNCH 共用一条 64 B 缓存行。每帧仍更新 SEM[0]，显示前等待完成。
 
 ## 与参考模型的对拍
 
@@ -297,9 +298,11 @@ A 口统计 CP、两个 SM 与 GEMM 的所有事务，包含单字读写。B 口
 
 ### 混合帧清单(`sw/tests/hybrid_frame/`)
 
-`schema 2` 支持 `image`、`param` 和 `launch`。`hybrid_frame.kmeta` 用异步 `FILL` 填底部 36 行，`clear.bin` 负责顶部 12 行，最后用 `BLIT` 叠加精灵。两条路径写入互不相交的区域，可以并行。后续 2D 命令等待前一次异步操作完成。两个后端使用同一张黄金图。
+`schema 2` 支持 `image`、`param` 和 `launch`。`launch warps=8 async` 在命令头设置 ASYNC_LAUNCH，后续独立 GEMM 可以与 SM 并行。清单作者须确认两者没有读写或写写冲突。有依赖时使用默认同步启动。C++ 后端核对结果，实际重叠由 RTL 测量。
 
-RTL 后端把 `FILL → LOAD_KERNEL → PARAMS → LAUNCH → BLIT → FLUSH` 放在同一批。实测 2D BUSY 与 shader 重叠 1,084 拍，见[同步与异步对照](PERF.md#混合帧的异步收益)。清单复用镜像地址或在命令后追加主机写入时，两个后端都先执行完前一批。RTL 命令环空间不足时也会先提交再回卷。
+`hybrid_frame.kmeta` 用异步 `FILL` 填底部 36 行，`clear.bin` 负责顶部 12 行，最后用 `BLIT` 叠加精灵。两条路径写入互不相交的区域，可以并行。后续 2D 命令等待前一次异步操作完成。两个后端使用同一张黄金图。
+
+RTL 后端把 `FILL → LOAD_KERNEL → PARAMS → LAUNCH → BLIT → FLUSH` 放在同一批。实测 2D BUSY 与 shader 重叠 1,100 拍，历史数据见[同步与异步对照](PERF.md#混合帧的异步收益)。清单复用镜像地址或在命令后追加主机写入时，两个后端都先执行完前一批。RTL 命令环空间不足时也会先提交再回卷。
 
 ### 2D 引擎清单用例(`sw/tests/gfx2d_ops/`)
 

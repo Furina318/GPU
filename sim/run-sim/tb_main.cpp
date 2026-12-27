@@ -42,6 +42,18 @@
 
 #if defined(RUNSIM_HAVE_SDL)
 #include <SDL.h>
+
+// 一次大的 LAUNCH 可能持续很久，等待硬件和读回像素期间也要响应窗口事件。
+struct WindowClosed {};
+static bool poll_window()
+{
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_QUIT || (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE))
+            return false;
+    }
+    return true;
+}
 #endif
 
 #if defined(RUNSIM_FST)
@@ -91,6 +103,10 @@ static void tick(int n = 1)
         top->clk = 1;
         top->eval();
         ++cyc;  // one rising edge per tick, two waveform samples
+#if defined(RUNSIM_HAVE_SDL)
+        if ((cyc & 1023) == 0 && SDL_WasInit(SDL_INIT_VIDEO) && !poll_window())
+            throw WindowClosed{};
+#endif
         sim_ps += 5000;
 #if defined(RUNSIM_FST)
         if (tfp_fst) tfp_fst->dump(sim_ps);
@@ -298,7 +314,14 @@ static std::vector<uint32_t> parse_list(const char* s)
 //  sw/verify 的两个适配器: 内核用例层只认"读内存/写内存"和"打日志"
 //  这里的 ram_read/ram_write 是 AXI RAM 模型的直写口(不经过 CP)
 struct RtlMem final : gpu::verify::Mem {
-    uint32_t read(uint32_t addr) override { return ram_read(addr); }
+    // 验证刚读回的整帧时复用这些像素，避免对同一地址再次执行 top->eval()。
+    const std::vector<uint32_t>* frame = nullptr;
+    uint32_t base = 0;
+    uint32_t read(uint32_t addr) override {
+        if (frame && addr >= base && !((addr - base) & 3) && (addr - base) / 4 < frame->size())
+            return (*frame)[(addr - base) / 4];
+        return ram_read(addr);
+    }
     void write(uint32_t addr, uint32_t v) override { ram_write(addr, v); }
 };
 
@@ -346,20 +369,17 @@ public:
         // 纹理尺寸在 init 时定死; 万一调用方给的缓冲比它小, 宁可跳过也不要越界读
         if (!tex_ || px.size() < size_t(w_) * size_t(h_)) return;
         if (SDL_UpdateTexture(tex_, nullptr, px.data(), w_ * int(sizeof(uint32_t))) != 0) return;
-        SDL_RenderClear(rnd_);
-        SDL_RenderCopy(rnd_, tex_, nullptr, nullptr);
-        SDL_RenderPresent(rnd_);
+        redraw();
     }
 
-    // false = 用户关窗或按 ESC
-    bool poll()
+    // 静态图只上传一次纹理，后续窗口重绘不再提交 GPU 命令。
+    void hold()
     {
-        SDL_Event e;
-        while (SDL_PollEvent(&e)) {
-            if (e.type == SDL_QUIT) return false;
-            if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) return false;
+        SDL_Event event;
+        while (SDL_WaitEvent(&event)) {
+            if (event.type == SDL_QUIT || (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_ESCAPE)) break;
+            if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_EXPOSED) redraw();
         }
-        return true;
     }
 
     ~Viewer()
@@ -371,6 +391,13 @@ public:
     }
 
 private:
+    void redraw()
+    {
+        SDL_RenderClear(rnd_);
+        SDL_RenderCopy(rnd_, tex_, nullptr, nullptr);
+        SDL_RenderPresent(rnd_);
+    }
+
     SDL_Window*   win_ = nullptr;
     SDL_Renderer* rnd_ = nullptr;
     SDL_Texture*  tex_ = nullptr;
@@ -466,7 +493,11 @@ struct RtlManifestBackend final : fe::Backend {
         return true;
     }
     const char* name() const override { return "rtl"; }
-    void begin() override { gpu.rewind(); }
+    void begin() override {
+        gpu.rewind();
+        // 清单中的 SG 分块乘法和 GEMM 命令都可能超过 CP 复位时的等待上限。
+        port.mmio_write(gpu::cfg::MMIO_TIMEOUT_CYCLES, budget > UINT32_MAX ? UINT32_MAX : uint32_t(budget));
+    }
     void poke(uint32_t a, uint32_t w) override { port.poke(a, w); }
     uint32_t peek(uint32_t a) override { return port.peek(a); }
     void set_view(const fe::View& v) override {
@@ -474,9 +505,6 @@ struct RtlManifestBackend final : fe::Backend {
     }
     bool submit_gemm(const gpu::cmd::Cmd& cmd, std::string* err) override {
         if (!reserve_lines(1, err)) return false;
-        // 大矩阵可超过 CP 默认超时，使用清单的等待预算。
-        if (budget > gpu::cfg::CP_TIMEOUT_CYCLES)
-            port.mmio_write(gpu::cfg::MMIO_TIMEOUT_CYCLES, budget > UINT32_MAX ? UINT32_MAX : uint32_t(budget));
         if (!gpu.push(cmd)) { *err = gpu.error(); return false; }
         return true;
     }
@@ -544,7 +572,8 @@ static int simulate(int argc, char** argv)
     bool fb_base_given = false, w_given = false, h_given = false;
     int frames = -1, fps = 30, scale = 6;
     bool view = false, ascii = false, verify = true, vsync = false;
-    uint64_t max_cycles = 5'000'000;
+    constexpr uint32_t default_cycles = 5'000'000;
+    uint64_t max_cycles = default_cycles;
     std::map<uint32_t, uint32_t> params;   // 字节偏移 -> 值
 
     auto bad = [](const std::string& s) { std::fprintf(stderr, "%s\n", s.c_str()); return 1; };
@@ -626,8 +655,6 @@ static int simulate(int argc, char** argv)
 
     trace_on = p.has("trace");
 
-    const uint32_t lanes = warps * LANES_PER_WARP;      // 本配置总共多少 lane
-
     // 镜像与内核两边互相推断(清单模式不需要镜像, 跳过)
     if (manifest.empty() && model_dir.empty()) {
         if (kernel.empty()) kernel = fe::base_name(image);
@@ -639,6 +666,11 @@ static int simulate(int argc, char** argv)
                          image.c_str(), kernel.c_str(), kernel.c_str());
         }
     }
+
+    if (!p.has("warps") && scene.empty()) {
+        if (const auto* spec = kernels::find(kernel)) warps = spec->warps;
+    }
+    const uint32_t lanes = warps * LANES_PER_WARP;
 
     Verilated::commandArgs(argc, argv);
     top = new Vgpu_system;
@@ -795,7 +827,17 @@ static int simulate(int argc, char** argv)
     vctx.fb_base = fb_base;
     vctx.fb_w = disp_w;
     vctx.fb_h = disp_h;
-    if (frames < 0) frames = view ? 0 : 1;   // 只有交互窗口才默认一直跑
+    const bool static_canvas = scene.empty() && (kernel == "sunset" || kernel == "weave");
+    const bool hold_still = view && static_canvas && !p.has("frames");
+    if (frames < 0) frames = view && !hold_still ? 0 : 1;
+    if (!p.has("max-cycles") && (w_given || h_given))
+        max_cycles = fe::canvas_cycles(default_cycles, disp_w, disp_h);
+    // 驱动等待和硬件命令等待都要覆盖一帧。只延长主机轮询仍会触发 CPERR_TIMEOUT。
+    const uint32_t cp_timeout = max_cycles > UINT32_MAX ? UINT32_MAX : uint32_t(max_cycles);
+    g_port.mmio_write(gpu::cfg::MMIO_TIMEOUT_CYCLES, cp_timeout);
+    if (p.has("max-cycles") || cp_timeout > default_cycles)
+        std::printf("CP 单次等待上限 %u 周期%s\n", cp_timeout,
+                    p.has("max-cycles") ? "" : "（根据画布自动调整）");
 
     // ---- 3. 常量区参数 + 输入缓冲: 表在 sw/kernels + sw/verify, 这里只做查表 ----
     if (scene.empty()) {
@@ -828,6 +870,8 @@ static int simulate(int argc, char** argv)
                     image.c_str(), img.size_bytes, img.entry_off, img.flags, warps);
         if (gpu.flush_and_wait(max_cycles)) {
             std::fprintf(stderr, "LOAD_KERNEL 失败: rc=%d\n", gpu.last_rc());
+            if (gpu.last_rc() == -2 || g_port.mmio_read(gpu::cfg::MMIO_CP_ERROR) == gpu::cfg::CPERR_TIMEOUT)
+                std::fprintf(stderr, "TIMEOUT。请检查 --max-cycles 是否足够加载镜像。\n");
             gpu.dump(stderr);
             return 1;
         }
@@ -912,7 +956,16 @@ static int simulate(int argc, char** argv)
             return rc;
         // wait_idle already checked STATUS.ERROR (cp_error != CPERR_NONE).
 
-        for (uint32_t i = 0; i < disp_w * disp_h; ++i) fb[i] = ram_read(fb_base + 4 * i);
+        if (view || ascii || !ppm_dir.empty() || !fb_out.empty() || (verify && !scene.empty())) {
+            for (size_t i = 0; i < fb.size(); ++i) {
+#if defined(RUNSIM_HAVE_SDL)
+                if (view && (i & 2047) == 0 && !poll_window()) throw WindowClosed{};
+#endif
+                fb[i] = ram_read(fb_base + 4 * i);
+            }
+            vmem.frame = &fb;
+            vmem.base = fb_base;
+        }
         ++n_frames;
         if (monitor) monitor->frames = n_frames;
 
@@ -939,11 +992,12 @@ static int simulate(int argc, char** argv)
             }
         }
 
+        vmem.frame = nullptr;
         // 显示
 #if defined(RUNSIM_HAVE_SDL)
         if (view) {
             viewer.present(fb);
-            if (!viewer.poll()) quit = true;
+            if (!poll_window()) throw WindowClosed{};
         }
 #endif
         if (ascii) print_ascii(fb, disp_w, disp_h, ascii_cols, ascii_rows);
@@ -969,6 +1023,11 @@ static int simulate(int argc, char** argv)
     std::printf("%s 完成: %u 帧, 共 %llu 周期(%.1f 周期/帧)\n",
                 (scene.empty() ? kernel : scene).c_str(), n_frames, (unsigned long long)(cyc - c0),
                 n_frames ? double(cyc - c0) / double(n_frames) : 0.0);
+    const double seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - t_start).count();
+    if (!quiet && seconds > 0.0 && n_frames && (view || p.has("frames") || static_canvas))
+        std::fprintf(stderr, "主机耗时 %.3f 秒，平均 %.2f 毫秒/帧，实际 %.3f 帧/秒\n",
+                    seconds, 1000.0 * seconds / n_frames, n_frames / seconds);
     std::printf("帧区间: A 口 AR/AW %u/%u, 读/写 %u/%u B，B 口 AR/AW %u/%u, 读/写 %u/%u B\n",
                 top->ctr_ar - ar0, top->ctr_aw - aw0,
                 top->ctr_a_rd_bytes - a_rd0, top->ctr_a_wr_bytes - a_wr0,
@@ -1056,12 +1115,28 @@ static int simulate(int argc, char** argv)
         return 3;
     }
     if (verify) std::printf("校验通过\n");
+#if defined(RUNSIM_HAVE_SDL)
+    if (hold_still) {
+        std::printf("静态画面已完成，按 Esc 或关闭窗口退出。用 --frames N 测试连续渲染。\n");
+        std::fflush(stdout);
+        viewer.hold();
+    }
+#endif
     return 0;
 }
 
 int main(int argc, char** argv)
 {
-    const int rc = simulate(argc, argv);
+    int rc = 0;
+#if defined(RUNSIM_HAVE_SDL)
+    try {
+        rc = simulate(argc, argv);
+    } catch (const WindowClosed&) {
+        std::printf("已关闭窗口，停止当前帧。\n");
+    }
+#else
+    rc = simulate(argc, argv);
+#endif
     if (monitor) monitor->finish(*top, cyc, rc, argc, argv);
     delete top;
     return rc;

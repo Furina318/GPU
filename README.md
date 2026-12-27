@@ -82,6 +82,9 @@ make check-cli            # 逐个选项跑真实二进制(CLI 矩阵)
 
 # 3) 自定义着色语言
 make run-sg KERNEL=abs    # 编译并运行 SG 示例，用内置参考结果校验
+make run-sg KERNEL=sunset ARGS="--view --fb 160x100 --warps 8"  # 用 SG 向量、函数和颜色库画落日
+make run-sg KERNEL=weave ARGS="--view --fb 96x64"  # 用二维并行循环和小矩阵画编织纹理
+make bench-sg-matmul ARGS="--m 128 --n 128 --k 128 --compare"  # 比较 SG 分块与逐行矩阵乘法
 make sg                   # sw/sg/*.sg → build/sg/ 下的 .S 和 .bin
 make check-sg             # 编译器、汇编器和 SG 内核回归
 
@@ -100,7 +103,7 @@ make -C sim/run-sim run ARGS="--image clear --warps 8"      # 唯一入口: 参�
 make -C sim/run-sim run ARGS="--image anim --view"          # SDL 窗口逐帧显示
 make -C sim/run-sim run ARGS="--image matmul --fst wave.fst" # 存 FST 波形
 make -C sim/run-sim check     # 5 个内核、2D 场景和 2 个清单
-make -C sim/run-sim check-sg  # 同一套主机参数和校验器，运行 SG 版本的 5 个内核
+make -C sim/run-sim check-sg  # 同一套主机参数和校验器，运行 7 个 SG 内核
 make -C sim/run-sim bench     # 21 组性能测试，含 anim 与 GEMM 串行、并行对照
 make -C sim/run-sim check-cli # RTL 侧的 CLI 选项矩阵(与模拟器同一份用例)
 make -C sim/run-sim run ARGS="--manifest ../../sw/tests/gfx2d_ops/gfx2d_ops.kmeta"  # 同一份清单跑在 RTL 上
@@ -144,7 +147,7 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 | 写 shader 内核 | [`docs/ISA.md`](docs/ISA.md)(§2 执行模型、§4 指令格式、§5 指令参考、§7 内核示例、附录 A 汇编语法) |
 | 写 host 驱动 / 管理 CP | [`docs/CMDS.md`](docs/CMDS.md)(§2 队列、§3 命令表、§6 命令格式、§7 MMIO、§8 错误码、§10 同步) |
 | 用 2D/3D 引擎画图 | [`docs/GFX.md`](docs/GFX.md)(§2 格式、§3 寄存器、§4 命令编码、§5 光栅化、§6 混合、§10 3D 引擎) |
-| 用 SG 写内核 | [入门与示例](sw/sg/README.md) · [语言手册与迁移说明](sw/grammer.md) |
+| 用 SG 写内核 | [入门与示例](sw/sg/README.md) · [FP32 矩阵库](sw/sg/lib/README.md) · [语言手册与迁移说明](sw/grammer.md) |
 | 复现性能数据 | [RTL 测试台](sim/run-sim/README.md)、[性能分析](sim/run-sim/PERF.md) |
 | 修改共享参数或模拟器默认值 | [配置指南](docs/CONFIG.md) |
 | 开发矩阵引擎与模型推理 | [TinyGPT 推理设计与使用](docs/TINYGPT.md) |

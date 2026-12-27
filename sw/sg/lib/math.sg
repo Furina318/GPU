@@ -1,0 +1,19 @@
+# 标量函数。min、max、sqrt 和 fma 已有对应的浮点指令。
+fn abs(x: f32) -> f32 {
+    return max(x, -x);
+}
+
+fn clamp(x: f32, low: f32, high: f32) -> f32 {
+    return min(max(x, low), high);
+}
+
+fn step(edge: f32, x: f32) -> f32 {
+    if x < edge { return 0.0; }
+    return 1.0;
+}
+
+# 要求 low < high，区间两端的斜率都为零。
+fn smoothstep(low: f32, high: f32, x: f32) -> f32 {
+    var t = clamp((x - low) / (high - low), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}

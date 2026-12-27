@@ -1,17 +1,24 @@
-# 主机每帧更新 frame。三个通道以 1、2、3 倍速在 0 和 255 之间往返。
-kernel clear(n: int, base: int, stride: int, frame: int, speed: int):
-    t = frame * speed
-    red = (((base >>> 16) & 255) + t) & 511
-    green = (((base >>> 8) & 255) + 2 * t) & 511
-    blue = ((base & 255) + 3 * t) & 511
+# 其他内核可用 import clear.sg; 复用颜色计算。主机每帧更新 frame。
+fn clear_channel(channel: i32, phase: i32) -> i32 {
+    var value = (channel + phase) & 511;
+    if value > 255 {
+        value = 511 - value;
+    }
+    return value;
+}
 
-    if red > 255:
-        red = 511 - red
-    if green > 255:
-        green = 511 - green
-    if blue > 255:
-        blue = 511 - blue
+# 三个通道以 1、2、3 倍速在 0 和 255 之间往返。
+fn clear_color(base: i32, frame: i32, speed: i32) -> i32 {
+    var t = frame * speed;
+    var red = clear_channel((base >>> 16) & 255, t);
+    var green = clear_channel((base >>> 8) & 255, 2 * t);
+    var blue = clear_channel(base & 255, 3 * t);
+    return (base & 0xff000000) | (red << 16) | (green << 8) | blue;
+}
 
-    color = (base & 0xff000000) | (red << 16) | (green << 8) | blue
-    for i in parallel(n, stride):
-        framebuffer[i] = color
+kernel clear(n: i32, base: i32, stride: i32, frame: i32, speed: i32) {
+    var color = clear_color(base, frame, speed);
+    for i in parallel(n, stride) {
+        framebuffer[i] = color;
+    }
+}

@@ -1,0 +1,108 @@
+# FP32 大矩阵。B、C 按行存。rows=M，cols=N，depth=K。
+# stride 是本次启动的总线程数。输出必须与输入分开。
+
+# 项目内核约定 A 按列存。每一行前进 1 个元素，每一列前进 rows 个元素。
+fn gemm(a: f32[], b: f32[], c: f32[],
+        rows: i32, cols: i32, depth: i32, stride: i32) {
+    gemm_strided(a, b, c, rows, cols, depth, stride, 1, rows);
+}
+
+# 普通行主序输入无需预先转置。
+fn gemm_rows(a: f32[], b: f32[], c: f32[],
+             rows: i32, cols: i32, depth: i32, stride: i32) {
+    gemm_strided(a, b, c, rows, cols, depth, stride, depth, 1);
+}
+
+# 边缘的单个内积与整块采用相同的 k 升序和融合乘加。
+fn gemm_cell(a: f32[], b: f32[], row: i32, col: i32,
+             cols: i32, depth: i32, row_step: i32, k_step: i32) -> f32 {
+    var total = 0.0;
+    for k in range(depth) {
+        total = fma(a[k * k_step + row * row_step], b[k * cols + col], total);
+    }
+    return total;
+}
+
+# 一个线程同时累加 4 行 × 2 列，左右半区各取一列。相邻 lane 访问相邻的 B、C。
+fn gemm_strided(a: f32[], b: f32[], c: f32[], rows: i32, cols: i32,
+                depth: i32, stride: i32, row_step: i32, k_step: i32) {
+    var half = cols >> 1;
+    for tile in parallel((rows >> 2) * half, stride) {
+        var row = (tile / half) * 4;
+        var col = tile % half;
+        var s0 = vec2(0.0);
+        var s1 = vec2(0.0);
+        var s2 = vec2(0.0);
+        var s3 = vec2(0.0);
+        for k in range(depth) {
+            var offset = k * cols + col;
+            var pair: vec2<f32>;
+            pair.x = b[offset];
+            pair.y = b[offset + half];
+
+            offset = k * k_step + row * row_step;
+            var x = a[offset];
+            s0 = fma(x, pair, s0);
+            offset += row_step;
+            x = a[offset];
+            s1 = fma(x, pair, s1);
+            offset += row_step;
+            x = a[offset];
+            s2 = fma(x, pair, s2);
+            offset += row_step;
+            x = a[offset];
+            s3 = fma(x, pair, s3);
+        }
+        var dst = row * cols + col;
+        c[dst] = s0.x;
+        c[dst + half] = s0.y;
+        dst += cols;
+        c[dst] = s1.x;
+        c[dst + half] = s1.y;
+        dst += cols;
+        c[dst] = s2.x;
+        c[dst + half] = s2.y;
+        dst += cols;
+        c[dst] = s3.x;
+        c[dst + half] = s3.y;
+    }
+
+    # 奇数列的最右一列和底部 0 至 3 行。两个区域不重叠。
+    if (cols & 1) != 0 {
+        for row in parallel(rows & ~3, stride) {
+            c[row * cols + cols - 1] = gemm_cell(a, b, row, cols - 1, cols, depth, row_step, k_step);
+        }
+    }
+    for i in parallel((rows & 3) * cols, stride) {
+        var row = (rows & ~3) + i / cols;
+        var col = i % cols;
+        c[row * cols + col] = gemm_cell(a, b, row, col, cols, depth, row_step, k_step);
+    }
+}
+
+# 行主序 A × 向量 x。一个 warp 计算一行，尾段缺少的 lane 以零参与归约。
+fn gemv(a: f32[], x: f32[], y: f32[], rows: i32, depth: i32, stride: i32) {
+    for row in range(warp_id(), rows, stride / WARP_SIZE) {
+        var total = 0.0;
+        var start = row * depth;
+        for k in range(lane_id(), depth, WARP_SIZE) {
+            total = fma(a[start + k], x[k], total);
+        }
+        var sum = warp_sum(total);
+        if lane_id() == 0 { y[row] = sum; }
+    }
+}
+
+# 行主序转置，输出大小为 cols × rows，需要独立的输出缓冲区。
+fn transpose_f32(src: f32[], dst: f32[], rows: i32, cols: i32, stride: i32) {
+    for p in parallel2d(cols, rows, stride) {
+        dst[p.x * rows + p.y] = src[p.y * cols + p.x];
+    }
+}
+
+# y = alpha * x + beta * y，向量或连续存储的同形矩阵。
+fn axpby(x: f32[], y: f32[], alpha: f32, beta: f32, count: i32, stride: i32) {
+    for i in parallel(count, stride) {
+        y[i] = fma(alpha, x[i], beta * y[i]);
+    }
+}

@@ -59,6 +59,9 @@ help:
 	@echo "make demo                                               只编译 demo(不运行)"
 	@echo "make images                                             只汇编出镜像"
 	@echo "make sg / run-sg KERNEL=abs / check-sg                  编译 SG 示例、运行一个内核、校验 SG"
+	@echo 'make run-sg KERNEL=sunset ARGS="--fb 160x100 --warps 8 --view"  绘制 SG 落日'
+	@echo 'make run-sg KERNEL=weave ARGS="--fb 96x64 --view"        用矩阵变换绘制编织纹理'
+	@echo 'make bench-sg-matmul ARGS="--m 128 --n 128 --k 128 --compare"  校验 SG 分块矩阵乘法并比较周期'
 	@echo "make clean"
 	@echo
 	@echo "所有目标都可用 ARGS 透传统一选项(--image/--warps/--param/--check/--json ...), 见 sw/frontend/README.md"
@@ -157,19 +160,25 @@ images: $(IMAGES)
 ## SG 示例单独放在 build/sg，保留同名手写内核用于对照。
 SG_SRCS := $(wildcard ../../sw/sg/*.sg)
 SG_BINS := $(patsubst ../../sw/sg/%.sg,$(BUILD)/sg/%.bin,$(SG_SRCS))
-SG_COMPILER := ../../sw/compiler.py ../../sw/sg_parser.py
+SG_COMPILER := ../../sw/compiler.py ../../sw/sg_parser.py ../../sw/sg_module.py ../../sw/sg_vectors.py ../../sw/sg_types.py
+-include $(SG_BINS:.bin=.d)
 
 sg: $(SG_BINS) $(SG_BINS:.bin=.S)
 
 $(BUILD)/sg/%.bin $(BUILD)/sg/%.S: ../../sw/sg/%.sg $(SG_COMPILER) $(ASM) $(GPU_DEFINES) $(GPU_GENERATOR) | $(BUILD)
-	python3 ../../sw/compiler.py $< -o $(BUILD)/sg/$*.S --image $(BUILD)/sg/$*.bin
+	python3 ../../sw/compiler.py $< -o $(BUILD)/sg/$*.S --image $(BUILD)/sg/$*.bin --depfile $(BUILD)/sg/$*.d
 
-.PHONY: run-sg check-sg
+.PHONY: run-sg check-sg bench-sg-matmul
+# SG 图形示例的默认预览尺寸与 RTL 一致。
+SG_FB = $(if $(filter sunset weave,$(KERNEL)),$(if $(filter --fb --fb=%,$(ARGS)),,--fb 64x40))
 run-sg: $(BUILD)/simulator $(BUILD)/sg/$(KERNEL).bin
-	$(BUILD)/simulator --image $(BUILD)/sg/$(KERNEL).bin $(ARGS)
+	$(BUILD)/simulator --image $(BUILD)/sg/$(KERNEL).bin $(SG_FB) $(ARGS)
 
 check-sg: $(BUILD)/simulator sg
 	SG_BUILD=$(abspath $(BUILD)) python3 ../../sw/tests/test_sg.py
+
+bench-sg-matmul: $(BUILD)/simulator
+	python3 ../../sw/tests/bench_sg_matmul.py --exe $< $(ARGS)
 
 $(BUILD)/%.bin: ../../sw/kernels/%.S $(ASM) $(GPU_DEFINES) $(GPU_GENERATOR) | $(BUILD)
 	python3 $(ASM) $< --format image -o $@

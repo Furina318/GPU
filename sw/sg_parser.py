@@ -1,7 +1,7 @@
 """SG 词法、语法树和递归下降解析器。新旧写法共用表达式和语句节点。"""
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional
 
 
 ERRORS = {
@@ -10,23 +10,48 @@ ERRORS = {
     'E007': '未定义标签', 'E008': '重复定义', 'E009': '未定义符号',
     'E010': '地址或下标无效', 'E011': '共享内存溢出', 'E012': '不支持浮点取余',
     'E013': '共享内存跨 warp 未同步', 'E014': '插入指令非法', 'E015': '镜像超出容量',
+    'E016': '模块导入错误', 'E017': '函数定义错误',
 }
 
 
 class SgError(Exception):
     def __init__(self, code: Optional[str], line: int, msg: str):
         self.code, self.line, self.msg = code, line, msg
+        self.path = None
         super().__init__(f"{code}: {msg}" if code else msg)
 
     def format(self, path: str) -> str:
         tag = f"{self.code} {ERRORS[self.code]}" if self.code else "语法错误"
-        return f"{path}:{self.line}: {tag}: {self.msg}"
+        return f"{self.path or path}:{self.line}: {tag}: {self.msg}"
 
 
 # 括号里的换行只用于排版。其余行保留缩进，交给 parse_block 检查。
-SYMBOLS = ('-:', '==', '!=', '<=', '>=', '&&', '||', '>>>', '<<', '>>',
+SYMBOLS = ('-:', '->', '==', '!=', '<=', '>=', '&&', '||', '>>>', '<<', '>>',
            '+=', '-=', '*=', '/=', '=', '+', '-', '*', '/', '%', '&', '|', '^',
-           '~', '<', '>', '(', ')', '[', ']', ',', ':', '@', '!')
+           '~', '<', '>', '(', ')', '[', ']', ',', ':', '@', '!', '.',
+           '{', '}', '『', '』', ';')
+BRACES = {'{': '}', '『': '』'}
+SCALARS = {'int': 'int', 'float': 'float', 'i32': 'int', 'f32': 'float', 'bool': 'bool'}
+VECTORS = ('vec2', 'vec3', 'vec4')
+MATRICES = ('mat2', 'mat3', 'mat4')
+
+
+def is_vector(ty):
+    return ty.split('<')[0] in VECTORS
+
+
+def matrix_size(ty):
+    return int(ty[3]) if ty.split('<')[0] in MATRICES else 0
+
+
+def element(ty):
+    return ty[5:-1] if is_vector(ty) else ty
+
+
+def vector_type(n, scalar):
+    return f'vec{n}<{scalar}>' if n > 1 else scalar
+
+
 NUM_RE = re.compile(r'0[xX][0-9a-fA-F]+|(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[fF]?')
 ID_RE = re.compile(r'[A-Za-z_]\w*')
 
@@ -45,18 +70,25 @@ def tokenize(src: str) -> List[Token]:
     lines = src.splitlines()
     depth = 0
     for number, raw in enumerate(lines, 1):
-        line = raw.split('#', 1)[0].expandtabs(4).rstrip()
+        line = raw.expandtabs(4).rstrip()
         if not line:
             continue
         indent = i = len(line) - len(line.lstrip())
         while i < len(line):
+            if line[i] == '#' or line.startswith('//', i):
+                break
             if line[i].isspace():
                 i += 1
                 continue
             number_match = NUM_RE.match(line, i)
             name_match = ID_RE.match(line, i)
             value = None
-            if number_match:
+            if line[i] == '"':
+                end = line.find('"', i + 1)
+                if end == -1:
+                    raise SgError(None, number, '导入路径缺少右引号')
+                kind, text = 'PATH', line[i:end+1]
+            elif number_match:
                 text = number_match[0]
                 is_hex = text.lower().startswith('0x')
                 is_float = not is_hex and any(c in text.lower() for c in '.fe')
@@ -68,7 +100,8 @@ def tokenize(src: str) -> List[Token]:
             elif name_match:
                 kind, text = 'ID', name_match[0]
                 if text == 'ass' and i == indent:  # 保留含点号和谓词的原始指令
-                    tokens.append(Token('ASM', line[name_match.end():].strip(), number, indent))
+                    inst = re.split(r'#|//', line[name_match.end():], maxsplit=1)[0].strip()
+                    tokens.append(Token('ASM', inst, number, indent))
                     break
                 text_op = {'and': '&&', 'or': '||', 'not': 'not'}.get(text)
                 if text_op:
@@ -88,7 +121,7 @@ def tokenize(src: str) -> List[Token]:
                         raise SgError(None, number, f"多余的 {text}")
             tokens.append(Token(kind, text, number, indent, value))
             i += len(text)
-        if not depth:
+        if not depth and tokens and tokens[-1].line == number:
             tokens.append(Token('NEWLINE', '', number, indent))
     if depth:
         raise SgError(None, len(lines), "缺少右括号")
@@ -122,6 +155,21 @@ class Var(Expr):
 
 
 @dataclass
+class Member(Expr):
+    base: Expr
+    fields: str
+
+
+def member_path(expr):
+    """将 vertices[i].color.rgb 拆成数组元素和有序的两级字段。"""
+    path = []
+    while isinstance(expr, Member):
+        path.append(expr)
+        expr = expr.base
+    return expr, path[::-1]
+
+
+@dataclass
 class Call(Expr):
     name: str
     args: List[Expr]
@@ -147,7 +195,13 @@ class Stmt:
 
 @dataclass
 class Assign(Stmt):
-    target: Var
+    target: Expr
+    value: Expr
+    declaration: Optional[str] = None  # '' 表示 var 自动推断
+
+
+@dataclass
+class Return(Stmt):
     value: Expr
 
 
@@ -231,6 +285,32 @@ class Kernel:
     legacy: bool
 
 
+@dataclass
+class Function:
+    line: int
+    name: str
+    params: list
+    result: Optional[str]
+    body: List[Stmt]
+    path: str = ''
+
+
+@dataclass
+class Struct:
+    name: Token
+    fields: list
+    path: str = ''
+
+
+@dataclass
+class Module:
+    imports: list
+    constants: list
+    structs: List[Struct]
+    functions: List[Function]
+    kernel: Optional[Kernel] = None
+
+
 class Parser:
     def __init__(self, toks: List[Token]):
         self.toks = toks
@@ -266,22 +346,64 @@ class Parser:
             raise SgError(None, t.line, f"期望标识符，实际 {t.text!r}")
         return t
 
+    def numeric_suffix(self, t):
+        self.expect('<')
+        scalar = self.expect_id()
+        ty = SCALARS.get(scalar.text)
+        if t.text in MATRICES and ty != 'float':
+            raise SgError('E004', scalar.line, "矩阵分量需要 f32")
+        if ty not in ('int', 'float'):
+            raise SgError('E004', scalar.line, "向量分量需要 i32 或 f32")
+        if self.at('>='):  # vec4<f32>=... 中的 > 属于类型
+            self.peek().text = '='
+        else:
+            self.expect('>')
+        return f'{t.text}<{ty}>'
+
     def parse_type(self) -> str:
         t = self.expect_id()
-        if t.text not in ('int', 'float'):
-            raise SgError('E004', t.line, f"未知类型 {t.text!r}，请用 int 或 float")
-        return t.text
+        if t.text in VECTORS + MATRICES:
+            return self.numeric_suffix(t)
+        # 自定义类型可以来自导入的文件，在模块合并之后解析。
+        return SCALARS.get(t.text, t.text)
+
+    def skip_lines(self):
+        while self.peek().kind == 'NEWLINE' or self.at(';'):
+            self.next()
 
     def newline(self):
-        if self.peek().kind != 'NEWLINE':
+        if self.peek().kind != 'NEWLINE' and not self.at(';') and self.peek().text not in BRACES.values():
             t = self.peek()
-            raise SgError(None, t.line, f"期望换行，实际 {t.text!r}")
-        self.next()
+            raise SgError(None, t.line, f"期望换行或分号，实际 {t.text!r}")
+        self.skip_lines()
 
-    def parse(self) -> Tuple[Dict[str, int], Kernel]:
-        constants = {}
-        while not self.at('kernel'):
+    def parse(self) -> Module:
+        module = Module([], [], [], [])
+        while self.peek().kind != 'EOF':
+            if self.at('kernel'):
+                if module.kernel:
+                    raise SgError(None, self.peek().line, "每个文件只允许一个 kernel")
+                module.kernel = self.parse_kernel()
+                self.legacy = False
+                continue
+            if self.at('fn'):
+                module.functions.append(self.parse_function())
+                continue
+            if self.at('struct'):
+                module.structs.append(self.parse_struct())
+                continue
             key = self.expect_id()
+            if key.text == 'import':
+                if self.peek().kind == 'PATH':
+                    path = self.next().text[1:-1]
+                else:
+                    path = self.expect_id().text
+                    self.expect('.')
+                    self.expect('sg')
+                    path += '.sg'
+                module.imports.append((key.line, path))
+                self.newline()
+                continue
             if key.text == 'const' and not self.at('-:'):
                 key = self.expect_id()
                 self.expect('=')
@@ -292,11 +414,66 @@ class Parser:
                 raise SgError('E004', val.line, "常量定义需要整数")
             if val.value > 0xffffffff:
                 raise SgError('E004', val.line, "常量超出 32 位")
-            if key.text in constants:
-                raise SgError('E008', key.line, f"常量 {key.text} 重复定义")
-            constants[key.text] = val.value
+            module.constants.append((key, val.value))
             self.newline()
+        return module
 
+    def parse_struct(self):
+        head = self.expect('struct')
+        name = self.expect_id()
+        fields = []
+        if self.accept(':'):
+            self.newline()
+            close, indent = None, self.peek().indent
+        else:
+            self.skip_lines()
+            if self.peek().text not in BRACES:
+                raise SgError(None, head.line, "struct 需要冒号加缩进、{ } 或 『 』")
+            close = BRACES[self.next().text]
+            self.skip_lines()
+        while self.peek().kind != 'EOF':
+            if close and self.at(close):
+                break
+            if not close:
+                if self.peek().indent <= head.indent:
+                    break
+                if self.peek().indent != indent:
+                    raise SgError(None, self.peek().line, "struct 字段缩进必须一致")
+            field = self.expect_id()
+            self.expect(':')
+            fields.append((field, self.parse_type()))
+            if self.accept(','):
+                self.skip_lines()
+            else:
+                self.newline()
+        if close:
+            self.expect(close)
+            self.skip_lines()
+        if not fields:
+            raise SgError('E004', head.line, "struct 至少需要一个字段")
+        return Struct(name, fields)
+
+    def parse_function(self):
+        head = self.expect('fn')
+        name = self.expect_id().text
+        self.expect('(')
+        params = []
+        while not self.at(')'):
+            arg = self.expect_id()
+            self.expect(':')
+            ty = self.parse_type()
+            if self.accept('['):
+                self.expect(']')
+                ty += '[]'
+            params.append((arg.text, ty))
+            if not self.accept(','):
+                break
+        self.expect(')')
+        result = self.parse_type() if self.accept('->') else None
+        body = self.parse_block(head)
+        return Function(head.line, name, params, result, body)
+
+    def parse_kernel(self):
         head = self.expect('kernel')
         name = self.expect_id().text
         self.legacy = not self.accept('(')
@@ -309,27 +486,42 @@ class Parser:
                 array = self.accept('[')
                 if array:
                     self.expect(']')
-                offset = Num(arg.line, len(decls) * 4, False)
+                # 完成模块解析后，按字段布局依次填入参数偏移。
+                offset = Num(arg.line, 0, False)
                 decls.append(ParamDecl(arg.line, arg.text, ty, 'CONST_BASE', offset, array))
                 if not self.accept(','):
                     break
             self.expect(')')
-            self.expect(':')
         body = self.parse_block(head, decls)
         self.end_block()
-        if self.peek().kind != 'EOF':
-            raise SgError(None, self.peek().line, "每个文件只允许一个 kernel，请检查缩进")
-        return constants, Kernel(name, decls, body, self.legacy)
+        return Kernel(name, decls, body, self.legacy)
 
     def parse_block(self, head: Token, decls=None) -> List[Stmt]:
-        self.newline()
-        indent = self.peek().indent
-        if not self.legacy and indent <= head.indent:
-            raise SgError(None, head.line, "冒号后的语句块需要缩进")
+        close = None
+        if self.legacy or self.at(':'):
+            if not (self.legacy and head.text == 'kernel'):
+                self.expect(':')
+            self.newline()
+            indent = self.peek().indent
+            if not self.legacy and indent <= head.indent:
+                raise SgError(None, head.line, "冒号后的语句块需要缩进")
+        else:
+            self.skip_lines()
+            if self.peek().text not in BRACES:
+                raise SgError(None, head.line, "语句块需要冒号加缩进、{ } 或 『 』")
+            close = BRACES[self.next().text]
+            self.skip_lines()
+
         body = []
         while True:
             t = self.peek()
-            if self.legacy:
+            if close:
+                if self.accept(close):
+                    self.skip_lines()
+                    break
+                if t.kind == 'EOF' or t.text in BRACES.values():
+                    raise SgError(None, t.line, f"第 {head.line} 行的语句块需要 {close}")
+            elif self.legacy:
                 if t.kind == 'EOF':
                     raise SgError(None, head.line, "旧式语句块缺少 end")
                 if t.text in ('else', 'end'):
@@ -339,7 +531,7 @@ class Parser:
             elif t.indent != indent:
                 raise SgError(None, t.line, "同一语句块的缩进必须一致")
             if t.text in ('shared', 'per_warp', 'global', '__shared__', '__global__',
-                          'var', 'param'):
+                          'param') or (self.legacy and t.text == 'var'):
                 if decls is None:
                     raise SgError(None, t.line, "请在 kernel 最外层声明数组或参数")
                 decls.extend(self.parse_decl())
@@ -401,14 +593,16 @@ class Parser:
                 iterator = self.parse_call(it.text, it.line)
             else:
                 cond = self.parse_expr()
-            self.expect(':')
+            braced = not self.legacy and not self.at(':')
             body = self.parse_block(t)
             if t.text == 'if':
                 other = []
-                if self.at('else') and (self.legacy or self.peek().indent == t.indent):
+                if self.at('else') and (braced or self.legacy or self.peek().indent == t.indent):
                     alt = self.next()
-                    self.expect(':')
-                    other = self.parse_block(alt)
+                    if self.at('if') and not self.legacy:
+                        other = [self.parse_statement()]
+                    else:
+                        other = self.parse_block(alt)
                 st = If(t.line, cond, body, other)
             elif t.text == 'while':
                 st = While(t.line, cond, body)
@@ -416,6 +610,18 @@ class Parser:
                 st = For(t.line, name, iterator, body)
             self.end_block()
             return st
+        elif t.text == 'var':
+            name = self.expect_id()
+            names = [name.text]
+            while self.accept(','):
+                names.append(self.expect_id().text)
+            ty = self.parse_type() if self.accept(':') else ''
+            if len(names) == 1 and self.accept('='):
+                st = Assign(t.line, Var(name.line, name.text), self.parse_expr(), ty)
+            else:
+                st = VarDecl(t.line, names, ty or 'int')
+        elif t.text == 'return':
+            st = Return(t.line, self.parse_expr())
         elif self.legacy and self.accept(':'):
             if self.peek().kind == 'NEWLINE':
                 self.next()
@@ -436,6 +642,8 @@ class Parser:
             st = CallStmt(t.line, self.parse_call(t.text, t.line))
         else:
             target = Var(t.line, t.text, self.index())
+            while self.accept('.'):
+                target = Member(t.line, target, self.expect_id().text)
             op = self.next()
             if op.text not in ('=', '+=', '-=', '*=', '/='):
                 raise SgError(None, t.line, f"请给 {t.text} 赋值，期望 =")
@@ -486,19 +694,29 @@ class Parser:
         t = self.next()
         if t.text in ('-', '+', '!', '~'):
             operand = self.parse_unary()
+            if isinstance(operand, Num) and isinstance(operand.value, bool) and t.text in ('-', '+'):
+                raise SgError('E004', t.line, '布尔值没有正负号')
             if t.text == '-' and isinstance(operand, Num):
                 return Num(t.line, -operand.value, operand.is_float)
             return operand if t.text == '+' else Un(t.line, t.text, operand)
         if t.kind in ('NUM', 'FLOAT'):
-            return Num(t.line, t.value, t.kind == 'FLOAT')
-        if t.text == '@':
-            return Sym(t.line, self.expect_id().text, self.index())
-        if t.text == '(':
+            e = Num(t.line, t.value, t.kind == 'FLOAT')
+        elif t.text == '@':
+            e = Sym(t.line, self.expect_id().text, self.index())
+        elif t.text == '(':
             e = self.parse_expr()
             self.expect(')')
-            return e
-        if t.kind == 'ID':
-            if self.at('('):
-                return self.parse_call(t.text, t.line)
-            return Var(t.line, t.text, self.index())
-        raise SgError(None, t.line, f"期望表达式，实际 {t.text!r}")
+        elif t.kind == 'ID':
+            if t.text in VECTORS + MATRICES and self.at('<'):
+                e = self.parse_call(self.numeric_suffix(t), t.line)
+            elif self.at('('):
+                e = self.parse_call(t.text, t.line)
+            elif t.text in ('true', 'false') and not self.legacy:
+                e = Num(t.line, t.text == 'true', False)
+            else:
+                e = Var(t.line, t.text, self.index())
+        else:
+            raise SgError(None, t.line, f"期望表达式，实际 {t.text!r}")
+        while self.accept('.'):
+            e = Member(t.line, e, self.expect_id().text)
+        return e

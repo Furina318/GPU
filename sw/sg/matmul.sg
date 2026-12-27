@@ -1,9 +1,7 @@
-# 每个线程算一行。A 按列存放，B 和 C 按行存放。
-kernel matmul(a: float[], b: float[], c: float[],
-              rows: int, cols: int, depth: int, stride: int):
-    for row in parallel(rows, stride):
-        for col in range(cols):
-            total = 0.0
-            for k in range(depth):
-                total = fma(a[k * rows + row], b[k * cols + col], total)
-            c[row * cols + col] = total
+import "lib/matrix.sg";
+
+# A 列主序 [rows, depth]，B 行主序 [depth, cols]，C 行主序 [rows, cols]。
+kernel matmul(a: f32[], b: f32[], c: f32[],
+              rows: i32, cols: i32, depth: i32, stride: i32) {
+    gemm(a, b, c, rows, cols, depth, stride);
+}

@@ -1,6 +1,6 @@
 # RTL 全系统仿真(`sim/run-sim/`)
 
-**直接运行**　[TinyGPT（Tiny-AI）推理](#tinygpt-推理) · [内核与图形示例](#快速开始) · [测试台参数](#测试台参数) · [性能日志](#软件性能日志)
+**直接运行**　[TinyGPT（Tiny-AI）推理](#tinygpt-推理) · [SG 矩阵乘法](#sg-矩阵乘法) · [SG 图形内核](#sg-图形内核) · [内核与图形示例](#快速开始) · [测试台参数](#测试台参数) · [性能日志](#软件性能日志)
 
 这里把**整颗 GPU 的 RTL 连起来跑真实程序**:host 通过 AXI4-Lite 敲 CP 的 MMIO,
 CP 从命令队列取命令、把内核镜像搬进指令 SRAM、启动 SM;两个 SM 执行
@@ -95,6 +95,36 @@ make -C sw/ai sdl BACKEND=rtl TOKENS=2
 
 要重放请求并复核中间结果，见 [SM 重放和检查](../../sw/ai/sm/README.md#重放和检查)。要单独校验投影，可运行 `make -C sw/ai check-rtl-debug`，或用 [已导出模型的联合生成](../../sw/ai/README.md#rtl-联合生成)。`make -C sw/ai help-bench` 列出各项回归和性能对照。
 
+## SG 矩阵乘法
+
+在仓库根目录运行。第一条使用 32×32 的内置输入，第二条用相同数据对比分块版和逐行版，第三条验证三个矩阵都按行存放的非方阵。
+
+```bash
+make -C sim/run-sim run-sg KERNEL=matmul ARGS="--warps 8 --no-perf"
+make -C sim/run-sim bench-sg-matmul ARGS="--m 32 --n 32 --k 32 --compare"
+make -C sim/run-sim bench-sg-matmul ARGS="--m 7 --n 13 --k 11 --row-major"
+```
+
+`bench-sg-matmul` 按矩阵尺寸分配独立缓冲区，逐字验证输出和保护区。清单的等待预算同时写入 CP。8 个 warp 的 128×128×128 分块用例实测为 2,035,783 周期，RTL 仿真需要较长时间。布局、参数和测量口径见 [SG 矩阵库](../../sw/sg/lib/README.md)。
+
+## SG 图形内核
+
+在仓库根目录执行下面的命令。[落日示例](../../sw/sg/sunset.sg)默认使用两个 SM 的全部 8 个 warp，测试台会逐像素校验。`sunset` 是静态图，`--view` 默认渲染一次并保留窗口，按 Esc 或关闭窗口即可结束。
+
+```bash
+make -C sim/run-sim run-sg KERNEL=sunset ARGS="--fb 64x40 --warps 8 --view"
+make -C sim/run-sim run-sg KERNEL=sunset ARGS="--fb 800x500 --frames 1 --fb-out build/sunset.ppm"
+make -C sim/run-sim run-sg KERNEL=sunset ARGS="--fb 64x40 --frames 3 --fps 0 --no-perf"
+make -C sim/run-sim run-sg KERNEL=weave ARGS="--fb 64x40 --view"
+make -C sim/run-sim check-sg
+```
+
+`run-sg` 编译 [SG 源码](../../sw/sg/README.md)，然后加载 `sim/simulator/build/sg/` 下的镜像。`sunset` 和 [weave](../../sw/sg/weave.sg) 只提供 SG 版本。第二条命令无需窗口，输出到 `sim/run-sim/build/sunset.ppm`。`check-sg` 在 RTL 上校验七个内核、矩阵库、结构体和向量读回。语法和图形库见[语言手册](../../sw/grammer.md)。
+
+画布越大，逐周期仿真耗时越长。`--fb 800x500` 自动把普通内核的等待预算调到 51,200,000 周期，主机和命令处理器使用相同设置。手动给出 `--max-cycles` 时以手动值为准。第三条命令让内核实际运行三帧，输出的主机耗时包括逐帧提交、等待和校验，窗口保持静态图的时间不计入帧率。
+
+只想看 800×500 的窗口时，使用 `--fb 80x50 --scale 10 --view`，实际计算 4,000 个像素。想快速查看全部 400,000 个像素时，可以用 [C++ 功能模拟器](../simulator/README.md#sg-图形内核)。
+
 ## 快速开始
 
 在仓库根目录或本目录运行 `make help` 查看目标、构建变量、运行选项和示例，无需先编译。查看各个命令行参数的详细说明可在本目录运行 `make run ARGS="--help"`。
@@ -173,8 +203,7 @@ make check-cli                 # 逐个选项跑真实二进制(CLI 矩阵,与�
 整幅 64×64 一个颜色)。`gouraud`/`matmul` 的输出大小是内核写死的,给 `--w/--h` 只会多展示
 没被写过的内存。
 
-`--frames N` 决定跑多少帧(默认:`--view` 时 `0` = 一直跑到关窗,否则 1 帧);
-`--fps N` 只对"仿真跑得比人眼快"的情况限速。
+`--frames N` 指定实际渲染帧数。默认无窗口时跑一帧，开窗口时持续渲染，静态的 `sunset` 和 `weave` 只渲染一帧并保持显示。`--fps N` 只限制帧率上限。
 
 校验可以关掉(`--no-check`),用来单独看性能或看画面:默认每个内核都会与参考
 模型对拍(clear 逐像素、gouraud 逐顶点、matmul 逐元素、abs 逐 lane、anim 逐帧逐像素)。
@@ -232,7 +261,7 @@ FST 需要 lz4 的开发包(`liblz4-dev`,提供 `<lz4.h>` 与 `liblz4.so`)。没
   写法在跨 SM 时仍然连续、不重不漏;
 - 带 `bar.sync` 或要求全部 warp 共享同一块存储的内核只能在一个 SM 跑（`num_warps ≤ 4`，CMDS §4.1）。`bar.sm` 可以在两个 SM 上各自同步本地组，两个 SM 之间没有屏障设施。
 
-`gouraud` 由每个 lane 处理一个顶点。`matmul` 由每个 warp 处理 8 行，每个 lane 负责 `tid+8*j` 四列。测试台按实际启动量校验，完整的 32×32 矩阵需要 4 个 warp。两个后端都在常量区偏移 24 写入 `warps*8`，用于协作读取 B。自定义参数块也应写入该值。填零时，warp 0 独自搬完 B。
+`gouraud` 由每个 lane 处理一个顶点。手写的 `matmul.S` 由每个 warp 处理 8 行，每个 lane 负责 `tid+8*j` 四列。测试台按实际启动量校验，完整的 32×32 矩阵需要 4 个 warp。两个后端都在常量区偏移 24 写入 `warps*8`，用于协作读取 B。自定义参数块也应写入该值。手写版填零时，warp 0 独自搬完 B。[SG 版本](#sg-矩阵乘法)将该参数用作分块循环的步长，需要填入实际线程数。
 
 镜像(`sim/simulator/build/*.bin`)由 `sw/` 的汇编器生成:
 
@@ -253,18 +282,18 @@ make -C sim/run-sim images     # = make -C sim/simulator images
 | `--manifest FILE` | 运行 `.kmeta` 清单，支持 2D、GEMM 与 shader 混合命令 |
 | `--json FILE` | 清单模式输出机器可读报告(`commands/cycles/checks/failed/ok/exit_code`);非清单模式给 `--json` 是用法错误 |
 | `--update-golden` | 清单模式把读回结果写回 `check` 行的黄金文件(重新生成基线) |
-| `--kernel NAME` | `clear` / `gouraud` / `matmul` / `abs` / `anim` 的预设输入与校验;省略时按镜像名推断,推断不出来就只跑不校验 |
+| `--kernel NAME` | `clear` / `gouraud` / `matmul` / `abs` / `anim` / `sunset` / `weave` 的预设输入与校验，省略时按镜像名推断，推断不出来就只跑不校验 |
 | `--warps N` | 全系统 warp 数(1–8;>4 时 SM0 跑 `wid` 0..3、SM1 跑 4..(N−1)) |
 | `--w N` / `--h N` | 画面尺寸(anim 默认 64×64;clear 默认 `warps*8` × 1,给多大就填多大;gouraud 6×顶点数、matmul 32×32) |
 | `--box N` | anim 菱形块边长(默认 6) |
-| `--frames N` | 跑多少帧;`0` = 一直跑到关窗(`--view` 时的默认值) |
+| `--frames N` | 渲染帧数，`0` 表示持续提交。`sunset` 和 `weave` 使用 `--view` 且省略帧数时只渲染一次 |
 | `--fps N` | 限速(默认 30;`0` = 不限速) |
 | `--ascii-cols N` / `--ascii-rows N` | 终端显示时的降采样尺寸(`--view/--ascii/--ppm-dir` 见上表) |
 | `--scale N` | SDL 窗口放大倍数(默认 6;画面很扁时自动放大到至少 64 像素高、宽度不超过 1024) |
 | `--vsync` | 让 SDL 跟显示器刷新同步(默认不跟,由 `--fps` 限速) |
 | `--check` / `--no-check` | 开关参考模型校验(默认开;旧名 `--verify`/`--no-verify` 仍可用并提示) |
 | `--fst FILE` / `--vcd FILE` | 导出波形(见上) |
-| `--max-cycles N` | 单条命令的超时拍数(默认 5 000 000;旧名 `--cycles`) |
+| `--max-cycles N` | 手动指定等待上限。内核和 2D 场景默认 5,000,000 周期，指定画布尺寸时取默认值与 `128 × 宽 × 高` 的较大值。CP 寄存器上限为 `0xffffffff` |
 | `--fb-base ADDR` | 显示/读回用的缓冲基址(默认 `0x1000_0000`) |
 | `--dump A,L[,FILE]` | 从地址 `A` 导出 `L` 个 32 位字;不给 FILE 打到 stdout,给了就按 4 字节裸写(可重复) |
 | `--fb-out FILE` | 把读回的帧缓冲写成 PPM(尺寸取 `--w/--h` 或 `--fb WxH`) |

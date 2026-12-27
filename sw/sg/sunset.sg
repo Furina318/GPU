@@ -1,0 +1,63 @@
+# 一个 warp 负责一行。天空和太阳内部各调色一次，只有圆边需要逐像素混色。
+import "lib/math.sg";
+import "lib/color.sg";
+
+fn sky(t: f32) -> vec3<f32> {
+    var color = mix(vec3(0.13, 0.08, 0.35), vec3(1.0, 0.31, 0.28), t);
+    if t > 0.62 『
+        color.rgb = color.bgr * vec3(0.42, 0.48, 0.65);
+    』
+    return color;
+}
+
+# 相邻 lane 写连续的像素。右端点不包含在区间内。
+fn span(start: i32, stop: i32, pixel: i32) {
+    for i in range(start + lane_id(), stop, WARP_SIZE) {
+        framebuffer[i] = pixel;
+    }
+}
+
+# 半径为 r 的圆与当前行的左交点，裁剪到画布以内。
+fn left_edge(width: i32, dy: f32, r: f32) -> i32 {
+    var extent = sqrt(max(0.0, r * r - dy * dy));
+    return i32(max(0.0, f32(width) * 0.5 - extent));
+}
+
+# 红、蓝通道在整张太阳上保持不变。每次只混合并打包一个通道。
+fn sunlight(bg: vec3<f32>, t: f32, mask: f32) -> i32 {
+    var result = 0xff000000;
+    result = result | (channel8(mix(bg.r, 1.0, mask)) << 16);
+    result = result | (channel8(mix(bg.g, 0.9 - t * 0.4, mask)) << 8);
+    return result | channel8(mix(bg.b, 0.32, mask));
+}
+
+kernel sunset(width: i32, height: i32, stride: i32) {
+    for y in range(warp_id(), height, stride / WARP_SIZE) {
+        var row = y * width;
+        var t = (f32(y) + 0.5) / f32(height);
+        var bg = sky(t);
+        var base = pack_argb8(vec4(bg, 1.0));
+        var dy = f32(y) + 0.5 - f32(height) * 0.47;
+        var r = f32(height) * 0.28;
+        if abs(dy) >= r + 0.5 or (t > 0.62 and y % 3 != 0) {
+            span(row, row + width, base);
+        } else {
+            var outer = left_edge(width, dy, r + 0.5);
+            var inner = left_edge(width, dy, r - 0.5) + 1;
+            if inner > (width + 1) / 2 { inner = (width + 1) / 2; }
+            span(row, row + outer, base);
+            span(row + width - outer, row + width, base);
+
+            span(row + inner, row + width - inner, sunlight(bg, t, 1.0));
+
+            # 左右对称的圆边共享同一次浮点计算。
+            for x in range(outer + lane_id(), inner, WARP_SIZE) {
+                var d = length(vec2(f32(x) + 0.5 - f32(width) * 0.5, dy));
+                var mask = 1.0 - smoothstep(r - 0.5, r + 0.5, d);
+                var pixel = sunlight(bg, t, mask);
+                framebuffer[row + x] = pixel;
+                framebuffer[row + width - 1 - x] = pixel;
+            }
+        }
+    }
+}

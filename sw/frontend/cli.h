@@ -25,6 +25,16 @@ constexpr int kSimu = 1;    // sim/simulator 后端(参考模型)
 constexpr int kRtl  = 2;    // sim/run-sim 后端(Verilator RTL)
 constexpr int kBoth = kSimu | kRtl;
 
+// 逐像素内核随画布面积增长。保留小任务的超时保护，自动预算不超过 CP 的 32 位寄存器。
+inline uint32_t canvas_cycles(uint32_t base, uint32_t w, uint32_t h)
+{
+    constexpr uint32_t per_pixel = 128;
+    const uint64_t pixels = uint64_t(w) * h;
+    if (pixels > UINT32_MAX / per_pixel) return UINT32_MAX;
+    const uint32_t budget = uint32_t(pixels) * per_pixel;
+    return budget > base ? budget : base;
+}
+
 constexpr int kOk      = 0;
 constexpr int kUsage   = 1;
 constexpr int kArch    = 2;
@@ -65,7 +75,7 @@ inline const OptSpec* option_table(size_t* n)
         {"warps", 0, true, kBoth, "N",
          "启动的 warp 数(1..8); 默认按内核给", "运行", nullptr},
         {"frames", 0, true, kBoth, "N",
-         "运行帧数(rtl 默认 1; simu 只跑一帧)", "运行", nullptr},
+         "运行帧数，simu 只跑一帧，RTL 的 sunset 和 weave 窗口默认保留静帧", "运行", nullptr},
         {"fps", 0, true, kRtl, "N",
          "逐帧限速(0 = 不限); 仅带 --view 时有意义", "运行", nullptr},
         {"view", 0, false, kBoth, nullptr,
@@ -89,7 +99,7 @@ inline const OptSpec* option_table(size_t* n)
         {"no-init", 0, false, kBoth, nullptr,
          "不预置输入缓冲(A/B/顶点缓冲保持 0)", "参数与校验", nullptr},
         {"max-cycles", 0, true, kBoth, "N",
-         "周期上限(默认 simu 1M / rtl 5M; 同时作为 CP 的 TIMEOUT_CYCLES)", "参数与校验", nullptr},
+         "指定单次等待周期上限并写入 CP，大画布默认按像素数增加预算", "参数与校验", nullptr},
         {"cycles", 0, true, kBoth, "N",
          "同 --max-cycles(兼容旧命令)", "参数与校验", "max-cycles"},
         {"fb", 0, true, kBoth, "WxH",

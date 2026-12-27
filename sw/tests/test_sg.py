@@ -12,6 +12,10 @@ SW = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SW))
 import assembly
 import compiler
+if __package__:
+    from . import bench_sg_matmul as bench
+else:
+    import bench_sg_matmul as bench
 
 HW = assembly.HW
 BUILD = Path(os.environ.get('SG_BUILD', '.'))
@@ -23,12 +27,12 @@ class CompilerTests(unittest.TestCase):
         for path in (SW / 'sg').glob('*.sg'):
             with self.subTest(kernel=path.stem):
                 src = path.read_text()
-                text, info, asm = compiler.compile_kernel(src)
+                text, info, asm = compiler.compile_kernel(src, path=path)
                 self.assertEqual(info['kernel'], path.stem)
                 self.assertEqual(info['instrs'], sum(info['hist'].values()))
                 self.assertEqual(len(asm.image()), HW['IMG_HDR_BYTES'] + info['instrs'] * 4)
                 self.assertEqual(compiler.build_image(text)[0], asm.image())
-                plain, _ = compiler.compile_source(src, comments=False)
+                plain, _ = compiler.compile_source(src, path=path, comments=False)
                 self.assertNotIn(';', plain)
                 self.assertEqual(compiler.build_image(plain)[0], asm.image())
                 report = assembly.disasm_report(asm, asm.flags())
@@ -86,7 +90,7 @@ class CompilerTests(unittest.TestCase):
             ('E004', 'x = a[0.0]'),
             ('E004', 'x = a'),
             ('E004', 'x = n[0]'),
-            ('E004', 'x = n < 1'),
+            ('E004', 'var x: i32 = n < 1'),
             ('E004', 'x = warp_sum(n)'),
             ('E005', 'for i in range(0, n, 0):\n        x = i'),
             ('E005', 'for i in parallel(thread_id()):\n        x = i'),
@@ -114,11 +118,185 @@ class CompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(compiler.SgError, 'E008'):
             compiler.compile_source('kernel k(n: int, n: int):\n    exit')
 
+    def test_braces_types_and_layout(self):
+        src = """kernel draw(origin: vec3<f32>, dst: vec4<i32>[], n: i32) 『
+            per_warp tile: vec3<i32>[8];
+            global colors: vec4<f32>[2];
+            var keep: bool = n > 0;
+            while keep {
+              if true 『 var p = origin.zyx; colors[0] = vec4(p, 1.0); 』
+              else { tile[0] = vec3(0) }
+              keep = false
+            }
+        』"""
+        _, info = compiler.compile_source(src)
+        self.assertEqual(info['params'], {'origin': 0, 'dst': 12, 'n': 16})
+        self.assertEqual(info['shared'], 12 * 8 * HW['WARPS_PER_SM'])
+        self.assertEqual(info['global_used'], 32)
+        self.assertEqual(info['hist']['st.g'], 4)
+        self.assertEqual(info['hist']['st.s'], 3)
+
+    def test_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'main.sg'
+            lib = root.parent / 'lib'
+            lib.mkdir()
+            a, b = lib / 'a.sg', lib / 'b.sg'
+            a.write_text('import b.sg; fn twice(x: i32) -> i32 { return x * TWO; }')
+            b.write_text('const TWO = 2; kernel ignored() { framebuffer[0] = 9; }')
+            src = '''import "lib/a.sg"; import "lib/./b.sg";
+kernel k() { framebuffer[0] = twice(4); }'''
+            text, info = compiler.compile_source(src, path=root)
+            self.assertEqual(info['dependencies'], [a, b])
+            self.assertIn('a.sg:1', text)
+            self.assertEqual(info['hist']['st.g'], 1)
+            for content, code in [('import a.sg;', 'E016'), ('import missing.sg;', 'E016'),
+                                  ('fn twice() {}', 'E008'),
+                                  ('fn bad( {', None), ('const TWO = 2; const TWO = 3;', 'E008')]:
+                with self.subTest(content=content):
+                    b.write_text(content)
+                    with self.assertRaises(compiler.SgError) as err:
+                        compiler.compile_source(src, path=root)
+                    self.assertEqual(err.exception.code, code)
+                    self.assertIn(str(a if content == 'fn twice() {}' else b), err.exception.format(''))
+            a.write_text('fn twice(x: i32) -> i32 {\n    return 1.0;\n}')
+            b.write_text('')
+            with self.assertRaises(compiler.SgError) as err:
+                compiler.compile_source(src, path=root)
+            self.assertIn(f'{a}:2:', err.exception.format(''))
+
+    def test_functions_are_lexical_and_evaluate_arguments_once(self):
+        src = """fn square(x: f32) -> f32:
+    var y = x * x
+    return y
+fn pair(a: f32) -> vec2<f32> { return vec2(square(a), square(a)); }
+kernel k(data: float[]) {
+    var y = 9;
+    var a = pair(data[y]);
+    data[0] = a.x;
+}"""
+        _, info = compiler.compile_source(src)
+        self.assertEqual(info['hist']['ld.g'], 2)  # 参数地址与 data[y] 各一次
+        self.assertEqual(info['hist']['fmul'], 2)
+        self.assertEqual(info['hist']['exit'], 1)
+        compiler.compile_source('fn twice(n: i32) -> i32 { return n * 2; } '
+                                'kernel k(n: i32) { for i in parallel(twice(n)) {} }')
+
+    def test_invalid_vectors_functions_and_blocks(self):
+        cases = [
+            ('E004', 'kernel k() { var x: f32 = 0; }'),
+            ('E004', 'kernel k() { var x = vec2(1.0, 2); }'),
+            ('E003', 'kernel k() { var x = vec4(1, 2, 3); }'),
+            ('E004', 'kernel k() { var x = vec2(1).b; }'),
+            ('E004', 'kernel k() { var x = vec4(1).xg; }'),
+            ('E004', 'kernel k() { var x = vec4(1); x.rr = vec2(2); }'),
+            ('E004', 'kernel k() { var x = vec3(1) + vec2(2); }'),
+            ('E004', 'kernel k() { var x = vec2(1); x.y = x; }'),
+            ('E004', 'kernel k() { if vec2(1) == vec2(2) {} }'),
+            ('E004', 'kernel k() { if 1 {} }'),
+            ('E008', 'kernel k() { var a = 1; var a = 2; }'),
+            ('E008', 'fn bad(WARP_SIZE: i32) {} kernel k() {}'),
+            ('E009', 'kernel k() { if true { var a = 1; } var b = a; }'),
+            ('E004', 'fn f(x: i32) -> i32 { return x; } kernel k() { var y = f(1.0); }'),
+            ('E003', 'fn f() -> i32 { return 1; } kernel k() { f(); }'),
+            ('E003', 'fn f() {} kernel k() { var x = f(); }'),
+            ('E004', 'fn f(x: i32) { x = 1; } kernel k() { f(0); }'),
+            ('E009', 'fn f() -> i32 { return a; } kernel k() { var a = 1; var b = f(); }'),
+            ('E017', 'fn f() { g(); } fn g() { f(); } kernel k() {}'),
+            ('E017', 'fn f(x: i32) -> i32 { if x > 0 { return x; } } kernel k() {}'),
+            ('E017', 'kernel k() { return 0; }'),
+            ('E006', 'fn pos() -> i32 { return lane_id(); } fn g() -> i32 { return pos(); } '
+                     'kernel k() { if g() == 1 { barrier(); } }'),
+            ('E005', 'kernel k() { var a = vec2(0); a.x = thread_id(); while a.x < 1 {} }'),
+            ('E011', 'kernel k() { shared tile: vec4<f32>[4096]; barrier(); }'),
+            ('E001', 'kernel k() { var a,b,c,d,e,f,g,h: vec4<f32>; }'),
+            (None, 'kernel k() { if true 『 x = 1; } }'),
+            (None, 'kernel k() { x = 1 y = 2; }'),
+        ]
+        for code, src in cases:
+            with self.subTest(src=src):
+                with self.assertRaises(compiler.SgError) as err:
+                    compiler.compile_source(src)
+                self.assertEqual(err.exception.code, code)
+
     def test_capacity_after_expansion(self):
         with patch.dict(HW, INSTR_SRAM_SIZE=HW['IMG_HDR_BYTES'] + 8):
             compiler.compile_source('kernel k():\n    x = 42')
             with self.assertRaisesRegex(compiler.SgError, 'E015'):
                 compiler.compile_source('kernel k():\n    x = 0x12345678')
+
+    def test_struct_and_matrix_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'main.sg'
+            lib = root.parent / 'types.sg'
+            lib.write_text("""struct Vertex:
+    pos: vec2<f32>
+    color: vec4<i32>
+struct Shape 『 model: mat3<f32>; v: Vertex 』
+fn put(dst: Shape[], v: Vertex) { dst[1].v = v; }
+""")
+            src = """import types.sg;
+kernel k(s: Shape, dst: Shape[], n: i32) {
+    per_warp tile: Shape[2];
+    global out: mat4<f32>[2];
+    put(tile, s.v);
+    dst[n].v.color.xy = tile[1].v.color.yx;
+    out[1].row3.x = s.model.row2.z;
+}"""
+            text, info = compiler.compile_source(src, path=root)
+            self.assertEqual(info['params'], {'s': 0, 'dst': 60, 'n': 64})
+            self.assertEqual(info['shared'], 120 * HW['WARPS_PER_SM'])
+            self.assertEqual(info['global_used'], 128)
+            self.assertEqual(info['hist']['ld.s'], 2)
+            self.assertEqual(info['hist']['st.s'], 6)
+            self.assertIn('st.g 48(', text)
+            lib.write_text('struct Bad { inner: Missing }')
+            with self.assertRaises(compiler.SgError) as err:
+                compiler.compile_source(src, path=root)
+            self.assertEqual(err.exception.path, str(lib))
+
+    def test_large_struct_field(self):
+        # 第 65 个字超出了 ld/st 的有符号 9 位字节偏移，不能装入整个对象。
+        src = """struct Record {
+    a: mat4<f32>, b: mat4<f32>, c: mat4<f32>, d: mat4<f32>, tag: i32
+}
+kernel k(records: Record[]) {
+    records[1].tag = records[0].tag;
+}"""
+        _, info = compiler.compile_source(src)
+        self.assertEqual(info['hist']['ld.g'], 2)
+        self.assertEqual(info['hist']['st.g'], 1)
+
+    def test_invalid_aggregate_types(self):
+        cases = [
+            ('E004', 'struct Empty {} kernel k() {}'),
+            ('E004', 'struct A { b: B } struct B { a: A } kernel k() {}'),
+            ('E008', 'struct A { x: i32, x: i32 } kernel k() {}'),
+            ('E004', 'struct A { x: i32 } kernel k() { a = A(0.0); }'),
+            ('E003', 'struct A { x: i32 } kernel k() { a = A(); }'),
+            ('E004', 'struct A { x: i32 } kernel k() { a = A(1) + A(2); }'),
+            ('E004', 'struct A { x: i32 } kernel k(a: A) { a.y = 1; }'),
+            ('E004', 'struct A { x: i32 } struct B { x: i32 } kernel k(a: A) { a = B(1); }'),
+            ('E004', 'kernel k() { a = mat2<i32>(1); }'),
+            ('E004', 'kernel k() { a = mat2(1.0) * vec3(1.0); }'),
+            ('E004', 'kernel k() { a = mat2(1.0) * mat3(1.0); }'),
+            ('E004', 'kernel k() { a = transpose(vec3(1.0)); }'),
+            ('E004', 'kernel k() { a = mat2(1.0).row2; }'),
+            ('E004', 'kernel k() { a = vec4(mat2(1.0)); }'),
+            ('E004', 'kernel k() { a = min(mat3(1.0), 1.0); }'),
+            ('E004', 'fn f(a: i32[]) {} kernel k(b: f32[]) { f(b); }'),
+            ('E004', 'fn f(a: i32[]) {} kernel k(b: i32[]) { f(b[0]); }'),
+            ('E010', 'fn f(a: i32[]) { a[2] = 1; } kernel k() { global t: i32[2]; f(t); }'),
+            ('E005', 'kernel k() { for p in parallel2d(1, 2, 3) {} }'),
+            ('E005', 'kernel k() { for p in parallel2d(1, lane_id(), WARP_SIZE) {} }'),
+            ('E004', 'kernel k() { for p in parallel2d(1, 2, WARP_SIZE) { p.y = 0; } }'),
+            ('E006', 'kernel k() { for p in parallel2d(1, 2, WARP_SIZE) { barrier(); } }'),
+            ('E006', 'struct A { x: vec2<i32> } kernel k(a: A) { a.x.y = lane_id(); '
+                     'if a.x.y == 1 { barrier(); } }'),
+        ]
+        for code, src in cases:
+            with self.subTest(src=src), self.assertRaisesRegex(compiler.SgError, code):
+                compiler.compile_source(src)
 
     def test_li_and_labels(self):
         asm = assembly.assemble('j done\nli r1, 0xdeadbeef\ndone: exit')
@@ -140,8 +318,202 @@ class RunsKernel:
 
 @unittest.skipUnless('SG_BUILD' in os.environ, '通过 make check-sg 运行')
 class BackendTests(RunsKernel, unittest.TestCase):
+    def run_sg(self, source, count, params=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'case.bin'
+            dump = Path(tmp) / 'words'
+            _, _, asm = compiler.compile_kernel(source, path=SW / 'sg' / 'case.sg')
+            image.write_bytes(asm.image())
+            args = ['--warps', '1', '--no-check', '--dump', f"{HW['FB_BASE']:#x},{count},{dump}"]
+            for i, word in enumerate(params):
+                args += ['--param', f'{i*4}={word:#x}']
+            self.execute(image, args + (['--no-perf'] if RTL else ['--strict-mem']))
+            if RTL:
+                return list(struct.unpack(f'<{count}I', dump.read_bytes()))
+            return [int(line.split()[1], 16) for line in dump.read_text().splitlines()]
+
+    def test_vectors_and_swizzle(self):
+        src = """kernel k(seed: vec3<i32>, dst: vec3<i32>[]) {
+            var i = thread_id();
+            var v = seed + i;
+            v.xy = v.yx;
+            v = v.zxy;
+            dst[i] = v;
+            dst[i].zy = dst[i].yz;
+        }"""
+        self.assertEqual(self.run_sg(src, 24, [1, 2, 3, HW['FB_BASE']]),
+                         [x + i for i in range(8) for x in (3, 1, 2)])
+
+    def test_struct_buffers(self):
+        src = """struct Pixel { channels: vec2<i32>, tag: i32 }
+struct Pair { first: Pixel, second: Pixel }
+fn paint(dst: Pair[], i: i32, p: Pixel) {
+    dst[i] = Pair(p, Pixel(p.channels + 4, p.tag));
+    dst[i].second.channels.yx = dst[i].second.channels.xy;
+}
+kernel k(out: Pair[], seed: Pixel) {
+    var i = thread_id();
+    var pixel = seed;
+    pixel.channels += i;
+    paint(out, i, pixel);
+}"""
+        self.assertEqual(self.run_sg(src, 48, [HW['FB_BASE'], 1, 2, 7]),
+                         [x for i in range(8) for x in (i+1, i+2, 7, i+6, i+5, 7)])
+
+    def test_small_matrices(self):
+        src = """kernel k() {
+    if lane_id() == 0 {
+        var a = mat2(1.0, 2.0, 3.0, 4.0);
+        var b = mat2(vec2(5.0, 6.0), vec2(7.0, 8.0));
+        var c = a * b;
+        framebuffer[0] = i32(c.row0.x);
+        framebuffer[1] = i32(c.row0.y);
+        framebuffer[2] = i32(c.row1.x);
+        framebuffer[3] = i32(c.row1.y);
+        framebuffer[4] = i32((vec2(1.0, 2.0) * a).x);
+        framebuffer[5] = i32((transpose(a) * vec2(1.0, 2.0)).y);
+    }
+    if lane_id() == 1 {
+        var m = mat3(2.0);
+        m.row0.yz = vec2(3.0, 4.0);
+        framebuffer[6] = i32((m * vec3(1.0, 2.0, 3.0)).x);
+    }
+    if lane_id() == 2 {
+        var m = mat4<f32>(1.0);
+        m.row3.w = 5.0;
+        var v = m * vec4(2.0);
+        framebuffer[7] = i32(v.w);
+    }
+}"""
+        self.assertEqual(self.run_sg(src, 8), [19, 22, 43, 50, 7, 10, 20, 10])
+
+    def test_matrix_library(self):
+        src = """import "lib/matrix.sg";
+kernel k(out: f32[]) {
+    per_warp a: f32[55];
+    per_warp x: f32[11];
+    per_warp y: f32[5];
+    for i in parallel(55, WARP_SIZE) { a[i] = f32(i); }
+    for i in parallel(11, WARP_SIZE) { x[i] = f32(i + 1); }
+    sm_barrier();
+    gemv(a, x, y, 5, 11, WARP_SIZE);
+    sm_barrier();
+    axpby(x, y, 2.0, 0.5, 5, WARP_SIZE);
+    transpose_f32(a, out, 5, 11, WARP_SIZE);
+    sm_barrier();
+    for i in parallel(5) { out[55+i] = y[i]; }
+}"""
+        values = [row*11 + col for col in range(11) for row in range(5)]
+        values += [2*(i+1) + 0.5*sum((i*11+k)*(k+1) for k in range(11)) for i in range(5)]
+        self.assertEqual(self.run_sg(src, 60, [HW['FB_BASE']]),
+                         list(struct.unpack('<60I', struct.pack('<60f', *values))))
+
+    def test_gemm_edges(self):
+        for m, n, k, warps, rows in [(7, 13, 11, 3, True), (9, 1, 5, 1, False),
+                                    (1, 7, 3, 2, True), (17, 18, 5, 5, False)]:
+            with self.subTest(shape=(m, n, k)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bench.prepare(root, m, n, k, warps, rows)
+                bench.run(root, RTL or BUILD / 'simulator', RTL, rows, False, HW['CP_TIMEOUT_CYCLES'])
+
+    def test_strided_gemm(self):
+        src = """import "lib/matrix.sg";
+kernel k(a: f32[], b: f32[], c: f32[], m: i32, n: i32, depth: i32, stride: i32,
+         pitch: i32, spacing: i32) {
+    for i in parallel(m * depth, stride) {
+        a[(i / depth) * pitch + (i % depth) * spacing] = 0.25 * f32(i + 1);
+    }
+    for i in parallel(depth * n, stride) { b[i] = f32(i - 2); }
+    sm_barrier();
+    gemm_strided(a, b, c, m, n, depth, stride, pitch, spacing);
+}"""
+        params = [HW['DDR_BASE'], HW['DDR_BASE'] + 4096, HW['FB_BASE'], 5, 3, 3, 8, 8, 2]
+        expected = [sum(0.25*(i*3+t+1)*(t*3+j-2) for t in range(3))
+                    for i in range(5) for j in range(3)]
+        self.assertEqual(self.run_sg(src, 15, params),
+                         list(struct.unpack('<15I', struct.pack('<15f', *expected))))
+
+    def test_graphics_functions(self):
+        src = """import "lib/color.sg";
+import "lib/geometry.sg";
+import clear.sg;
+fn paint(i: i32, color: vec4<f32>) { framebuffer[i] = pack_argb8(color); }
+fn pick(i: i32) -> vec4<f32> {
+    if i == 0 『 return vec4<f32>(1.0, 0.0, 0.0, 1.0); 』
+    if i == 1 { return rgba(-0.2, 0.5, 3.0, 0.5); }
+    return unpack_argb8(clear_color(0x7f123456, 0, 6));
+}
+kernel k() {
+    var i = thread_id();
+    if i < 3 { paint(i, pick(i)); }
+    if i == 3 {
+        var v = cross(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0));
+        paint(i, vec4(v, 1.0));
+    }
+    if i == 4 {
+        var p = rotate(vec2(1.0, 0.0), vec2(0.0, 1.0));
+        paint(i, vec4(p, length(normalize(vec2(0.0))), 1.0));
+    }
+    if i == 5 {
+        var v = reflect(vec2(0.0, -1.0), vec2(0.0, 1.0));
+        paint(i, vec4(v, dot(v, v), 1.0));
+    }
+    if i == 6 {
+        var v = normalize(vec2(3.0, 4.0));
+        paint(i, vec4(v, smoothstep(0.0, 1.0, 0.5), 1.0));
+    }
+    if i == 7 {
+        var c = vec4<f32>(1.0);
+        c.rgb = min(vec3(0.25, 0.5, 2.0), 1.0);
+        paint(i, vec4(c.bgr, c.a));
+    }
+}"""
+        self.assertEqual(self.run_sg(src, 8),
+                         [0xffff0000, 0x800080ff, 0x7f123456, 0xff0000ff,
+                          0xff00ff00, 0xff00ffff, 0xff99cc80, 0xffff8040])
+
+    def test_control_flow_and_scope(self):
+        src = """fn choose(i: i32, even: bool) -> i32 {
+    var x = 10;
+    if even { return x + i; } else { return x - i; }
+}
+kernel k() {
+    var x = 20;
+    var i = thread_id();
+    var even: bool = (i & 1) == 0;
+    var n = 0;
+    while n < 2 『 n += 1; 』
+    framebuffer[i] = choose(i, even && true) + choose(i, !even) + x + n;
+}"""
+        self.assertEqual(self.run_sg(src, 8), [42] * 8)
+
+    def test_sunset_budget(self):
+        # 显式上限要覆盖画布自动预算，包括 RTL 中的 CP 计数器。
+        image = BUILD / 'sg' / 'sunset.bin'
+        args = ['--fb', '800x500', '--max-cycles', '2048']
+        if RTL:
+            args += ['--no-perf']
+        p = subprocess.run([RTL or BUILD / 'simulator', '--image', image, *args],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn('TIMEOUT', p.stdout + p.stderr)
+        if RTL:
+            self.assertIn('CP_ERROR=4', p.stderr)
+
+    def test_sunset_sizes(self):
+        image = BUILD / 'sg' / 'sunset.bin'
+        for size in ('1x1', '7x65', '65x17'):
+            with self.subTest(size=size):
+                args = ['--fb', size, '--check']
+                if RTL:
+                    args += ['--no-perf', '--frames', '2', '--fps', '0']
+                out = self.execute(image, args)
+                self.assertIn('sunset 校验通过', out)
+                if RTL:
+                    self.assertIn('sunset 完成: 2 帧', out)
+
     def test_builtin_kernels(self):
-        for name in ('abs', 'gouraud', 'clear', 'anim', 'matmul'):
+        for name in ('abs', 'gouraud', 'clear', 'anim', 'matmul', 'sunset', 'weave'):
             with self.subTest(kernel=name):
                 args = ['--check']
                 if RTL:
@@ -150,6 +522,10 @@ class BackendTests(RunsKernel, unittest.TestCase):
                     args += (['--frames', '3'] if RTL else ['--param', '12=123'])
                     args += (['--warps', '8', '--fb', '37x9'] if name == 'clear'
                              else ['--warps', '5', '--fb', '32x32'])
+                if name == 'sunset':
+                    args += ['--fb', '37x23', '--warps', '8']
+                if name == 'weave':
+                    args += ['--fb', '37x23', '--warps', '5', '--param', '12=0xffbc284f']
                 if name in ('abs', 'gouraud'):
                     args += ['--warps', '5']
                 out = self.execute(BUILD / 'sg' / (name + '.bin'), args)
@@ -158,6 +534,14 @@ class BackendTests(RunsKernel, unittest.TestCase):
 
 @unittest.skipUnless('SG_BUILD' in os.environ and not RTL, '需要 C++ 模拟器的 --write-word')
 class SimulatorTests(RunsKernel, unittest.TestCase):
+    def test_gemm_speed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench.prepare(root, 64, 64, 64, bench.MAX_WARPS, False)
+            tiled, basic = [bench.run(root, BUILD / 'simulator', False, False, mode, 1 << 24)
+                            for mode in (False, True)]
+            self.assertLess(tiled, basic)
+
     def run_words(self, kernel, words, params, warps):
         with tempfile.TemporaryDirectory() as tmp:
             dump = Path(tmp) / 'out.txt'
@@ -176,6 +560,15 @@ class SimulatorTests(RunsKernel, unittest.TestCase):
                 image.write_bytes(asm.image())
             self.execute(image, args)
             return [int(line.split()[1], 16) for line in dump.read_text().splitlines()]
+
+    def test_large_sunset(self):
+        image = BUILD / 'sg' / 'sunset.bin'
+        with tempfile.TemporaryDirectory() as tmp:
+            ppm = Path(tmp) / 'sunset.ppm'
+            out = self.execute(image, ['--fb', '800x500', '--fb-out', ppm, '--check'])
+            self.assertIn('TIMEOUT_CYCLES=51200000', out)
+            self.assertIn('sunset 校验通过', out)
+            self.assertEqual(ppm.stat().st_size, len(b'P6\n800 500\n255\n') + 800 * 500 * 3)
 
     def test_rms_norm(self):
         def bits(x):

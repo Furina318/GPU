@@ -108,6 +108,9 @@ miniGPU RTL 全系统仿真 · Verilator
 
 运行示例
   $(HELP_MAKE) run ARGS="--image clear --warps 8"
+  $(HELP_MAKE) run-sg KERNEL=sunset ARGS="--fb 64x40 --warps 8 --view"
+  $(HELP_MAKE) run-sg KERNEL=weave ARGS="--fb 64x40 --view"
+  $(HELP_MAKE) bench-sg-matmul ARGS="--m 32 --n 32 --k 32 --compare"
   $(HELP_MAKE) anim W=64 H=64 WARPS=4 FRAMES=8 BOX=12
   $(HELP_MAKE) demo W=64 H=64 FPS=30 SCALE=6
   $(HELP_MAKE) run ARGS="--scene gfx2d --frames 3 --perf-log build/gfx.log"
@@ -128,7 +131,8 @@ TinyGPT（Tiny-AI）推理
   all                       编译 run_sim，默认目标
   images                    汇编内核镜像
   run                       构建并运行，命令行选项写入 ARGS
-  run-sg / check-sg          运行 SG 内核（KERNEL=abs 等）或校验五个 SG 内核
+  run-sg / check-sg          运行 SG 内核（KERNEL=abs 等）或校验七个 SG 内核
+  bench-sg-matmul            SG 分块矩阵乘法，支持 --row-major 和 --compare
   clear gouraud abs matmul  运行指定内核，可设置 WARPS
   anim / demo-headless      无窗口动画，默认分别为 4 帧和 60 帧
   demo / scene2d            SDL2 动画或 2D 精灵场景，默认分别为持续播放和 30 帧
@@ -186,17 +190,20 @@ images:
 run: $(BIN) images
 	$(RUN) $(ARGS)
 
-.PHONY: sg run-sg check-sg
+.PHONY: sg run-sg check-sg bench-sg-matmul
 KERNEL ?= clear
 SG_BUILD := $(ROOT)/sim/simulator/build
 sg:
-	$(MAKE) -C $(ROOT)/sim/simulator BUILD=$(SG_BUILD) sg
+	$(MAKE) -C $(ROOT)/sim/simulator BUILD=build sg
 
 run-sg: $(BIN) sg
 	$(RUN) --image $(SG_BUILD)/sg/$(KERNEL).bin $(ARGS)
 
 check-sg: $(BIN) sg
 	SG_BUILD=$(SG_BUILD) SG_RTL=$(RUN) python3 $(ROOT)/sw/tests/test_sg.py
+
+bench-sg-matmul: $(BIN)
+	python3 $(ROOT)/sw/tests/bench_sg_matmul.py --exe $(RUN) --rtl $(ARGS)
 
 # 便捷别名
 clear gouraud matmul abs anim demo demo-headless: images

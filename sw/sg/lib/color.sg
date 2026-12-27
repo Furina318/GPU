@@ -1,0 +1,24 @@
+import math.sg;
+
+fn rgb(r: f32, g: f32, b: f32) -> vec4<f32> {
+    return vec4(r, g, b, 1.0);
+}
+
+fn rgba(r: f32, g: f32, b: f32, a: f32) -> vec4<f32> {
+    return vec4(r, g, b, a);
+}
+
+fn channel8(x: f32) -> i32 {
+    return i32(clamp(x, 0.0, 1.0) * 255.0 + 0.5);
+}
+
+# RGBA 浮点分量转成 framebuffer 的 0xAARRGGBB。
+fn pack_argb8(c: vec4<f32>) -> i32 {
+    return ((channel8(c.a) << 24) | (channel8(c.r) << 16)
+         | (channel8(c.g) << 8) | channel8(c.b));
+}
+
+fn unpack_argb8(pixel: i32) -> vec4<f32> {
+    return vec4(f32((pixel >>> 16) & 255), f32((pixel >>> 8) & 255),
+                f32(pixel & 255), f32(pixel >>> 24)) / 255.0;
+}

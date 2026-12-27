@@ -39,6 +39,9 @@ sim/run-sim/build/run_sim     --manifest sw/tests/gfx2d_ops/gfx2d_ops.kmeta --js
 
 约定:
 
+- 显式指定 `--fb WxH`、`--w` 或 `--h` 时，普通内核的默认周期预算取后端初始值和 `128 × 宽 × 高` 的较大值。功能模拟器初始值来自 `CP_TIMEOUT_CYCLES`，RTL 测试台初始值为 5,000,000。`--max-cycles N` 优先，CP 超时寄存器最大为 `0xffffffff`。例如 `--fb 800x500` 自动给出 51,200,000 周期。
+- [SG 落日](../sg/README.md#用向量画落日)和[编织纹理](../sg/README.md#在二维画布上变换坐标)的 `--view` 默认保留静帧。在 RTL 上显式加 `--frames N --fps 0` 可连续执行 N 次并查看实际帧率。
+- 清单模式也会将周期预算写入 CP 的超时寄存器。[SG 矩阵基准](../sg/lib/README.md)根据运算量估算等待周期，`--max-cycles` 可以覆盖估算值。
 - **字节偏移优先**:`--param OFF=VAL` 的 `OFF` 是常量区字节偏移(可重复)。旧写法
   `--params a,b,c` 是字下标列表,解析器会换算成字节偏移并打印一行提示。
 - **旧名保留但告警**:`--verify`→`--check`、`--no-verify`→`--no-check`、

@@ -1,0 +1,32 @@
+# 两组斜向色带。主机可通过偏移 12、16、20 分别改变经线、纬线和底色。
+struct Palette {
+    warp_color: i32,
+    weft_color: i32,
+    ground: i32,
+}
+
+# 把色带的边缘压暗，沿一侧提亮。移位前屏蔽每个通道的最低位。
+fn ribbon(d: i32, color: i32) -> i32 {
+    var half = (color & 0x00fefefe) >>> 1;
+    if d == 1 { return half | 0xff808080; }
+    if d == 0 or d >= 10 { return half | 0xff000000; }
+    return color;
+}
+
+fn weave_pixel(uv: vec2<i32>, colors: Palette) -> i32 {
+    var band = uv & 15;
+    var on_top = ((uv.x ^ uv.y) & 16) == 0;
+    if band.x < 12 and (on_top or band.y >= 12) {
+        return ribbon(band.x, colors.warp_color);
+    }
+    if band.y < 12 { return ribbon(band.y, colors.weft_color); }
+    return colors.ground;
+}
+
+kernel weave(width: i32, height: i32, stride: i32, colors: Palette) {
+    var axes: mat2<f32> = mat2(vec2(1.0, 1.0), vec2(-1.0, 1.0));
+    for p in parallel2d(width, height, stride) {
+        var uv = i32(axes * f32(p));
+        framebuffer[p.y * width + p.x] = weave_pixel(uv, colors);
+    }
+}

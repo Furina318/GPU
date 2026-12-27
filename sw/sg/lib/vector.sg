@@ -1,0 +1,8 @@
+# 叉积。点积 dot、length、normalize、distance、reflect 支持任意向量维度。
+fn cross(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    return a.yzx * b.zxy - a.zxy * b.yzx;
+}
+
+fn perpendicular(v: vec2<f32>) -> vec2<f32> {
+    return vec2(-v.y, v.x);
+}

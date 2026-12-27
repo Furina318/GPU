@@ -1,0 +1,13 @@
+import math.sg;
+import vector.sg;
+
+# cs 由主机传入 (cos θ, sin θ)。同一个旋转可用于所有顶点。
+fn rotate(p: vec2<f32>, cs: vec2<f32>) -> vec2<f32> {
+    return p * cs.x + perpendicular(p) * cs.y;
+}
+
+# 像素中心到圆心的距离，以一个像素宽的过渡使圆边平滑。
+fn circle(p: vec2<f32>, center: vec2<f32>, radius: f32) -> f32 {
+    var d = distance(p, center);
+    return 1.0 - smoothstep(radius - 0.5, radius + 0.5, d);
+}

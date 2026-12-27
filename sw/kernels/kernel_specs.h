@@ -8,7 +8,7 @@
 //   kImm        常数(地址、颜色、整数)
 //   kF32        以 FP32 位模式写入(内核用 fld 读)
 //   kFbPixels   fb_w * fb_h(像素数)
-//   kFbW / kFbWm1 / kLog2FbW   帧宽及其派生量(掩码、移位)
+//   kFbW / kFbH / kFbWm1 / kLog2FbW  帧尺寸及其派生量(掩码、移位)
 //   kWarpsLanes warps * 8(lane 数; 驱动契约: N 按 lane 切分)
 
 #pragma once
@@ -31,6 +31,7 @@ enum class Src : uint8_t {
     kF32,
     kFbPixels,
     kFbW,
+    kFbH,
     kFbWm1,
     kLog2FbW,
     kWarpsLanes,
@@ -71,6 +72,7 @@ inline uint32_t eval(const Param& p, const Env& e)
     case Src::kF32:       return p.imm;
     case Src::kFbPixels:  return e.fb_w * e.fb_h;
     case Src::kFbW:       return e.fb_w;
+    case Src::kFbH:       return e.fb_h;
     case Src::kFbWm1:     return e.fb_w - 1u;
     case Src::kLog2FbW:   return uint32_t(std::log2(double(e.fb_w ? e.fb_w : 1u)));
     case Src::kWarpsLanes:return e.warps * kLanesPerWarp;
@@ -99,6 +101,22 @@ static const Param kClearParams[] = {
     { 8, Src::kWarpsLanes, 0 },                   // stride_elems(驱动契约: 等于 lane 数)
     { 12, Src::kImm,      0 },                    // frame(host 每帧改这一个字)
     { 16, Src::kImm,      6 },                    // speed = 每帧色相推进量
+};
+
+// SG 图形示例，镜像在 build/sg/sunset.bin。
+static const Param kSunsetParams[] = {
+    { 0, Src::kFbW,        0 },
+    { 4, Src::kFbH,        0 },
+    { 8, Src::kWarpsLanes, 0 },
+};
+
+static const Param kWeaveParams[] = {
+    {  0, Src::kFbW,        0 },
+    {  4, Src::kFbH,        0 },
+    {  8, Src::kWarpsLanes, 0 },
+    { 12, Src::kImm, 0xff26b4afu },  // Palette.warp_color
+    { 16, Src::kImm, 0xffed874cu },  // Palette.weft_color
+    { 20, Src::kImm, 0xff122534u },  // Palette.ground
 };
 
 static const Param kGouraudParams[] = {
@@ -145,6 +163,8 @@ static const Param kMatmulParams[] = {
 #define GPU_SPEC(name, warps, arr) { name, warps, arr, sizeof(arr) / sizeof(arr[0]) }
 
 static const Spec kSpecs[] = {
+    GPU_SPEC("sunset", gpu::cfg::MAX_WARPS, kSunsetParams),
+    GPU_SPEC("weave",  gpu::cfg::MAX_WARPS, kWeaveParams),
     GPU_SPEC("clear",   4, kClearParams),
     GPU_SPEC("gouraud", 4, kGouraudParams),
     GPU_SPEC("abs",     4, kAbsParams),

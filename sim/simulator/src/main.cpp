@@ -183,6 +183,9 @@ static bool parse_args(int argc, char** argv, Options& o)
     }
     if (p.has("w")) { if (!num(p.get("w"), &v) || !v) return bad("--w 需要正数"); o.fb_w = int(v); }
     if (p.has("h")) { if (!num(p.get("h"), &v) || !v) return bad("--h 需要正数"); o.fb_h = int(v); }
+    if (o.manifest.empty() && !p.has("max-cycles") &&
+        (p.has("fb") || p.has("w") || p.has("h")))
+        o.max_cycles = fe::canvas_cycles(gpu::cfg::CP_TIMEOUT_CYCLES, o.fb_w, o.fb_h);
     if (p.has("fb-base")) {
         if (!num(p.get("fb-base"), &v)) return bad("--fb-base 需要地址");
         o.fb_base = uint32_t(v);
@@ -247,7 +250,7 @@ struct SimManifestBackend final : fe::Backend {
                                      k.async ? cmd::kFlagAsyncLaunch : 0).words, err);
     }
     bool run(uint64_t max_cycles, std::string* err) override {
-        cp.set_timeout_cycles(uint32_t(max_cycles));
+        cp.set_timeout_cycles(max_cycles > UINT32_MAX ? UINT32_MAX : uint32_t(max_cycles));
         cp.doorbell();
         if (cp.in_error()) {
             *err = cp.error_detail();
@@ -636,7 +639,7 @@ int main(int argc, char** argv) {
         }
         Machine gpu;
         CommandProcessor cp(gpu);
-        cp.set_timeout_cycles(uint32_t(o.max_cycles));
+        cp.set_timeout_cycles(o.max_cycles > UINT32_MAX ? UINT32_MAX : uint32_t(o.max_cycles));
         gpu.model.div_cost = o.div_cost;
         gpu.strict_mem     = o.strict_mem;
         SimManifestBackend be(gpu, cp);
@@ -690,7 +693,7 @@ int main(int argc, char** argv) {
     Machine gpu;
     CommandProcessor cp(gpu);
     SimPort port(gpu, cp);                             // sw/driver 的端口抽象(参考模型版)
-    cp.set_timeout_cycles(uint32_t(o.max_cycles));     // --max-cycles 同时作为 CP 的 TIMEOUT_CYCLES(§6.7/§7)
+    cp.set_timeout_cycles(o.max_cycles > UINT32_MAX ? UINT32_MAX : uint32_t(o.max_cycles));
     gpu.model.div_cost = o.div_cost;
     gpu.strict_mem = o.strict_mem;
 

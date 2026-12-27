@@ -31,6 +31,24 @@ make anim DEMO_ARGS="--ascii"     # 动画 demo(sw/demo/anim.cpp, 见 sw/demo/RE
 库的形式是为了让 `sw/demo/` 里的 **host 驱动**能直接链接同一套 Machine/CP API —— 也就是
 host 驱动可写命令、等待引擎完成并读回结果。
 
+## SG 矩阵乘法
+
+在 `sim/simulator/` 下执行。`run-sg` 使用固定 32×32 输入。自选尺寸时用 `bench-sg-matmul` 自动分配矩阵缓冲区、调整等待预算并校验全部结果。
+
+```bash
+make run-sg KERNEL=matmul ARGS="--warps 8"
+make bench-sg-matmul ARGS="--m 128 --n 128 --k 128 --compare"
+make bench-sg-matmul ARGS="--m 67 --n 95 --k 129 --row-major"
+```
+
+`--compare` 比较逐行版和分块版的模拟周期。`--row-major` 让 A、B、C 都按行存放。其他函数和布局说明见 [SG 矩阵库](../../sw/sg/lib/README.md)。
+
+## SG 图形内核
+
+在 `sim/simulator/` 下运行 `make run-sg KERNEL=sunset ARGS="--fb 800x500 --view"`。落日默认使用全部 8 个 warp，主机会按画布面积调整周期预算。不打开窗口时，把 `--view` 换成 `--fb-out build/sg/sunset.ppm`。两种方式都会校验全部像素。
+
+用 `make run-sg KERNEL=weave ARGS="--fb 96x64 --view"` 可查看二维并行循环、结构体和矩阵变换生成的编织纹理。`make sg` 编译 [SG 示例](../../sw/sg/README.md)，在 `build/sg/` 生成汇编、镜像和导入依赖。`make check-sg` 校验编译器、内核、矩阵库及向量读回。详见[语言手册](../../sw/grammer.md)。
+
 ## TinyGPT 推理
 
 在 `sim/simulator/` 目录运行 `make -C ../../sw/ai help` 查看模型文件和常用命令。没有训练权重时可运行 `make -C ../../sw/ai test-sm`，它会检查完整前向、输入边界和显示。
@@ -60,7 +78,7 @@ host 驱动可写命令、等待引擎完成并读回结果。
 | `--no-init` / `--no-check` | 不预置输入缓冲 / 不做结果校验 |
 | `--direct` | 绕过命令流(`load_img + 直接写常量区 + LAUNCH`),与命令流路径互为对照 |
 | `--cp-demo` | 命令流尾部追加 `SIGNAL/WAIT/READ_REG/FENCE/NOP/IRQ`,自检 CP 的依赖与寄存器通路 |
-| `--max-cycles N` | 周期上限(默认 1M,超时报 TIMEOUT 而不是挂死;旧名 `--cycles` 仍可用) |
+| `--max-cycles N` | 指定周期上限，超时报 TIMEOUT。普通内核默认使用硬件的 `CP_TIMEOUT_CYCLES`，显式指定画布尺寸时取默认值与 `128 × 宽 × 高` 的较大值。手动值优先，旧名 `--cycles` 仍可用 |
 | `--div-cost N` | 覆盖 `SIM_DIV_COST`，出厂设置为 8 个发射模型周期 |
 | `--trace` | 逐条指令日志(带 cycle/warp/pc) |
 | `--dump A,L[,FILE]` | 把全局内存 `[A, A+L)` 按字导出(十六进制 + 浮点);给 FILE 就写文件,可重复 |
@@ -147,7 +165,7 @@ flush
 
 ### 4.2 验证整数 GEMM
 
-使用 [可直接运行的 CP 脚本](../../docs/TINYGPT.md#11-先跑一笔标量-gemm) 验证 C=15 和 DONE=1。`--image matmul` 则运行固定 32×32×32 的 FP32 shader。两个入口验证不同的数据通路。`--cp-script` 属于软件模拟器，RTL 顶层尚未连接矩阵引擎。
+使用 [可直接运行的 CP 脚本](../../docs/TINYGPT.md#11-先跑一笔标量-gemm) 验证 C=15 和 DONE=1。`--cp-script` 属于软件模拟器，RTL 可通过[清单运行 INT8 矩阵引擎](../run-sim/README.md#矩阵引擎回归)。`--image matmul` 在 SM 上运行固定 32×32×32 的手写 FP32 内核。其他 FP32 尺寸可用 [SG 矩阵乘法](#sg-矩阵乘法)。
 
 `src/cp.cpp` 同步计算 INT8 点积、累加和写回。`gemm_ops_` 每次乘加计 2 次操作，模型没有为矩阵阵列或 DMA 提供周期。后续推理实验先比较同一输入下的 INT32 张量，再比较还原后的激活和生成 ID。
 

@@ -285,10 +285,87 @@ inline int verify_matmul(Ctx& c) {
     return 0;
 }
 
+inline void canvas_sg(uint32_t* w, uint32_t* h, LogSink&) {
+    if (!*w) *w = 64;
+    if (!*h) *h = 40;
+}
+
+// 用整数坐标直接判定经纬交错顺序，独立检查 SG 的矩阵变换和颜色字段。
+inline int verify_weave(Ctx& c) {
+    const uint32_t w = c.fb_w, h = c.fb_h;
+    if (!w || !h || w != c.p(0, w) || h != c.p(4, h)) {
+        c.log.error("weave 的 width 和 height 需要与 --fb 一致");
+        return 1;
+    }
+    const auto ribbon = [](uint32_t d, uint32_t color) {
+        const uint32_t half = (color >> 1) & 0x007f7f7fu;
+        if (d == 1) return half | 0xff808080u;
+        if (d == 0 || d >= 10) return half | 0xff000000u;
+        return color;
+    };
+    const uint32_t warp = c.p(12, 0), weft = c.p(16, 0), ground = c.p(20, 0);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t u = x + y, v = y - x;
+            const bool over = (u / 16 + v / 16) % 2 == 0;
+            uint32_t expected = ground;
+            if (v % 16 < 12) expected = ribbon(v % 16, weft);
+            if (u % 16 < 12 && (over || v % 16 >= 12)) expected = ribbon(u % 16, warp);
+            const uint32_t actual = c.r(c.fb_base + (y * w + x) * 4);
+            if (actual != expected) {
+                c.log.error(fmt("weave 校验失败，像素 (%u,%u) 得到 0x%08x，期望 0x%08x",
+                                x, y, actual, expected));
+                return 1;
+            }
+        }
+    }
+    c.log.info(fmt("weave 校验通过，%u×%u 个像素逐字一致", w, h));
+    return 0;
+}
+
+// SG 落日示例。用标量公式独立复算圆边、颜色插值和 ARGB8888 打包。
+inline int verify_sunset(Ctx& c) {
+    const uint32_t w = c.p(0, c.fb_w), h = c.p(4, c.fb_h);
+    if (!w || !h || w != c.fb_w || h != c.fb_h) {
+        c.log.error("sunset 的 width 和 height 需要与 --fb 一致");
+        return 1;
+    }
+    auto mix = [](float x, float y, float t) { return x + (y - x) * t; };
+    auto byte = [](float x) { return uint32_t(x * 255.0f + 0.5f); };
+    const float radius = h * 0.28f;
+    const float lo = radius - 0.5f, hi = radius + 0.5f;
+    for (uint32_t y = 0; y < h; ++y) {
+        const float t = (y + 0.5f) / h;
+        const float dy = y + 0.5f - h * 0.47f;
+        const float r = mix(0.13f, 1.0f, t), g = mix(0.08f, 0.31f, t), b = mix(0.35f, 0.28f, t);
+        const bool water = t > 0.62f;
+        for (uint32_t x = 0; x < w; ++x) {
+            const float dx = x + 0.5f - w * 0.5f;
+            const float u = (std::sqrt(dx * dx + dy * dy) - lo) / (hi - lo);
+            const float edge = std::fmin(1.0f, std::fmax(0.0f, u));
+            const float mask = water && y % 3 ? 0.0f : 1.0f - edge * edge * (3.0f - 2.0f * edge);
+            const uint32_t red = byte(mix(water ? b * 0.42f : r, 1.0f, mask));
+            const uint32_t green = byte(mix(water ? g * 0.48f : g, 0.9f - t * 0.4f, mask));
+            const uint32_t blue = byte(mix(water ? r * 0.65f : b, 0.32f, mask));
+            const uint32_t expected = 0xff000000u | (red << 16) | (green << 8) | blue;
+            const uint32_t actual = c.r(c.fb_base + (y * w + x) * 4);
+            if (actual != expected) {
+                c.log.error(fmt("sunset 校验失败，像素 (%u,%u) 得到 0x%08x，期望 0x%08x",
+                                x, y, actual, expected));
+                return 1;
+            }
+        }
+    }
+    c.log.info(fmt("sunset 校验通过，%u×%u 个像素逐字一致", w, h));
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 //  表: 名字与镜像同名(build/<name>.bin)
 // ---------------------------------------------------------------------------
 inline const Case kCases[] = {
+    {"sunset",   canvas_sg,    nullptr,      nullptr,      nullptr,     verify_sunset},
+    {"weave",    canvas_sg,    nullptr,      nullptr,      nullptr,     verify_weave},
     {"clear",    nullptr,      view_clear,   nullptr,      frame_clear, verify_clear},
     {"gouraud",  nullptr,      view_gouraud, init_gouraud, nullptr,     verify_gouraud},
     {"abs",      nullptr,      nullptr,      init_abs,     nullptr,     verify_abs},

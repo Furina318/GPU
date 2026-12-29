@@ -11,15 +11,24 @@
     tmov r11, tid
     setp.eq p3, r11, r0
     slli r11, r11, 2
+    ; 3 KiB per local slot leaves the last 4 KiB for the channel cache.
     andi r1, r2, 3
-    slli r1, r1, 12
+    slli r10, r1, 11
+    slli r1, r1, 10
+    add r1, r1, r10
     add r1, r1, r11
     ; GELU uses all registers. Save the row number before reusing r24.
     st.s 0(r1), r2
     ld.g r12, 4(r31)
     ld.g r7, 8(r31)
+#ifdef FFN_CACHE
+    lui r13, 3
+    addi r14, r0, 7
+    slli r14, r14, 11
+#else
     ld.g r13, 16(r31)
     ld.g r14, 20(r31)
+#endif
     slli r10, r2, 2
     add r7, r7, r10
     ld.g r7, 0(r7)
@@ -73,8 +82,13 @@ GELU_LOOP:
 #ifdef POST_GELU
     ; Same INT32 -> FP32, row scale, channel scale, bias order as post.
     ld.g r8, 0(r12)
+#ifdef FFN_CACHE
+    ld.s r9, 0(r13)
+    ld.s r10, 0(r14)
+#else
     ld.g r9, 0(r13)
     ld.g r10, 0(r14)
+#endif
     i2f r8, r8
     fmul r8, r8, r7
     fmul r8, r8, r9
@@ -153,7 +167,15 @@ GELU_END:
     slli r9, r9, 2
     wmov r21, wid
     andi r21, r21, 3
-    slli r21, r21, 12
+    slli r10, r21, 11
+    slli r21, r21, 10
+    add r21, r21, r10
+    ; Preserve the producer kind across the shared packer and row restart.
+#ifdef FFN_CACHE
+    addi r30, r0, 3
+#else
+    addi r30, r0, 2
+#endif
     ld.s r24, 0(r21)
     slli r10, r9, 2
     add r10, r10, r21
@@ -171,7 +193,6 @@ GELU_END:
     mov r8, r6
     ld.g r6, 80(r31)
     mov r7, r16
-    addi r30, r0, 2
     addi r25, r0, 8
     ld.g r5, 24(r31)
     sub r5, r5, r24

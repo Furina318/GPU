@@ -5,12 +5,15 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
 import tempfile
 
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 RUN = HERE / "build/run_sim"
+LIFE_SIZES = ("24x16", "13x9")
+LIFE_FRAMES = 6
 
 
 def mixed_cases(out):
@@ -72,6 +75,35 @@ def cases(out):
     yield from mixed_cases(out)
 
 
+def life_cases(out):
+    # 两个镜像都用 life 预设，逐帧运行同一个独立 CPU 校验器。
+    images = {}
+    for mode, source in (("direct", "tests/life_direct.sg"), ("shuffle", "sg/life.sg")):
+        target = out / mode
+        target.mkdir()
+        images[mode] = target / "life.bin"
+        subprocess.run([sys.executable, ROOT/"sw/compiler.py", ROOT/"sw"/source,
+                        "-o", target/"life.S", "--image", images[mode]], check=True)
+    for size in LIFE_SIZES:
+        for mode, image in images.items():
+            yield f"{size}-{mode}", ["--image", image, "--warps", "8", "--fb", size,
+                                     "--frames", str(LIFE_FRAMES)]
+
+
+def check_life(results):
+    for size in LIFE_SIZES:
+        direct = results[f"{size}-direct"]
+        shuffle = results[f"{size}-shuffle"]
+        if direct["launches"] != LIFE_FRAMES or shuffle["launches"] != LIFE_FRAMES:
+            raise ValueError(f"{size} 两版都应启动 {LIFE_FRAMES} 帧")
+        if direct["sm_write_B"] != shuffle["sm_write_B"]:
+            raise ValueError(f"{size} 两版写回量不同")
+        for key in ("work", "sm_read_B"):
+            if shuffle[key] >= direct[key]:
+                raise ValueError(f"{size} 的 {key} 未下降")
+            print(f"{size} {key} 相对直接读取减少 {1 - shuffle[key] / direct[key]:.2%}")
+
+
 def measure(name, args, out, runner=RUN):
     log = out / f"{name}.log"
     cmd = [runner, *args, "--check", "--quiet", "--fps", "0", "--perf-log", log]
@@ -99,6 +131,7 @@ def measure(name, args, out, runner=RUN):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", type=Path, default=RUN)
+    parser.add_argument("--life", action="store_true", help="对照 Life 直接读取和 warp 内列和复用")
     parser.add_argument("--baseline", type=Path, help="上一次的 summary.csv，用于计算 work 周期降幅")
     args = parser.parse_args()
     baseline = {}
@@ -110,8 +143,9 @@ def main():
     parent.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="bench-", dir=parent))
     print(f"性能日志和汇总表写入 {out}", flush=True)
+    results = {}
     with (out / "summary.csv").open("w", newline="") as f:
-        for i, (name, argv) in enumerate(cases(out)):
+        for i, (name, argv) in enumerate(life_cases(out) if args.life else cases(out)):
             row = measure(name, argv, out, runner)
             if i == 0:
                 writer = csv.DictWriter(f, fieldnames=list(row))
@@ -122,6 +156,9 @@ def main():
             old = baseline.get(name)
             delta = f"{1 - row['work'] / old:>11.2%}" if old else ""
             print(fmt.format(*row.values()), delta, flush=True)
+            results[name] = row
+    if args.life:
+        check_life(results)
 
 
 if __name__ == "__main__":

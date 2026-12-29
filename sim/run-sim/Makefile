@@ -22,7 +22,7 @@ ifeq ($(TRACE),fst)
   LZ4_DEV := $(firstword $(wildcard /usr/include/lz4.h /usr/local/include/lz4.h))
   ifeq ($(LZ4_DEV),)
     $(info [run-sim] 没找到 <lz4.h>: 退回 VCD 波形(装 liblz4-dev 可启用 FST), 用 --vcd 导出)
-    TRACE := vcd
+    override TRACE := vcd
   endif
 endif
 ifeq ($(TRACE),fst)
@@ -76,7 +76,18 @@ SRCS := \
   $(ROOT)/tb/harness/rtl/axi_ram_dual.sv \
   rtl/gpu_system.sv
 
-OBJ_DIR := $(BUILD)/obj_dir
+# Verilator 的子 make 不会因 C++ 编译选项改变而重新编译已有 .o。
+# 按实际命令参数隔离中间文件，包括命令行 BUILD 覆盖默认硬件目录的情况。
+CONFIG_VARS := VERILATOR VERILATOR_FLAGS ADD_FLAGS RTL_INC CXX CXXFLAGS DEFS LDFLAGS \
+               OPT_FAST OPT_SLOW OPT_GLOBAL
+shell_quote = '$(subst ','"'"',$(1))'
+CONFIG_ID := $(shell printf '%s\n' $(foreach v,$(CONFIG_VARS),$(call shell_quote,$(v)=$($(v)))) | sha256sum | cut -c1-16)
+ifeq ($(CONFIG_ID),)
+  $(error 无法计算构建配置标识，请检查 sha256sum)
+endif
+# Verilator 的 VPATH 会搜索父目录，避免从旧版 obj_dir 拾取 tb_main.o。
+OBJ_DIR := $(BUILD)/models/$(CONFIG_ID)
+MODEL   := $(OBJ_DIR)/run_sim
 BIN     := $(BUILD)/run_sim
 
 # 别名的默认参数(只有别名用得到; make run 完全走 ARGS)
@@ -134,11 +145,12 @@ TinyGPT（Tiny-AI）推理
   run                       构建并运行，命令行选项写入 ARGS
   run-sg / check-sg          运行 SG 内核（KERNEL=abs 等）或校验 SG 帧程序和内核
   bench-sg-matmul            SG 分块矩阵乘法，支持 --row-major 和 --compare
+  bench-sg-life              逐帧校验生命游戏，对照直接读取与 warp 内列和复用
   clear gouraud abs matmul  运行指定内核，可设置 WARPS
   anim / demo-headless      无窗口动画，默认分别为 4 帧和 60 帧
   demo / scene2d            SDL2 动画或 2D 精灵场景，默认分别为持续播放和 30 帧
   lint / check / check-cli  RTL 静态检查、全系统回归、命令行回归
-  check-config              检查软硬件共享配置
+  check-config              检查软硬件共享配置和 RTL 增量构建
   bench                     21 组性能对照，含 anim 与 GEMM 串行和并行
   bench-gemm / bench-gemv   矩阵引擎扫描和向量路径对照
   clean                     删除当前构建目录及本目录下的 FST、VCD 波形
@@ -149,7 +161,7 @@ TinyGPT（Tiny-AI）推理
   WARPS=$(WARPS)  W=$(W)  H=$(H)  BOX=$(BOX)         anim 画布须为正方形，边长为 2 的幂
   FRAMES=$(or $(FRAMES),按目标)  FPS=$(FPS)  SCALE=$(SCALE)    FPS 和 SCALE 供 demo 使用
   BASELINE=路径             bench 对比上次的 summary.csv
-  切换波形或硬件配置时建议使用独立 BUILD 目录。
+  同一 BUILD 内按编译配置缓存模型。并发构建不同配置请分开指定 BUILD。
 
 运行选项，传给 ARGS，文件路径相对于 sim/run-sim
   --image FILE|NAME  --kernel NAME  --warps N  --param 字节偏移=值
@@ -169,16 +181,23 @@ endef
 help:
 	@$(info $(RTL_HELP)):
 
-$(BIN): $(GPU_HEADER) $(GPU_DEFINES) rtl/gpu_system.sv tb_main.cpp $(ROOT)/sw/ai/tinygpt.cpp $(wildcard $(ROOT)/sw/ai/*.hpp) $(wildcard *.hpp) perf_monitor.h perf.vlt $(SRCS) $(wildcard $(ROOT)/sw/frontend/*.h) \
+# 切回已缓存的配置时模型可能比当前入口旧，不能仅按时间戳选择。
+.PHONY: FORCE
+FORCE:
+$(BIN): $(MODEL) FORCE
+	@test "$<" -ef "$@" || ln -f "$<" "$@"
+
+$(MODEL): Makefile $(GPU_HEADER) $(GPU_DEFINES) tb_main.cpp $(ROOT)/sw/ai/tinygpt.cpp $(wildcard $(ROOT)/sw/ai/*.hpp) $(wildcard *.hpp) perf_monitor.h perf.vlt $(SRCS) $(wildcard $(ROOT)/sw/frontend/*.h) \
         $(wildcard $(ROOT)/sw/kernels/*.h) $(wildcard $(ROOT)/sw/verify/*.h) \
         $(wildcard $(ROOT)/sw/driver/*.h) $(wildcard $(ROOT)/sw/api/*.h) \
         $(wildcard $(ROOT)/sw/demo/*.h)
-	@mkdir -p $(BUILD)
+	@mkdir -p $(OBJ_DIR)
 	$(VERILATOR) --cc --exe --build $(VERILATOR_FLAGS) $(ADD_FLAGS) \
 	    --top-module gpu_system $(RTL_INC) \
-	    --Mdir $(OBJ_DIR) -o $(abspath $(BIN)) \
+	    --Mdir $(OBJ_DIR) -o $(abspath $(MODEL)) \
 	    perf.vlt $(SRCS) tb_main.cpp $(ROOT)/sw/ai/tinygpt.cpp \
 	    -CFLAGS "$(CXXFLAGS) $(DEFS) -I$(ROOT)/sw" -LDFLAGS "$(LDFLAGS)"
+	@touch -c "$@"
 
 lint: $(GPU_HEADER)
 	$(VERILATOR) --lint-only -Wall $(ADD_FLAGS) --top-module gpu_system $(RTL_INC) $(SRCS)
@@ -191,7 +210,14 @@ images:
 run: $(BIN) images
 	$(RUN) $(ARGS)
 
-.PHONY: sg run-sg check-sg bench-sg-matmul
+.PHONY: sg run-sg check-sg bench-sg-matmul bench-sg-life check-build-config
+check-config: check-build-config
+check-build-config:
+	python3 test_build.py
+
+bench-sg-life: $(BIN)
+	python3 bench.py --runner "$(RUN)" --life
+
 KERNEL ?= clear
 SG_BUILD := $(ROOT)/sim/simulator/build
 sg:

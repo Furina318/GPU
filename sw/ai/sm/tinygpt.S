@@ -18,6 +18,8 @@ j residual_norm
 j embed_norm
 j post_kv
 j post_stream
+j post_rows_stream
+j ffn_rows_cached
 
 ; ids, embedding INT8, embedding scales, position, X, rows, width, warps
 embed:
@@ -332,6 +334,9 @@ norm_pack_next:
     addi r11, r0, 1
     setp.eq p1, r30, r11
     @p1 br.simt norm_begin, quant_end
+    addi r11, r0, 3
+    setp.eq p1, r30, r11
+    @p1 br.simt ffn_cached_restart, quant_end
     j ffn_restart
 quant_end:
     exit
@@ -497,6 +502,53 @@ ffn_restart:
 #include "gelu.inc"
 #undef GELU_LOOP
 #undef GELU_END
+
+; Four live warps per SM load disjoint 32 B stripes into [12288,14336)
+; and [14336,16384) once per tile. Keep the same seven-word launch ABI.
+ffn_rows_cached:
+    wmov r24, wid
+    lui r31, CONST_BASE_HI
+    ld.g r1, 16(r31)
+    ld.g r2, 20(r31)
+    andi r3, r24, 3
+    slli r3, r3, 5
+    tmov r4, tid
+    slli r4, r4, 2
+    add r3, r3, r4
+    add r1, r1, r3
+    add r2, r2, r3
+    lui r4, 3
+    add r4, r4, r3
+    addi r5, r0, 8
+    slli r6, r5, 8
+    add r6, r4, r6
+    addi r11, r0, -256
+ffn_cache:
+    ld.g r7, 0(r1)
+    ld.g r8, 0(r2)
+    ld.g r9, 128(r1)
+    ld.g r10, 128(r2)
+    st.s 0(r4), r7
+    st.s 0(r6), r8
+    st.s 128(r4), r9
+    st.s 128(r6), r10
+    sub r1, r1, r11
+    sub r2, r2, r11
+    sub r4, r4, r11
+    sub r6, r6, r11
+    addi r5, r5, -1
+    setp.ne p1, r5, r0
+    @p1 br.simt ffn_cache, ffn_cached
+ffn_cached:
+    bar.sm
+ffn_cached_restart:
+#define FFN_CACHE
+#define GELU_LOOP ffn_cached_loop
+#define GELU_END ffn_cached_end
+#include "gelu.inc"
+#undef GELU_LOOP
+#undef GELU_END
+#undef FFN_CACHE
 #undef FFN_ROWS
 #undef POST_GELU
 
@@ -851,3 +903,4 @@ attn_end:
 
 #include "norm_tree.inc"
 #include "decode_norm.inc"
+#include "post_rows.inc"

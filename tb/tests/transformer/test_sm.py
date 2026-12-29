@@ -24,7 +24,8 @@ class SmTest(unittest.TestCase):
         # Cover both sides of the FFN split, a partial last warp group,
         # the largest allowed workspace, and the single-row norm fallback.
         for rows, steps, norm in ((1, 2, "strict"), (7, 2, "strict"), (8, 1, "strict"),
-                                  (9, 2, "fast"), (16, 3, "strict"), (17, 2, "strict"),
+                                  (9, 2, "fast"), (15, 1, "strict"), (16, 3, "strict"), (17, 2, "strict"),
+                                  (25, 1, "fast"),
                                   (128, 1, "strict")):
             with self.subTest(rows=rows, norm=norm):
                 ids = " ".join(map(str, range(rows)))
@@ -33,6 +34,9 @@ class SmTest(unittest.TestCase):
                 self.execute("record")
                 expected = {name: (self.output/name).read_bytes() for name in names}
                 (self.case/"batch").rename(marker)
+                cache = self.case/"cache_ffn"
+                if rows in (17, 25, 128):
+                    cache.touch()
                 self.execute("record")
                 self.assertIn(f"PASS {17*steps} GEMM", self.execute("check"))
                 for name in names:
@@ -47,26 +51,46 @@ class SmTest(unittest.TestCase):
                 plan = []
                 for i in range(steps):
                     plan.extend(step_plan(4, 4, 1 if i else rows, "history", 4, "columns",
-                                          rows+i-1 if i else 0, norm, pipeline=True))
+                                          rows+i-1 if i else 0, norm, pipeline=True, cached_ffn=cache.exists()))
                 self.assertEqual([(op["op"], int(op["warps"])) for op in trace], plan)
                 single_rows = steps-1 + int(rows == 1)
                 consumers = [i for i, op in enumerate(trace) if op["op"] in ("post_stream", "post_gelu")]
                 self.assertEqual(len(consumers), 9*single_rows)
                 self.assertEqual(sum(op["warps"] == "0" for op in trace),
-                                 17*steps + 4*int(rows > 8) + 9*single_rows)
+                                 17*steps + 4*int(rows > 8) + 12*int(rows >= 16) + 9*single_rows)
                 for i in consumers:
                     self.assertEqual(trace[i-1]["op"], trace[i+1]["op"])
                     self.assertEqual(trace[i+1]["warps"], "0")
                     self.assertEqual(trace[i]["batch"], trace[i+1]["batch"])
                     self.assertFalse(trace[i]["batch_cycles"])
-                tiles = [op for op in trace if op["op"] == "ffn_rows"]
+                ffn = "ffn_rows_cached" if cache.exists() else "ffn_rows"
+                tiles = [op for op in trace if op["op"] == ffn]
                 self.assertEqual(len(tiles), 8 if rows > 8 else 4 if rows == 8 else 0)
                 if rows > 8:
                     self.assertTrue(all(not op["batch_cycles"] for op in tiles[::2]))
+                if rows >= 16:
+                    self.assertTrue(all(not op["batch_cycles"] for op in tiles))
+                    pairs = [i for i, op in enumerate(trace[:-1]) if op["position"] == "0"
+                             and op["op"] == "post_rows"]
+                    self.assertEqual(len(pairs), 12)
+                    attention = [i for i, op in enumerate(trace[:-1]) if op["op"] == "attention"
+                                 and trace[i+1]["op"].endswith(".out")]
+                    self.assertEqual(len(attention), 4)
+                    for i in pairs + attention:
+                        self.assertEqual(trace[i]["batch"], trace[i+1]["batch"])
+                        self.assertFalse(trace[i]["batch_cycles"])
                 if rows == 16:
-                    self.assertEqual(sum(int(op["warps"]) > 0 for op in trace), 39+2*34)
-                    self.assertEqual(sum(op["op"] == "post_kv" for op in trace), 4)
+                    self.assertEqual(sum(int(op["warps"]) > 0 for op in trace), 47+2*34)
+                    self.assertEqual(sum(op["op"] == "post_rows" for op in trace), 12)
                     self.assertEqual(sum(op["op"] == "residual_norm" for op in trace), 16)
+                    serial = self.case/"serial_prefill"
+                    serial.touch()
+                    self.execute("record")
+                    for name in names:
+                        self.assertEqual((self.output/name).read_bytes(), expected[name], name)
+                    with (self.output/"operations.tsv").open() as f:
+                        self.assertEqual(len(list(csv.DictReader(f, delimiter="\t"))), len(trace)-20)
+                    serial.unlink()
                 if rows == 1 or norm == "fast":
                     serial = self.case/"serial_gemv"
                     serial.touch()
@@ -79,6 +103,60 @@ class SmTest(unittest.TestCase):
                     self.assertEqual(len(serial_trace), len(trace)-9*single_rows)
                     serial.unlink()
                 marker.unlink()
+                cache.unlink(missing_ok=True)
+
+    def test_prefill_stages(self):
+        shutil.copyfile(SIM/"tinygpt/v1/weights.f32", self.weights)
+        self.request.write_text("v1 1 @dual +columns " + " ".join(map(str, range(17))) + "\n")
+        (self.case/"pipeline").touch()
+        # The prefill completion counter must work even without streamed GEMV.
+        (self.case/"serial_gemv").touch()
+        for split, cache, serial, launches in ((True, False, True, 51), (False, False, True, 39),
+                                               (False, True, True, 39), (False, True, False, 47),
+                                               (False, False, False, 47)):
+            for marker, active in (("split_post", split), ("cache_ffn", cache), ("serial_attention", serial)):
+                if active:
+                    (self.case/marker).touch()
+                else:
+                    (self.case/marker).unlink(missing_ok=True)
+            self.assertIn(f"SM={launches} ", self.execute("record"))
+            self.assertIn("PASS 17 GEMM", self.execute("check"))
+        # Exercise the same semaphore across a ring wrap and a second request.
+        expected = (self.output/"logits.f32").read_bytes()
+        (self.case/"resident").touch()
+        report = self.execute("sim", stdin="RUN\n")
+        self.assertEqual(report.count("Compute waits=2\n"), 2)
+        self.assertIn("Reused SM image", report)
+        self.assertEqual((self.output/"logits.f32").read_bytes(), expected)
+
+    def test_pipeline_heads_prefill(self):
+        # Without direct KV, post writes the complete interleaved QKV tensor.
+        shutil.copyfile(SIM/"tinygpt/v1/weights.f32", self.weights)
+        self.request.write_text("v1 2 @heads +columns " + " ".join(map(str, range(23))) + "\n")
+        (self.case/"pipeline").touch()
+        self.execute("record")
+        self.assertIn("PASS 34 GEMM", self.execute("check"))
+        with (self.output/"operations.tsv").open() as f:
+            trace = list(csv.DictReader(f, delimiter="\t"))
+        self.assertFalse(any(op["op"] == "post_kv" for op in trace))
+        self.assertEqual(sum(op["op"] == "blocks.0.qkv" for op in trace), 4)
+
+    def test_pipeline_gemv_cuts(self):
+        shutil.copyfile(SIM/"tinygpt/v1/weights.f32", self.weights)
+        self.request.write_text("v1 2 @history +columns 51\n")
+        (self.case/"pipeline").touch()
+        config = self.case/"gemv_cuts.txt"
+        for cuts in ("64 64 64", "320 448 960"):
+            config.write_text(cuts)
+            self.assertIn("gemv_cuts=" + cuts.replace(" ", ","), self.execute("record"))
+            self.assertIn("PASS 34 GEMM", self.execute("check"))
+        for cuts in ("0 64 64", "384 64 64", "64 512 64", "64 64 1024",
+                     "64 65 64", "-64 64 64", "64 64", "64 64 64 64"):
+            config.write_text(cuts)
+            self.execute("sim", error="gemv_cuts.txt")
+        config.write_text("64 64 64")
+        (self.case/"serial_gemv").touch()
+        self.execute("sim", error="requires streamed GEMV")
 
     def test_pipeline_zero_scale(self):
         # Exercise both the per-row and cooperative scale=1 fallbacks.

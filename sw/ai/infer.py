@@ -201,6 +201,8 @@ def run(args, session=None):
         shutil.copyfile(BUILD/"sm.bin", directory/"sm.bin")
         if args.schedule != "immediate":
             (directory/args.schedule).touch()
+        if args.cache_ffn:
+            (directory/"cache_ffn").touch()
         if session:
             (directory/"resident").touch()
             session.directory = directory
@@ -273,7 +275,7 @@ def run(args, session=None):
     data = dict(backend=args.backend, attention=args.attention, ops=args.ops, norm=args.norm,
                 schedule=args.schedule, compute_waits=waits, reused=reuse,
                 display=args.display, screen=args.screen,
-                extra_fadd=args.extra_fadd, div_slots=args.div_slots, sampling=sampling,
+                extra_fadd=args.extra_fadd, div_slots=args.div_slots, cache_ffn=args.cache_ffn, sampling=sampling,
                 stream=args.stream, char_delay_ms=args.char_delay_ms if args.stream else 0,
                 model=str(model), prompt=prompt, input_ids=ids,
                 generated_ids=result, elapsed_seconds=elapsed, verified=args.verify)
@@ -324,6 +326,8 @@ def main():
     parser.add_argument("--events", action="store_true", help="以 JSON Lines 输出文本、像素和计数")
     parser.add_argument("--schedule", choices=("immediate", "batch", "pipeline"), default="pipeline",
                         help="逐算子同步、按层批量提交或流水融合（v1 columns，其余沿用批量提交）")
+    parser.add_argument("--cache-ffn", action="store_true",
+                        help="在 v1 columns 流水预填充达到 16 行时，由同一 SM 共享 FFN 通道参数")
     parser.add_argument("--resident", action="store_true",
                         help="常驻设备，从标准输入逐行读取 JSON 字符串提示词，仅保留最后一轮输出")
     parser.add_argument("--char-delay-ms", type=float, default=25,

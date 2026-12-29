@@ -123,6 +123,8 @@ make -C sim/run-sim check-sg
 
 `run-sg` 编译 [SG 源码](../../sw/sg/README.md)，然后加载 `sim/simulator/build/sg/` 下的镜像。`sunset` 和 [weave](../../sw/sg/weave.sg) 只提供 SG 版本。第二条命令无需窗口，输出到 `sim/run-sim/build/sunset.ppm`。`check-sg` 在 RTL 上校验逐帧生命游戏、内置内核、矩阵库、结构体和向量读回。语法和图形库见[语言手册](../../sw/grammer.md)。
 
+`make -C sim/run-sim bench-sg-life` 逐帧核对 Life 的两种邻居读取方式，并检查工作周期和 SM 读取量是否同时下降。汇编、镜像、日志及汇总表保存在当前构建目录的 `perf/bench-*/` 下。参见 [Life 实测](PERF.md#life-邻居列和复用)。
+
 画布越大，逐周期仿真耗时越长。`--fb 800x500` 自动把普通内核的等待预算调到 51,200,000 周期，主机和命令处理器使用相同设置。手动给出 `--max-cycles` 时以手动值为准。第三条命令让内核实际运行三帧，输出的主机耗时包括逐帧提交、等待和校验，窗口保持静态图的时间不计入帧率。
 
 只想看 800×500 的窗口时，使用 `--fb 80x50 --scale 10 --view`，实际计算 4,000 个像素。想快速查看全部 400,000 个像素时，可以用 [C++ 功能模拟器](../simulator/README.md#sg-图形内核)。
@@ -230,6 +232,10 @@ gtkwave wave.fst        # 或者 surge / verilator 自带的工具
 
 FST 需要 lz4 的开发包(`liblz4-dev`,提供 `<lz4.h>` 与 `liblz4.so`)。没装时 `make`
 会自动退回 VCD 并打印一行提示,不会编译失败。
+
+切换 `TRACE`、`THREADS`、`EXTRA_FADD`、`DIV_SLOTS` 或编译优化参数时可直接重新执行 Make。构建脚本用 `sha256sum` 从编译参数生成目录名，将模型分别保存在 `$(BUILD)/models/<配置标识>/`，并把 `$(BUILD)/run_sim` 硬链接到当前模型。切回已有配置可复用编译产物，代价是每种配置都占用磁盘空间。并发运行不同配置时请指定不同的 `BUILD`，避免同时切换同一个入口。
+
+`make -C sim/run-sim check-config` 用临时目录检查配置切换和缓存复用，无需编译整套 RTL。`check-sg` 通过 `SG_RTL` 将本次构建的测试台路径传给帧程序，确保自定义 `BUILD` 下的测试使用同一配置。
 
 ### 别名的参数
 
@@ -445,3 +451,9 @@ sim/run-sim/
 2D 引擎通过 64 位 AXI 端口执行 `SET_REG`、`FILL`、`BLIT`、`DRAW` 和 `FLUSH`。矩阵引擎与 CP、两个 SM 共用 32 位 A 口，对齐的 GEMM/GEMV 权重与 2D 共用 64 位 B 口读通道。3D 引擎仍仅有软件模型。内置 `matmul` 由 SM 运行。
 
 `CP_RESET` 同步复位引擎和本地 RAM 的读写状态机，保留已经落盘的内容。请在复位前读取错误寄存器与故障 PC，复位后重新加载镜像。详见 [CMDS §7.3](../../docs/CMDS.md)。
+
+## 变更记录
+
+| 编号 | 内容 |
+|---|---|
+| 1 | 按编译选项隔离 RTL 模型，增加增量构建检查和 Life 访存对照。 |

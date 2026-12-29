@@ -22,7 +22,7 @@ OPS ?= columns
 SCHEDULE ?= pipeline
 NORM ?= strict
 DIV_SLOTS ?= 2
-SM_FLAGS = --schedule $(SCHEDULE) --ops $(OPS) --norm $(NORM)
+SM_FLAGS = --schedule $(SCHEDULE) --ops $(OPS) --norm $(NORM) $(if $(filter 1,$(CACHE_FFN)),--cache-ffn)
 NORM_FLAGS = $(SM_FLAGS) --div-slots $(DIV_SLOTS) $(if $(filter 1,$(EXTRA_FADD)),--extra-fadd)
 INFER_FLAGS = $(NORM_FLAGS) --display "$(DISPLAY_MODE)" --model "$(MODEL)" --backend "$(BACKEND)" $(if $(TOKENS),--tokens "$(TOKENS)") \
               $(if $(filter 1,$(STREAM)),--stream --char-delay-ms "$(CHAR_DELAY_MS)")
@@ -97,14 +97,18 @@ TinyGPT 构建与验证 · 以下命令在 sw/ai 目录执行
   make test-prompt                # 检查提示词、文件和标准输入
   make test-sdl                   # 使用 SDL2 无窗口驱动检查显示
   make bench-pipeline TOKENS=2    # 对比 batch 与 pipeline，默认 16 个新 token
+  make bench-prefill              # 固定旧流水对照行分段，至少 16 个输入 ID，默认生成 1 个 token
+  make bench-stages               # 逐项对比合并后处理、FFN 参数复用、Attention 重叠
   make bench-decode               # 单个输入 ID，对照 GEMV 分段，默认 2 个新 token
+  make bench-cuts                 # 逐个移动 QKV、up、词表的 GEMV 切分点，默认生成 2 个 token
   make bench-warp                 # 对照共享内存与寄存器归约，RTL 版本用 make bench-warp-rtl
   make compare-stories            # 比较基础与扩训模型的续写，需对应数据
   make check-continuity           # 比较角色和目标物的连贯性，需对应数据
 
 推理调度  SCHEDULE=pipeline（默认）|batch|immediate，OPS=columns，NORM=strict
+预填充    CACHE_FFN=1 可共享 FFN 通道参数以减少读取，默认关闭
 RTL 配置  DIV_SLOTS=2 或 4，EXTRA_FADD=1 开启额外浮点加法通路
-性能校验  bench-pipeline 和 bench-decode 可加 VERIFY=1，比较报告写入打印目录的 summary.json
+性能校验  流水调度基准可加 VERIFY=1，比较报告写入打印目录的 summary.json
 endef
 
 .PHONY: help help-bench setup setup-infer fetch prepare train export check-qkv check-rtl check-rtl-debug
@@ -230,9 +234,14 @@ test-display-rtl: rtl
 test-prompt: sim
 	$(PYTHON) ../../tb/tests/transformer/test_prompt.py "$(MODEL)"
 
-.PHONY: bench-pipeline bench-decode bench-attention bench-ops
-bench-pipeline bench-decode: rtl
-	$(PYTHON) bench_pipeline.py --model "$(MODEL)" --rtl $(RTL_BIN) $(if $(filter bench-decode,$@),--decode) $(if $(TOKENS),--tokens "$(TOKENS)") $(if $(filter 1,$(VERIFY)),--verify)
+.PHONY: bench-pipeline bench-decode bench-prefill bench-stages bench-cuts bench-attention bench-ops
+bench-decode: BENCH_MODE := --decode
+bench-prefill: BENCH_MODE := --prefill
+bench-stages: BENCH_MODE := --stages
+bench-cuts: BENCH_MODE := --sweep
+bench-pipeline bench-decode bench-prefill bench-stages bench-cuts: rtl
+	$(PYTHON) bench_pipeline.py --model "$(MODEL)" --rtl $(RTL_BIN) $(BENCH_MODE) \
+	    $(if $(TOKENS),--tokens "$(TOKENS)") $(if $(filter 1,$(VERIFY)),--verify)
 
 PRESET ?= debug
 bench-attention bench-ops: rtl

@@ -58,7 +58,7 @@ python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify
 
 ### 命令调度和常驻推理
 
-终端和 SDL 默认使用 `--schedule pipeline`，Makefile 对应 `SCHEDULE=pipeline`。在 v1、`columns`、每 SM 4 个 warp 槽下生效，其他配置自动沿用 `batch`。预填充合并多行归一化与量化，`dual` 和 `history` 直接写入 KV。输入超过 8 行时，第一块 FFN 的还原、GELU 和量化与第二块矩阵乘法重叠。单行 strict 把下一次归一化和打包合入嵌入或残差回写。详见[融合入口与数据依赖](sm/README.md#流水调度)。
+终端和 SDL 默认使用 `--schedule pipeline`，Makefile 对应 `SCHEDULE=pipeline`。在 v1、`columns`、每 SM 4 个 warp 槽下生效，其他配置自动沿用 `batch`。预填充合并多行归一化与量化，`dual` 和 `history` 直接写入 KV。输入超过 8 行时，第一块 FFN 的还原、GELU 和量化与第二块矩阵乘法重叠。达到 16 行时还会拆分 QKV、注意力输出和 FFN 下投影，让下投影先处理已打包的前段。`dual` 和 `history` 会将后段注意力与前段输出投影并行。单行 strict 把下一次归一化和打包合入嵌入或残差回写。详见[融合入口与数据依赖](sm/README.md#流水调度)。
 
 | 调度 | 用途 |
 |---|---|
@@ -68,9 +68,14 @@ python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify
 
 `--verify` 会在复用缓冲区前等待回读，两端请使用相同的验证选项。`device/operations.tsv` 保留每次实际调用的顺序和 warp 数。批量提交只在末行记录 `batch_cycles`，逐算子的 `cycles` 留空。`result.json` 中的 `compute_waits` 不含装载和最后一次显示刷新。RTL 的 `logical_projections` 统计模型投影数，`gemm_commands` 统计分块后的实际矩阵命令数，`schedule_counters.sm_gemm` 是两个引擎同时工作的周期数。
 
-从仓库根目录复测 [RTL 流水调度](PERF.md#118-单行-gemv-与四个-warp-协作)。两个目标固定使用 v1、history、columns、strict，关闭显示。
+默认将两段残差后处理合入一次启动，比例和偏置跨段保留。使用 `make -C sw/ai infer CACHE_FFN=1` 或在 `infer.py`、`sdl.py` 上加 `--cache-ffn`，可让同一 SM 的四个 warp 共享 FFN 上投影的通道参数。16 行样例中，这个选项将两个 SM 的合计读取量再降低 10.59%，预填充周期增加 0.77%，默认关闭。仅在上述流水条件下且输入至少 16 行时生效。
+
+从仓库根目录复测 [RTL 流水调度](PERF.md#120-合并后处理与注意力流水)。下列目标固定使用 v1、history、columns、strict，关闭显示。
 
 - `bench-pipeline` 用 MODEL 下的 `request.txt` 对比 batch 与 pipeline，默认生成 16 个 token。
+- `bench-prefill` 要求至少 16 个输入 ID，默认生成 1 个 token。两侧都使用流水调度，基线只拆分 FFN 上投影，实验组同时拆分其余三次投影。
+- `bench-stages` 在相同的行切分下依次启用合并后处理、FFN 参数共享、Attention 与输出投影重叠，最后回到关闭 FFN 缓存的默认配置。每行百分比相对前一行，预填充周期只统计首次前向，启动和流量计数覆盖整个请求。默认生成 1 个 token。
+- `bench-cuts` 使用首个输入 ID，默认生成 2 个 token。每次只移动 QKV、FFN 上投影或词表的一个切分点，向前和向后各试 64 列，比较后续解码的平均周期。结果只覆盖实测配置，保留现有默认值。
 - `bench-decode` 只取第一个输入 ID，默认生成 2 个 token，首次前向和后续解码都走单行路径。两侧使用相同的四 warp 归一化，仅改变 GEMV 与后处理是否重叠。
 
 两侧核对输入、镜像、逻辑投影、矩阵流量、ID 和 logits。分段重读的激活单列为 `extra_activation_read_B`，结果写入打印目录下的 `summary.json`。加 `VERIFY=1` 时额外逐字节核对 INT32、每层隐藏状态和 KV，并用标量参考检查两次输出。
@@ -79,6 +84,9 @@ python3 sw/ai/infer.py --backend rtl --prompt 'Once' --tokens 1 --verify
 make -C sw/ai bench-pipeline TOKENS=16
 make -C sw/ai bench-pipeline TOKENS=2 VERIFY=1
 make -C sw/ai bench-decode
+make -C sw/ai bench-prefill
+make -C sw/ai bench-stages
+make -C sw/ai bench-cuts VERIFY=1
 python3 sw/ai/bench_pipeline.py --report "$DIR"  # DIR 为上一次打印的目录
 ```
 

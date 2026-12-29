@@ -42,6 +42,8 @@ class Window:
                "--display", args.display, "--resident",
                "--backend", args.backend, "--model", args.model, "--tokens", str(args.tokens),
                "--schedule", args.schedule, "--ops", args.ops, "--norm", args.norm, "--div-slots", str(args.div_slots)]
+        if args.cache_ffn:
+            cmd.append("--cache-ffn")
         if args.extra_fadd:
             cmd.append("--extra-fadd")
         if args.verify:
@@ -196,6 +198,7 @@ def main():
     parser.add_argument("--ops", default="columns")
     parser.add_argument("--norm", default="strict")
     parser.add_argument("--div-slots", type=int, default=2)
+    parser.add_argument("--cache-ffn", action="store_true")
     parser.add_argument("--extra-fadd", action="store_true")
     parser.add_argument("--greedy", action="store_true")
     parser.add_argument("--verify", action="store_true")

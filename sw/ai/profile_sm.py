@@ -28,7 +28,8 @@ def attention_plan(mode, heads, rows, slots=4, position=0):
 
 
 def step_plan(layers, heads, rows, mode, slots, ops="single", position=0, norm="strict",
-              fused_gelu=True, pipeline=False, stream_gemv=True):
+              fused_gelu=True, pipeline=False, stream_gemv=True, stream_prefill=True,
+              joined_post=True, cached_ffn=False, overlap_attention=True):
     width = {1: 32, 4: 128}[layers]
     limit = {"single": 1, "gelu": 1, "multi": slots, "dual": slots*2, "fused": slots*2, "columns": slots*2}[ops]
     columns = ops == "columns" and width == 128 and rows == 1 and slots == 4
@@ -36,6 +37,7 @@ def step_plan(layers, heads, rows, mode, slots, ops="single", position=0, norm="
     stream = pipeline and rows == 1 and stream_gemv
     decode = pipeline and rows == 1 and norm == "strict"
     tiled = pipeline and rows >= 8
+    row_pairs = pipeline and stream_prefill and rows >= 16
     row_warps = min(rows, limit)
     channels = {"qkv": 3*width, "out": width, "up": 4*width, "down": width}
 
@@ -54,6 +56,8 @@ def step_plan(layers, heads, rows, mode, slots, ops="single", position=0, norm="
         return [("norm", min(n, limit)), ("quant", min(n, limit))]
 
     direct_kv = pipeline and rows > 1 and mode in ("dual", "history")
+    split_out = row_pairs and direct_kv and overlap_attention
+    ffn = "ffn_rows_cached" if row_pairs and cached_ffn else "ffn_rows"
     plan = [("embed_norm", 4) if decode else ("embed", row_warps if pipeline else 1)]
     for layer in range(layers):
         for name in ("qkv", "out", "up", "down"):
@@ -63,7 +67,7 @@ def step_plan(layers, heads, rows, mode, slots, ops="single", position=0, norm="
                     cut = ((rows+7)//16)*8
                     for count in (cut, rows-cut):
                         if count:
-                            plan.extend([(f"blocks.{layer}.up", 0), ("ffn_rows", min(8, count))])
+                            plan.extend([(f"blocks.{layer}.up", 0), (ffn, min(8, count))])
                     continue
             elif name == "down" and tiled:
                 pass  # ffn_rows wrote the packed down input and scale.
@@ -72,7 +76,12 @@ def step_plan(layers, heads, rows, mode, slots, ops="single", position=0, norm="
             else:
                 plan.append(("quant", row_warps))
             projection = (f"blocks.{layer}.{name}", 0)
-            plan.append(projection)
+            if name == "out" and split_out:
+                # Tail attention is asynchronous. The first quant above
+                # wrote only the prefix, ready for this projection.
+                plan.extend([("attention", 8), projection, ("quant", 8)])
+            else:
+                plan.append(projection)
             if name == "up" and columns and fused_gelu:
                 plan.append(("post_gelu", 8))
                 if stream:
@@ -80,11 +89,16 @@ def step_plan(layers, heads, rows, mode, slots, ops="single", position=0, norm="
                 continue
             if stream and name == "qkv":
                 plan.extend([("post_stream", 8), projection])
+            elif row_pairs and joined_post and (name != "qkv" or direct_kv):
+                plan.extend([("post_rows", 8), projection])
             elif decode and name in ("out", "down"):
                 plan.append(("residual_norm", 4))
             else:
                 post = "post_kv" if direct_kv and name == "qkv" else "post"
-                plan.append((post, groups(channels[name], limit)))
+                consumer = (post, groups(channels[name], limit))
+                plan.append(consumer)
+                if row_pairs:
+                    plan.extend([projection, consumer])
             if name == "qkv":
                 attention = attention_plan(mode, heads, rows, slots, position)
                 plan.extend(attention[1:] if direct_kv else attention)
@@ -141,7 +155,10 @@ def profile(directory):
     total, setup, work = map(int, re.search(r"cycles: total=(\d+) setup=(\d+) work=(\d+)", perf).groups())
     counters = sm_counters(perf)
     gemm_ports = {}
+    cp_write_bytes = None
     for line in perf.splitlines():
+        if line.startswith("A/CP "):
+            cp_write_bytes = int(line.split()[4])
         if line.startswith(("A/GEMM ", "B/GEMV ", "B/weights ")):
             port, ar, aw, rd, wr, *_ = line.split()
             gemm_ports[port] = dict(ar=int(ar), aw=int(aw), read_B=int(rd), write_B=int(wr))
@@ -166,9 +183,32 @@ def profile(directory):
     # Older traces predate channel splitting and the explicit schedule flag.
     flag = re.search(r"stream_gemv=([01])", log)
     stream_gemv = flag[1] == "1" if flag else any(o["op"] == "post_stream" for o in ops)
+    cuts = re.search(r"gemv_cuts=(\d+),(\d+),(\d+)", log)
+    cuts = list(map(int, cuts.groups())) if cuts else None
+    if (directory/"gemv_cuts.txt").exists():
+        expected_cuts = list(map(int, (directory/"gemv_cuts.txt").read_text().split()))
+        if not stream_gemv or cuts != expected_cuts:
+            raise ValueError("GEMV cuts do not match the request")
     if stream_gemv and (not pipeline or (directory/"serial_gemv").exists() or
                         preset != "v1" or op_mode != "columns" or slots != 4):
         raise ValueError("invalid streamed GEMV schedule")
+    # Pre-row-pipeline logs used only the two up tiles.
+    stream_prefill = "stream_prefill=1" in log
+    if stream_prefill and (not pipeline or (directory/"serial_prefill").exists() or
+                           preset != "v1" or op_mode != "columns" or slots != 4):
+        raise ValueError("invalid streamed prefill schedule")
+    # Pre-optimization logs have none of these fields. A new log must
+    # describe the same schedule as the request directory.
+    flags = {}
+    options = dict(joined_post=not (directory/"split_post").exists(),
+                   cached_ffn=(directory/"cache_ffn").exists(),
+                   overlap_attention=mode in ("dual", "history") and not (directory/"serial_attention").exists())
+    for name, requested in options.items():
+        match = re.search(rf"\b{name}=([01])", log)
+        enabled = stream_prefill and requested
+        if match and (match[1] == "1") != enabled:
+            raise ValueError(f"{name} does not match the request")
+        flags[name] = bool(match and enabled)
     waits = 0
     fused_gelu = not any(op["op"] == "peak_gelu" for op in ops)  # pre-fusion logs
     count = int(steps)
@@ -183,8 +223,9 @@ def profile(directory):
         # One testbench poke per new token. Logits are read with peek.
         cost = rows
         attn_ticks = 0
-        for name, warps in step_plan(layers, heads, rows, mode, slots, op_mode, position,
-                                     norm, fused_gelu, pipeline, stream_gemv):
+        plan = step_plan(layers, heads, rows, mode, slots, op_mode, position,
+                         norm, fused_gelu, pipeline, stream_gemv, stream_prefill, **flags)
+        for j, (name, warps) in enumerate(plan):
             if index >= len(ops):
                 raise ValueError("truncated operation trace")
             op = ops[index]
@@ -196,6 +237,11 @@ def profile(directory):
                 if op["batch_cycles"]:
                     if stream_gemv and rows == 1 and name in ("post_stream", "post_gelu"):
                         raise ValueError("drain before GEMV completion signal")
+                    if (stream_prefill and rows >= 16 and 0 < j < len(plan)-1 and
+                            (name in ("ffn_rows", "ffn_rows_cached", "post_rows") or
+                             name == "attention" and plan[j+1][1] == 0 or
+                             name in ("post", "post_kv") and plan[j-1] == plan[j+1])):
+                        raise ValueError("drain between async prefill consumer and GEMM")
                     if ticks <= 0:
                         raise ValueError("invalid batch duration")
                     waits += 1
@@ -274,7 +320,10 @@ def profile(directory):
                 prefill_cycles=cycles[0], decode_cycles=cycles[1:],
                 decode_mean_cycles=sum(cycles[1:])/(count-1) if count > 1 else None,
                 gemm_commands=projections, logical_projections=(4*layers+1)*count,
-                gemv_splits=splits, extra_activation_read_B=splits*width,
+                gemv_splits=splits, gemv_cuts=cuts, extra_activation_read_B=splits*width,
+                prefill_row_pairs=3*layers if stream_prefill and len(prompt) >= 16 else 0,
+                prefill_schedule=flags, cp_write_B=cp_write_bytes,
+                sm_read_B=sum(sm["read_B"] for sm in counters.values()),
                 sm_launches=launches, sm_counters=counters,
                 gemm_ports=gemm_ports, display=display,
                 attention_mode=mode, op_mode=op_mode, norm_mode=norm,

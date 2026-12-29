@@ -62,6 +62,8 @@ CP
 
 - 多行归一化与量化在一次启动中完成。双 SM 按行处理注意力时，QKV 后处理直接写入 KV 缓存。
 - FFN 从 8 行起合并上投影还原、GELU 和下投影输入量化。超过 8 行时沿硬件块边界切成两段，SM 处理前段的同时，矩阵引擎计算后段。两段使用独立的输入和输出区域，CP 在更新参数前等待异步 SM 完成。
+- 输入达到 16 行时，QKV、注意力输出、FFN 下投影也按行分两段。下投影可先读取打包完成的前段，同时由 SM 继续打包后段。两段残差后处理共用一次启动，FFN 可在每个 SM 内共享通道比例和偏置。
+- `dual` 和 `history` 将后半段 Attention 与前半段输出投影并行。两个 SM 分别检查矩阵写回信号，读后段数据前只做本地同步。
 - 单行的 QKV、FFN 上投影和词表投影按输出通道分段。SM 先处理前段，等矩阵引擎发出完成信号后再读取后段。两段共用一次 SM 启动。
 - 单行 `strict` 模式把下一次归一化和打包合入嵌入或残差回写。四个 warp 分担参数预取和分块打包，由 warp 0 保持原来的浮点累加顺序。
 
@@ -113,4 +115,4 @@ CP
 
 已导出模型时，运行 `make -C sw/ai check-sm-rtl CASE=prompt0`，或在 `infer.py` 中加 `--verify`，逐项检查 INT32 结果、隐藏状态、KV、logits 和生成 ID。出现差异时，固定相同输入前缀，从第一处不一致的层和算子排查。
 
-用 `make -C sw/ai bench-pipeline` 对照批量和流水调度，或用 `make -C sw/ai bench-decode` 单独检查单行 GEMV 分段。比较时保持模型、输入、数值模式、显示和诊断选项一致。RTL 周期、主机耗时与板上实测分别记录。详细数据见 [TinyGPT 实验记录](../sw/ai/PERF.md)。
+用 `make -C sw/ai bench-pipeline` 对照批量和流水调度，或用 `make -C sw/ai bench-decode` 单独检查单行 GEMV 分段。`make -C sw/ai bench-prefill` 单独测量多行分段，`make -C sw/ai bench-stages` 逐项对照后处理合并、FFN 参数共享和注意力调度，`make -C sw/ai bench-cuts` 对照相邻的单行切分点。比较时保持模型、输入、数值模式、显示和诊断选项一致。RTL 周期、主机耗时与板上实测分别记录。详细数据见 [TinyGPT 实验记录](../sw/ai/PERF.md)。

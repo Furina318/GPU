@@ -1,0 +1,35 @@
+# 对照内核沿用逐格八邻居读取，与优化版共用初始化、规则和配色。
+import "../sg/life.sg";
+
+fn direct_neighbors(grid: i32[], x: i32, y: i32, w: i32, h: i32) -> i32 {
+    var left = x - 1;
+    var right = x + 1;
+    if left < 0 { left = w - 1; }
+    if right == w { right = 0; }
+    var row = y * w;
+    var up = row - w;
+    var down = row + w;
+    if y == 0 { up = (h - 1) * w; }
+    if y == h - 1 { down = 0; }
+    var n = grid[row + left] + grid[row + right];
+    n += grid[up + left] + grid[up + x] + grid[up + right];
+    n += grid[down + left] + grid[down + x] + grid[down + right];
+    return n;
+}
+
+kernel life(width: i32, height: i32, stride: i32, frame: i32,
+            prev: i32[], next: i32[]) {
+    for p in parallel2d(width, height, stride) {
+        var i = p.y * width + p.x;
+        var old = 0;
+        var now = 0;
+        if frame == 0 {
+            now = seed(i);
+        } else {
+            old = prev[i];
+            now = evolve(old, direct_neighbors(prev, p.x, p.y, width, height));
+        }
+        next[i] = now;
+        framebuffer[i] = paint(old, now);
+    }
+}

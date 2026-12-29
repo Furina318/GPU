@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """从一个 SG 文件启动逐帧程序，复用两个后端的命令环与显示驱动。"""
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -75,12 +76,17 @@ def run(args):
 
     directory = ROOT / ('sim/run-sim' if rtl else 'sim/simulator')
     target = 'build/run_sim' if rtl else 'build/sg_frame'
-    subprocess.run(['make', '-s', '-C', directory, target], check=True)
+    # check-sg 已按指定的 BUILD 和硬件选项构建 RTL，复用同一个测试台。
+    if rtl and os.environ.get('SG_RTL'):
+        runner = Path(os.environ['SG_RTL']).resolve()
+    else:
+        subprocess.run(['make', '-s', '-C', directory, target], check=True)
+        runner = directory / target
     with tempfile.TemporaryDirectory(prefix='sg-') as tmp:
         # RTL 按镜像名选择参数与校验预设，用户的文件名不参与匹配。
         image = Path(tmp) / ('life.bin' if args.ref else 'sg_frame.bin')
         image.write_bytes(asm.image())
-        cmd = [directory / target, '--image', image, '--warps', str(warps)]
+        cmd = [runner, '--image', image, '--warps', str(warps)]
         if rtl:
             cmd += ['--fb', f'{w}x{h}', '--no-perf']
             if not args.ref:

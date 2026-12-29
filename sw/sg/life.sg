@@ -20,21 +20,32 @@ fn seed(i: i32) -> i32 {
     return (v >>> 30) & (v >>> 31);
 }
 
-# 左右、上下边界相接。三个偏移是行首地址对应的元素下标。
-fn neighbors(grid: i32[], x: i32, y: i32, w: i32, h: i32) -> i32 {
-    var left = x - 1;
-    var right = x + 1;
-    if left < 0 { left = w - 1; }
-    if right == w { right = 0; }
+# 每个 lane 计算一列，左右邻居通过 shuffle 共享这列的三个格子之和。
+fn neighbors(grid: i32[], x: i32, y: i32, w: i32, h: i32, old: i32) -> i32 {
     var row = y * w;
     var up = row - w;
     var down = row + w;
     if y == 0 { up = (h - 1) * w; }
     if y == h - 1 { down = 0; }
-    var n = grid[row + left] + grid[row + right];
-    n += grid[up + left] + grid[up + x] + grid[up + right];
-    n += grid[down + left] + grid[down + x] + grid[down + right];
-    return n;
+
+    var n = grid[up + x] + grid[down + x];
+    var column = n + old;
+    var side = shuffle(column, lane_id() - 1);
+    if lane_id() == 0 {
+        var prev_x = x - 1;
+        if x == 0 { prev_x = w - 1; }
+        side = grid[up + prev_x] + grid[row + prev_x] + grid[down + prev_x];
+    }
+    n += side;
+
+    # 行尾可能只有部分 lane 活跃。跨 warp 时读下一列，跨行尾时绕回首列。
+    side = shuffle_down(column, 1);
+    if lane_id() == WARP_SIZE - 1 or x == w - 1 {
+        var next_x = x + 1;
+        if next_x == w { next_x = 0; }
+        side = grid[up + next_x] + grid[row + next_x] + grid[down + next_x];
+    }
+    return n + side;
 }
 
 kernel life(width: i32, height: i32, stride: i32, frame: i32,
@@ -47,7 +58,7 @@ kernel life(width: i32, height: i32, stride: i32, frame: i32,
             now = seed(i);
         } else {
             old = prev[i];
-            now = evolve(old, neighbors(prev, p.x, p.y, width, height));
+            now = evolve(old, neighbors(prev, p.x, p.y, width, height, old));
         }
         next[i] = now;
         framebuffer[i] = paint(old, now);

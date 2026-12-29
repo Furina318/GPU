@@ -336,6 +336,15 @@ class FrameTests(unittest.TestCase):
             out = self.launch(root, *args, '--frames', '2', rc=3)
             self.assertIn('life 第 1 帧像素 (', out)
 
+    def test_life_shuffle_edges(self):
+        # 单列时左右邻居重合。尾组仅一个 lane 时，两边都要补读。
+        lanes = HW['WARP_SIZE']
+        for w, h in ((1, 1), (1, 7), (lanes-1, 3), (lanes, 1), (lanes+1, 5), (3*lanes, 7)):
+            with self.subTest(w=w, h=h):
+                out = self.launch(SW.parent, 'run', 'life', '--fb', f'{w}x{h}',
+                                  '--warps', '2', '--frames', '4', '--ref', 'life')
+                self.assertIn('校验', out)
+
     def test_custom_frames(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

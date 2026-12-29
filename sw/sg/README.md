@@ -50,6 +50,8 @@ kernel bands(width: i32, height: i32, stride: i32, frame: i32) {
 - [驱动](../kernels/sg_frame.h)把画面、状态 A、状态 B 顺序放在 `FB_BASE` 起的三个等大区域，总计每像素 12 B，最多 15 MiB。第 0 帧读 A 写 B，第 1 帧读 B 写 A。每次等所有 SM 退出再交换地址，状态始终留在显存。画面不参与交换。
 - `parallel2d` 自动分配坐标并处理行尾。读取邻居时仍须处理边界。上代状态在整帧内只读，不需要在循环中插入屏障。若某个算法必须跨 SM 交换结果，将下一阶段放到下一次启动，`sm_barrier()` 只覆盖一个 SM。
 
+[Life](life.sg) 的每个线程先把正上方、当前位置和正下方的状态相加，再用 `shuffle` 和 `shuffle_down` 取得左右两列的和。计算八邻居总数时，中间列只计上下两格。每组首尾线程从显存补读相邻列，末组未满时由行尾线程负责右侧回绕。宽度为 1 时两个方向都要计数。运行 `make -C sim/run-sim bench-sg-life` 可与[直接读取版本](../tests/life_direct.sg)对照。
+
 ### 运行选项
 
 | 选项 | 效果 |
@@ -178,3 +180,9 @@ make -C sim/run-sim run-sg KERNEL=anim ARGS="--frames 3 --fb 32x32"
 ```
 
 先对照 `sim/simulator/build/sg/abs.S` 里的源代码行，再用 `--disasm` 查看展开后的机器指令。手写内核的镜像仍放在 `sim/simulator/build/` 下。
+
+## 变更记录
+
+| 编号 | 内容 |
+|---|---|
+| 1 | Life 改用 warp 内交换列和，覆盖行尾、单列和单行画布。 |

@@ -11,7 +11,7 @@
 class SDLViewer {
 public:
     ~SDLViewer() { shutdown(); }
-    bool init(int w, int h);
+    bool init(int w, int h, int scale = 1);
     void update(const std::vector<uint32_t>& pixels);   // 0xAARRGGBB
     void render();
     bool poll();                                        // false = 用户关窗或按 ESC

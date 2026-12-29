@@ -16,7 +16,7 @@
 //     ... 下发 PARAMS/LAUNCH/WAIT ...
 //     if (verify::verify(name, ctx)) ... // 3. 校验结果(没有参考模型就返回 0)
 //
-// 约定: header-only, C++17, 只依赖 <cstdint>/<cstring>/<cstdarg>/<string>/<map>/<cmath>。
+// 约定: header-only, C++17, 只依赖标准库与硬件配置。
 #pragma once
 
 #include "generated/gpu_config.h"
@@ -28,6 +28,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace gpu::verify {
 
@@ -75,6 +76,7 @@ struct Ctx {
     bool w_given = false, h_given = false;
 
     std::map<uint32_t, uint32_t> params;   // 常量区: 字节偏移 → 值
+    std::vector<uint8_t> reference;        // 当前请求的逐帧 CPU 参考状态
 
     // 参数查询(带默认值): 与内核自己的 gp(off, def) 语义一致
     uint32_t p(uint32_t off, uint32_t def) const {
@@ -141,6 +143,10 @@ inline int verify(const char* name, Ctx& ctx) {
     const Case* c = find(name);
     if (!c || !c->verify) return 0;      // 没有参考模型: 视为通过
     return c->verify(ctx);
+}
+inline bool has_verifier(const char* name) {
+    const Case* c = find(name);
+    return c && c->verify;
 }
 inline bool has_case(const char* name) { return find(name) != nullptr; }
 

@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""从一个 SG 文件启动逐帧程序，复用两个后端的命令环与显示驱动。"""
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from sw import compiler
+
+ROOT = Path(__file__).resolve().parent
+EXAMPLES = ROOT / 'sw/sg'
+TEMPLATES = ('life', 'ripple')
+HW = compiler.HW
+
+
+def new(args):
+    target = args.path or Path(args.template + '.sg')
+    if target.suffix != '.sg':
+        raise ValueError('请指定 .sg 文件名')
+    source = (EXAMPLES / (args.template + '.sg')).read_text(encoding='utf-8')
+    with target.open('x', encoding='utf-8') as out:
+        out.write(source)
+    print(f'已创建 {target}，运行 ./sg run "{target}"')
+    return 0
+
+
+def run(args):
+    path = args.source
+    if str(path) in TEMPLATES:
+        path = EXAMPLES / (str(path) + '.sg')
+    source = path.read_text(encoding='utf-8')
+    try:
+        _, info, asm = compiler.compile_kernel(source, path=path)
+    except compiler.SgError as err:
+        print(err.format(str(path)), file=sys.stderr)
+        lines = Path(err.path or path).read_text(encoding='utf-8').splitlines()
+        if 0 < err.line <= len(lines):
+            print('    ' + lines[err.line - 1].strip(), file=sys.stderr)
+        return 1
+
+    # 按编译器解析的类型校验，避免把指针、结构体或旧式参数当成画布尺寸。
+    base = ('int',) * 4
+    if info['signature'] not in (base, base + ('int[]',) * 2, base + ('float[]',) * 2):
+        raise ValueError('帧内核需要 (width: i32, height: i32, stride: i32, frame: i32)，'
+                         '可追加两个同类型的 i32[] 或 f32[]。普通内核请用 make run-sg')
+    if args.dump and args.dump.resolve() in [path.resolve(), *info['dependencies']]:
+        raise ValueError('--dump 不能覆盖源文件或其依赖')
+    if args.stats:
+        print(f"[sg] {info['kernel']} 共 {info['instrs']} 条指令，"
+              f"寄存器 {info['regs']}/{HW['NUM_GPR']-1}，共享 {info['shared']} B", flush=True)
+
+    rtl = args.backend == 'rtl'
+    w, h = (24, 16) if rtl else (96, 64)
+    if args.fb is not None:
+        try:
+            w, h = map(int, args.fb.lower().split('x'))
+        except ValueError:
+            raise ValueError('--fb 需要 WxH，例如 96x64') from None
+    if w <= 0 or h <= 0 or w * h * 12 > (15 << 20):
+        raise ValueError('--fb 需要正数 WxH，画布与两块状态缓冲合计最多 15 MiB')
+    limit = HW['WARPS_PER_SM']
+    if not (asm.flags() & compiler.assembly.FLAG_BARRIER):
+        limit *= HW['NUM_SM']
+    warps = args.warps if args.warps is not None else limit
+    if not 1 <= warps <= limit:
+        raise ValueError(f'当前内核要求 --warps 选择 1..{limit}，barrier() 只能在一个 SM 上使用')
+    view = args.view or not (args.headless or args.dump or args.ppm_dir or args.ascii or args.frames is not None)
+    frames = args.frames if args.frames is not None else (0 if view else 1)
+    fps = args.fps if args.fps is not None else (12 if view else 0)
+    if not 0 <= frames <= 0x7fffffff or (frames == 0 and not view):
+        raise ValueError('--frames 需要正整数，窗口模式可用 0 表示持续播放')
+    if not 0 <= fps <= 0x7fffffff or not 1 <= args.scale <= 0x7fffffff // max(w, h):
+        raise ValueError('--fps 需要非负整数，--scale 需要正整数且放大后尺寸不能溢出')
+
+    directory = ROOT / ('sim/run-sim' if rtl else 'sim/simulator')
+    target = 'build/run_sim' if rtl else 'build/sg_frame'
+    subprocess.run(['make', '-s', '-C', directory, target], check=True)
+    with tempfile.TemporaryDirectory(prefix='sg-') as tmp:
+        # RTL 按镜像名选择参数与校验预设，用户的文件名不参与匹配。
+        image = Path(tmp) / ('life.bin' if args.ref else 'sg_frame.bin')
+        image.write_bytes(asm.image())
+        cmd = [directory / target, '--image', image, '--warps', str(warps)]
+        if rtl:
+            cmd += ['--fb', f'{w}x{h}', '--no-perf']
+            if not args.ref:
+                cmd.append('--no-check')
+        else:
+            cmd += ['--w', str(w), '--h', str(h)]
+            if args.ref:
+                cmd += ['--ref', args.ref]
+            if args.stats:
+                cmd.append('--stats')
+        if view:
+            print('空格暂停或继续，方向键 → 单步，Esc 退出', flush=True)
+            cmd += ['--view', '--scale', str(args.scale)]
+        cmd += ['--frames', str(frames), '--fps', str(fps)]
+        if args.ascii:
+            cmd.append('--ascii')
+        if args.dump:
+            cmd += ['--fb-out', args.dump]
+        if args.ppm_dir:
+            cmd += ['--ppm-dir', args.ppm_dir]
+        return subprocess.run(cmd).returncode
+
+
+def main():
+    parser = argparse.ArgumentParser(description='SimpleGPU 帧程序 · ./sg run life')
+    commands = parser.add_subparsers(required=True)
+    create = commands.add_parser('new', help='从示例创建一个可独立编辑的 .sg 文件')
+    create.add_argument('template', choices=TEMPLATES)
+    create.add_argument('path', nargs='?', type=Path, help='默认创建同名 .sg，不覆盖已有文件')
+    create.set_defaults(action=new)
+    launch = commands.add_parser('run', help='编译并运行帧内核')
+    launch.add_argument('source', type=Path, help='life、ripple 或自己的 .sg 文件路径')
+    launch.add_argument('--backend', choices=['sim', 'rtl'], default='sim', help='功能模拟器（默认）或 Verilator')
+    launch.add_argument('--fb', metavar='WxH', help='画布尺寸，默认 sim 96x64、rtl 24x16')
+    launch.add_argument('--warps', type=int, help='默认启动当前内核可用的全部 warp')
+    launch.add_argument('--frames', type=int, help='运行帧数。指定后默认不打开窗口')
+    launch.add_argument('--fps', type=int, help='窗口默认 12 帧/秒，0 不限速')
+    launch.add_argument('--scale', type=int, default=8, help='窗口放大倍数，默认 8')
+    display = launch.add_mutually_exclusive_group()
+    display.add_argument('--view', action='store_true', help='打开 SDL2 窗口，默认持续播放')
+    display.add_argument('--headless', action='store_true', help='不用窗口，默认运行一帧')
+    launch.add_argument('--ascii', action='store_true', help='终端彩色预览')
+    launch.add_argument('--dump', type=Path, metavar='FILE', help='导出最后一帧 PPM')
+    launch.add_argument('--ppm-dir', type=Path, help='逐帧导出 PPM')
+    launch.add_argument('--ref', choices=['life'], help='逐像素验证原版生命游戏')
+    launch.add_argument('--stats', action='store_true', help='输出编译资源和运行统计')
+    launch.set_defaults(action=run)
+    args = parser.parse_args()
+    try:
+        return args.action(args)
+    except (ValueError, OSError, subprocess.CalledProcessError) as err:
+        print(f'sg: {err}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

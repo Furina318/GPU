@@ -109,6 +109,8 @@ make -C sim/run-sim bench-sg-matmul ARGS="--m 7 --n 13 --k 11 --row-major"
 
 ## SG 图形内核
 
+在仓库根目录执行 `./sg run life --backend rtl --fb 13x9 --frames 6 --ref life`，每一帧用 CPU 独立复算并检查像素。换成[自己的帧程序](../../sw/sg/README.md#用一个文件做动画)时去掉 `--ref life`。该入口默认关闭 RTL 性能日志，需要日志时用 `make -C sim/run-sim run-sg KERNEL=life ARGS="--fb 13x9 --frames 6"`。
+
 在仓库根目录执行下面的命令。[落日示例](../../sw/sg/sunset.sg)默认使用两个 SM 的全部 8 个 warp，测试台会逐像素校验。`sunset` 是静态图，`--view` 默认渲染一次并保留窗口，按 Esc 或关闭窗口即可结束。
 
 ```bash
@@ -119,7 +121,7 @@ make -C sim/run-sim run-sg KERNEL=weave ARGS="--fb 64x40 --view"
 make -C sim/run-sim check-sg
 ```
 
-`run-sg` 编译 [SG 源码](../../sw/sg/README.md)，然后加载 `sim/simulator/build/sg/` 下的镜像。`sunset` 和 [weave](../../sw/sg/weave.sg) 只提供 SG 版本。第二条命令无需窗口，输出到 `sim/run-sim/build/sunset.ppm`。`check-sg` 在 RTL 上校验七个内核、矩阵库、结构体和向量读回。语法和图形库见[语言手册](../../sw/grammer.md)。
+`run-sg` 编译 [SG 源码](../../sw/sg/README.md)，然后加载 `sim/simulator/build/sg/` 下的镜像。`sunset` 和 [weave](../../sw/sg/weave.sg) 只提供 SG 版本。第二条命令无需窗口，输出到 `sim/run-sim/build/sunset.ppm`。`check-sg` 在 RTL 上校验逐帧生命游戏、内置内核、矩阵库、结构体和向量读回。语法和图形库见[语言手册](../../sw/grammer.md)。
 
 画布越大，逐周期仿真耗时越长。`--fb 800x500` 自动把普通内核的等待预算调到 51,200,000 周期，主机和命令处理器使用相同设置。手动给出 `--max-cycles` 时以手动值为准。第三条命令让内核实际运行三帧，输出的主机耗时包括逐帧提交、等待和校验，窗口保持静态图的时间不计入帧率。
 

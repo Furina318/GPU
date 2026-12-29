@@ -1026,7 +1026,10 @@ def compile_kernel(src, global_base=None, comments=True, path='<input>'):
     gen = Generator(program, global_base, comments)
     text = gen.generate()
     asm = checked_assembly(text)
+    signature = tuple(d.vtype + ('[]' if d.is_array else '') for d in program.kernel.decls
+                      if isinstance(d, sg.ParamDecl))
     info = dict(kernel=program.kernel.name, dependencies=program.dependencies,
+                signature=signature if not program.kernel.legacy else None,
                 instrs=len(asm.instrs), hist=Counter(i.mnemonic for i in asm.instrs),
                 regs=gen.peak, preds=int(gen.pred_used), shared=gen.shared, params=gen.params,
                 global_used=gen.global_base - global_base, labels=len(gen.labels))

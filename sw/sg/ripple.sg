@@ -1,0 +1,15 @@
+# 无需上一帧的动画。换掉 pixel 就能画自己的图案。
+fn pixel(x: i32, y: i32, frame: i32) -> i32 {
+    var radius = i32(length(vec2(f32(x), f32(y))));
+    var phase = (radius - frame) & 31;
+    if phase > 15 { phase = 31 - phase; }
+    return 0xff142044 + phase * 0x00020c0b;
+}
+
+kernel ripple(width: i32, height: i32, stride: i32, frame: i32) {
+    var cx = width / 2;
+    var cy = height / 2;
+    for p in parallel2d(width, height, stride) {
+        framebuffer[p.y * width + p.x] = pixel(p.x - cx, p.y - cy, frame);
+    }
+}

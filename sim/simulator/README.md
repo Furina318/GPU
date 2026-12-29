@@ -45,6 +45,8 @@ make bench-sg-matmul ARGS="--m 67 --n 95 --k 129 --row-major"
 
 ## SG 图形内核
 
+在本目录运行 `../../sg run life` 打开动画，或用 `../../sg run life --frames 8 --ref life --dump last.ppm` 无窗口逐帧校验并保存末帧。该入口复用 [demo 驱动](../../sw/demo/sg_frame.cpp) 连续提交。普通 `simulator` 仍只执行一帧。新建程序见[帧参数与状态](../../sw/sg/README.md#帧参数与状态)。
+
 在 `sim/simulator/` 下运行 `make run-sg KERNEL=sunset ARGS="--fb 800x500 --view"`。落日默认使用全部 8 个 warp，主机会按画布面积调整周期预算。不打开窗口时，把 `--view` 换成 `--fb-out build/sg/sunset.ppm`。两种方式都会校验全部像素。
 
 用 `make run-sg KERNEL=weave ARGS="--fb 96x64 --view"` 可查看二维并行循环、结构体和矩阵变换生成的编织纹理。`make sg` 编译 [SG 示例](../../sw/sg/README.md)，在 `build/sg/` 生成汇编、镜像和导入依赖。`make check-sg` 校验编译器、内核、矩阵库及向量读回。详见[语言手册](../../sw/grammer.md)。

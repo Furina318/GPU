@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <vector>
 
-bool SDLViewer::init(int w, int h) {
+bool SDLViewer::init(int w, int h, int scale) {
     width_  = w;
     height_ = h;
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
@@ -17,9 +17,10 @@ bool SDLViewer::init(int w, int h) {
     }
     SDL_Window* window = SDL_CreateWindow("SimpleGPU",
                                           SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                          w, h, SDL_WINDOW_SHOWN);
+                                          w * scale, h * scale, SDL_WINDOW_SHOWN);
     if (!window) { err_ = SDL_GetError(); SDL_Quit(); return false; }
     SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+    if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     if (!renderer) { err_ = SDL_GetError(); SDL_DestroyWindow(window); SDL_Quit(); return false; }
     SDL_Texture* texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
                                              SDL_TEXTUREACCESS_STREAMING, w, h);
@@ -58,6 +59,9 @@ bool SDLViewer::poll() {
 }
 
 bool SDLViewer::run_until_close(int ms_per_frame) {
+    // 无窗口驱动能用软件渲染，但收不到用户关窗事件。
+    const char* driver = SDL_GetCurrentVideoDriver();
+    if (driver && SDL_strcmp(driver, "dummy") == 0) return true;
     while (poll()) {
         render();
         SDL_Delay(Uint32(ms_per_frame));

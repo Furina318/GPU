@@ -2,17 +2,21 @@
 
 `sim/simulator`(C++ 参考模型)与 `sim/run-sim`(Verilator RTL)是同一颗 GPU 的两个实现。
 它们**必须能用同一行命令、同一份测试描述、同一套退出码**跑起来,否则"在模型上过了、
-在 RTL 上没过"就只是两份互不相干的测试。这个目录就是那层共用契约(header-only,零依赖):
+在 RTL 上没过"就只是两份互不相干的测试。共用接口放在本目录，只有窗口控制需要 SDL2。
 
 | 文件 | 职责 |
 |---|---|
 | `cli.h` | **唯一的选项表**:规范名、短名、是否带值、适用后端、帮助文本、分组、旧名(`alias_of`) |
+| `frame_output.h` | 逐帧和末帧 PPM 导出，按 RGB 写入 |
+| `frame_controls.h` | 可选 SDL2 窗口的退出、暂停和单步控制 |
 | `image_path.h` | 镜像名 → 路径:按"当前目录 → `sim/simulator/build/` → 可执行文件旁 `../simulator/build/`"查找,先 `<名>.bin` 再裸名 |
 | `manifest.h` | `.kmeta` 清单解析，支持纯 2D 与 2D、shader 混合帧 |
 | `runner.h` | 清单执行器 + JSON 报告:`fe::Backend` 抽象、`fe::run_manifest`、`fe::write_json` |
 | `README.md` | 本文件:命令行/清单/退出码的权威说明 |
 
 两个 `main` 只负责"把后端能力接到 `fe::Backend` 上",不再自己解析参数、不再自己定义退出码。
+
+[SG 帧程序](../sg/README.md#用一个文件做动画)另有 `./sg run` 启动命令。这里的 `--dump` 是按地址读内存，`./sg run --dump FILE` 会转成驱动的 `--fb-out FILE`，用于保存末帧。
 
 ## 1. 统一命令行
 

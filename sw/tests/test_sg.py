@@ -307,6 +307,85 @@ kernel k(records: Record[]) {
             self.assertTrue(assembly.assemble(line).errors, line)
 
 
+@unittest.skipUnless('SG_BUILD' in os.environ, '通过 make check-sg 运行')
+class FrameTests(unittest.TestCase):
+    def launch(self, root, *args, rc=0):
+        command = [sys.executable, SW.parent / 'sg', *args]
+        if RTL and args[0] == 'run':
+            command += ['--backend', 'rtl']
+        result = subprocess.run(command, cwd=root, text=True, capture_output=True, timeout=120)
+        self.assertEqual(result.returncode, rc, (result.stdout + result.stderr)[-1200:])
+        return result.stdout + result.stderr
+
+    def test_life_template(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.launch(root, 'new', 'life', 'my life.sg')
+            source = root / 'my life.sg'
+            original = source.read_text()
+            self.launch(root, 'new', 'ripple', 'my life.sg', rc=1)
+            self.assertEqual(source.read_text(), original)
+            args = ['run', source.name, '--headless', '--fb', '13x9', '--warps', '5', '--ref', 'life']
+            out = self.launch(root, *args, '--frames', '5', '--ppm-dir', 'a/b', '--dump', 'last.ppm')
+            self.assertIn('校验', out)
+            frames = sorted((root / 'a/b').glob('*.ppm'))
+            self.assertEqual(len(frames), 5)
+            self.assertEqual(frames[-1].read_bytes(), (root / 'last.ppm').read_bytes())
+            self.assertNotEqual(frames[0].read_bytes(), frames[1].read_bytes())
+            source.write_text(original.replace('count == 3', 'count == 8'))
+            out = self.launch(root, *args, '--frames', '2', rc=3)
+            self.assertIn('life 第 1 帧像素 (', out)
+
+    def test_custom_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 用浮点状态逐帧累加。输入来自相邻列，检查行尾折回和换页。
+            (root / 'offset.sg').write_text('fn left(x: i32, w: i32) -> i32 { return (x+w-1)%w; }')
+            (root / 'clear.sg').write_text("""import "offset.sg";
+kernel custom(w: i32, h: i32, stride: i32, t: i32, a: f32[], b: f32[]) {
+    for p in parallel2d(w, h, stride) {
+        var i = p.y * w + p.x;
+        var v = f32(i);
+        if t > 0 { v = a[p.y * w + left(p.x, w)] + 1.0; }
+        b[i] = v;
+        framebuffer[i] = 0xff000000 | i32(v);
+    }
+}""")
+            self.launch(root, 'run', 'clear.sg', '--fb', '9x3', '--warps', '1',
+                        '--frames', '4', '--ppm-dir', 'frames')
+            for t in range(4):
+                data = (root / f'frames/frame_{t:04d}.ppm').read_bytes()
+                expected = b''.join(bytes((0, 0, y * 9 + (x-t) % 9 + t))
+                                    for y in range(3) for x in range(9))
+                self.assertEqual(data, b'P6\n9 3\n255\n' + expected)
+
+    def test_frame_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.launch(root, 'new', 'ripple')
+            self.assertIn('帧内核需要', self.launch(root, 'run', SW / 'sg/abs.sg', '--headless', rc=1))
+            self.assertIn('15 MiB', self.launch(root, 'run', 'life', '--fb', '2048x2048', rc=1))
+            self.assertIn('--frames', self.launch(root, 'run', 'life', '--frames', '0', rc=1))
+            self.assertIn('覆盖', self.launch(root, 'run', 'ripple.sg', '--dump', 'ripple.sg', rc=1))
+            self.launch(root, 'run', 'ripple', '--fb', '1x1', '--dump', root, rc=1)
+
+    def test_ripple_and_barrier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.launch(root, 'run', 'ripple', '--fb', '3x2', '--dump', 'test.ppm')
+            ring, center = bytes.fromhex('162c4f'), bytes.fromhex('142044')
+            self.assertEqual((root / 'test.ppm').read_bytes(), b'P6\n3 2\n255\n' + ring*4 + center + ring)
+            src = root / 'once.sg'
+            src.write_text("""kernel once(w:i32, h:i32, stride:i32, t:i32) {
+    barrier();
+    for i in parallel(w*h, stride) { framebuffer[i] = stride; }
+}""")
+            self.launch(root, 'run', src, '--fb', '1x1', '--dump', 'first.ppm')
+            self.assertEqual((root / 'first.ppm').read_bytes()[-1], HW['WARPS_PER_SM'] * HW['WARP_SIZE'])
+            out = self.launch(root, 'run', src, '--warps', str(HW['WARPS_PER_SM'] + 1), '--headless', rc=1)
+            self.assertIn('barrier()', out)
+
+
 class RunsKernel:
     def execute(self, path, args):
         exe = RTL or BUILD / 'simulator'

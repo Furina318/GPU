@@ -15,11 +15,14 @@
 #pragma once
 
 #include "cp.hpp"
+#include "frontend/cli.h"
+#include "frontend/frame_output.h"
 #include "driver/cmd_builder.h"
 #include "log.hpp"
 #include "machine.hpp"
 #if defined(SIMU_HAVE_SDL)
 #include "sdl_show.hpp"
+#include "frontend/frame_controls.h"
 #endif
 
 #include <sys/stat.h>
@@ -85,7 +88,7 @@ struct Options {
     int      ascii_cols = 64, ascii_rows = 32;
     bool     view = false, ascii = false, stats = false, quiet = false, verify = true;
     bool     image_given = false;      // 用户显式给了 --image(此时 spec.image_override 不生效)
-    std::string ppm_dir, log_file;
+    std::string ppm_dir, fb_out, log_file;
     simu::LogLevel log_level = simu::LogLevel::DEBUG;
     bool     help = false;
 };
@@ -97,6 +100,7 @@ inline void usage(const char* a0, const Spec& spec) {
         "  --view              SDL2 窗口(需要 SDL2)\n"
         "  --ascii             终端真彩色输出(不需要图形环境)\n"
         "  --ppm-dir DIR       每帧写 DIR/frame_0000.ppm...\n"
+        "  --fb-out FILE       导出最后一帧 PPM\n"
         "  --scale N           SDL 窗口放大倍数(默认 %d)\n"
         "  --ascii-cols/-rows  终端字符网格(默认 64x32)\n"
         "\n画布与内容:\n"
@@ -121,6 +125,7 @@ inline bool parse_args(int argc, char** argv, const Spec& spec, Options& o) {
         if (i + 1 >= argc) { std::fprintf(stderr, "%s 缺少参数\n", what); return false; }
         return true;
     };
+    bool frames_given = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-h" || a == "--help") { o.help = true; return true; }
@@ -128,18 +133,19 @@ inline bool parse_args(int argc, char** argv, const Spec& spec, Options& o) {
         else if (a == "--w"         ) { if (!need(i, "--w"         )) return false; o.w          = std::atoi(argv[++i]); }
         else if (a == "--h"         ) { if (!need(i, "--h"         )) return false; o.h          = std::atoi(argv[++i]); }
         else if (a == "--warps"     ) { if (!need(i, "--warps"     )) return false; o.warps      = std::atoi(argv[++i]); }
-        else if (a == "--frames"    ) { if (!need(i, "--frames"    )) return false; o.frames     = std::atoi(argv[++i]); }
+        else if (a == "--frames"    ) { if (!need(i, "--frames"    )) return false; o.frames     = std::atoi(argv[++i]); frames_given = true; }
         else if (a == "--fps"       ) { if (!need(i, "--fps"       )) return false; o.fps        = std::atoi(argv[++i]); }
         else if (a == "--scale"     ) { if (!need(i, "--scale"     )) return false; o.scale      = std::atoi(argv[++i]); }
         else if (a == "--ascii-cols") { if (!need(i, "--ascii-cols")) return false; o.ascii_cols = std::atoi(argv[++i]); }
         else if (a == "--ascii-rows") { if (!need(i, "--ascii-rows")) return false; o.ascii_rows = std::atoi(argv[++i]); }
+        else if (a == "--fb-out"    ) { if (!need(i, "--fb-out"    )) return false; o.fb_out     = argv[++i]; }
         else if (a == "--ppm-dir"   ) { if (!need(i, "--ppm-dir   ")) return false; o.ppm_dir    = argv[++i]; }
         else if (a == "--log"       ) { if (!need(i, "--log"       )) return false; o.log_file   = argv[++i]; }
         else if (a == "--log-level" ) {
             if (!need(i, "--log-level")) return false;
             if (!simu::parse_log_level(argv[++i], o.log_level)) { std::fprintf(stderr, "未知日志级别\n"); return false; }
         }
-        else if (a == "--view"     ) { o.view   = true; if (o.frames == 120) o.frames = 0; }   // 给窗口就默认一直跑
+        else if (a == "--view"     )   o.view   = true;
         else if (a == "--ascii"    )   o.ascii  = true;
         else if (a == "--stats"    )   o.stats  = true;
         else if (a == "--quiet"    )   o.quiet  = true;
@@ -153,31 +159,11 @@ inline bool parse_args(int argc, char** argv, const Spec& spec, Options& o) {
         }
         else { std::fprintf(stderr, "未知选项 %s(用 --help)\n", a.c_str()); return false; }
     }
+    if (o.view && !frames_given) o.frames = 0;
     return true;
 }
 
-// 逐段 mkdir(与 run-sim 的 ensure_dir 同语义): --ppm-dir 指向不存在的目录时也能用
-inline void ensure_dir(const std::string& path) {
-    std::string cur;
-    for (size_t i = 0; i <= path.size(); ++i) {
-        if (i == path.size() || path[i] == '/') {
-            if (!cur.empty()) ::mkdir(cur.c_str(), 0777);
-        }
-        if (i < path.size()) cur.push_back(path[i]);
-    }
-}
-
-inline bool write_ppm(const std::string& path, const std::vector<uint32_t>& px, int w, int h) {
-    FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return false;
-    std::fprintf(f, "P6\n%d %d\n255\n", w, h);
-    for (uint32_t c : px) {
-        const uint8_t rgb[3] = {uint8_t(c >> 16), uint8_t(c >> 8), uint8_t(c)};
-        std::fwrite(rgb, 1, 3, f);
-    }
-    std::fclose(f);
-    return true;
-}
+using fe::write_ppm;
 
 inline std::string ascii_frame(const std::vector<uint32_t>& px, int w, int h, int cols, int rows) {
     std::string out = "\033[H";                             // 光标回左上角
@@ -225,6 +211,7 @@ inline int run(int argc, char** argv, const Spec& spec) {
 
     Machine gpu;
     CommandProcessor cp(gpu);
+    cp.set_timeout_cycles(fe::canvas_cycles(gpu::cfg::CP_TIMEOUT_CYCLES, o.w, o.h));
     cp.set_submit_pad(64);      // 驱动契约: 每条命令补到 64B 边界(CMDS §2 / SPEC §2)
     gpu.model.div_cost = 8;
     std::string err;
@@ -268,7 +255,8 @@ inline int run(int argc, char** argv, const Spec& spec) {
         std::printf("  每帧: %s\n", pure2d ? "2D 命令 → FLUSH(signal) → WAIT"
                                     : spec.extra_cmds ? "PARAMS → LAUNCH(signal) → 附加命令 → WAIT"
                                                       : "PARAMS → LAUNCH(signal)");
-        std::printf("  显示: %s%s%s\n", o.view ? "SDL 窗口 " : "", o.ascii ? "终端 ASCII " : "",
+        std::printf("  显示: %s%s%s%s\n", o.view ? "SDL 窗口 " : (o.ascii ? "" : "无窗口 "),
+                    o.ascii ? "终端 ASCII " : "", o.fb_out.empty() ? "" : ("末帧→" + o.fb_out + " ").c_str(),
                     o.ppm_dir.empty() ? "" : ("PPM→" + o.ppm_dir).c_str());
         std::fflush(stdout);
     }
@@ -276,7 +264,8 @@ inline int run(int argc, char** argv, const Spec& spec) {
 
 #if defined(SIMU_HAVE_SDL)
     SDLViewer viewer;
-    if (o.view && !viewer.init(o.w * o.scale, o.h * o.scale)) {
+    fe::FrameControls controls;
+    if (o.view && !viewer.init(o.w, o.h, o.scale)) {
         std::fprintf(stderr, "SDL 初始化失败: %s(无显示环境时改用 --ascii 或 --ppm-dir)\n",
                      viewer.error() ? viewer.error() : "未知");
         return 1;
@@ -286,16 +275,14 @@ inline int run(int argc, char** argv, const Spec& spec) {
 #endif
 
     std::vector<uint32_t> px(size_t(o.w) * size_t(o.h));
-    std::vector<uint32_t> scaled;
-    if (o.view) scaled.resize(size_t(o.w * o.scale) * size_t(o.h * o.scale));
-
     uint64_t total_cycles = 0, total_instr = 0;
     const Clock::time_point t_start = Clock::now();
     uint32_t frame = 0;
     int verify_fail = 0;
-    bool quit = false;
-
-    while (!quit && (o.frames == 0 || frame < uint32_t(o.frames))) {
+    while (o.frames == 0 || frame < uint32_t(o.frames)) {
+#if defined(SIMU_HAVE_SDL)
+        if (o.view && frame && !controls.next([&] { viewer.render(); })) break;
+#endif
         const Clock::time_point t0 = Clock::now();
 
         const FrameCtx ctx{frame, o.w, o.h, pure2d ? 0 : o.warps, fb};
@@ -354,35 +341,25 @@ inline int run(int argc, char** argv, const Spec& spec) {
                 std::fprintf(stderr, "第 %u 帧与参考模型不一致(第一个不符像素见 --log trace)\n", frame);
         }
 
-        if (o.view) {
-            for (int y = 0; y < o.h * o.scale; ++y)
-                for (int x = 0; x < o.w * o.scale; ++x)
-                    scaled[size_t(y) * size_t(o.w * o.scale) + size_t(x)] =
-                        px[size_t(y / o.scale) * size_t(o.w) + size_t(x / o.scale)];
 #if defined(SIMU_HAVE_SDL)
-            viewer.update(scaled);
+        if (o.view) {
+            viewer.update(px);
             viewer.render();
-            if (!viewer.poll()) quit = true;
-#endif
         }
+#endif
         if (o.ascii) {
             const std::string s = detail::ascii_frame(px, o.w, o.h, o.ascii_cols, o.ascii_rows);
             std::fwrite(s.data(), 1, s.size(), stdout);
             std::fflush(stdout);
         }
-        if (!o.ppm_dir.empty()) {
-            char path[512];
-            detail::ensure_dir(o.ppm_dir);
-            std::snprintf(path, sizeof(path), "%s/frame_%04u.ppm", o.ppm_dir.c_str(), frame);
-            if (!detail::write_ppm(path, px, o.w, o.h)) { std::fprintf(stderr, "写 %s 失败\n", path); return 1; }
-        }
+        if (!o.ppm_dir.empty() && !fe::write_frame(o.ppm_dir, frame, px, o.w, o.h)) return 1;
 
         const double frame_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         if (o.stats)
             std::fprintf(stderr, "帧 %4u: %6llu 周期 %6llu 条指令  仿真 %.1f 万周期/秒  本帧 %.1f ms%s\n",
                          frame, (unsigned long long)cyc, (unsigned long long)ins,
                          frame_ms > 0 ? double(cyc) / frame_ms / 10.0 : 0.0, frame_ms,
-                         o.verify ? (verify_fail ? "  ✗校验" : "  ✔校验") : "");
+                         o.verify && spec.verify ? (verify_fail ? "  ✗校验" : "  ✔校验") : "");
         ++frame;
 
         if (o.fps > 0) {                                    // 限速: 让"帧率"像真实显示那样有意义
@@ -392,6 +369,10 @@ inline int run(int argc, char** argv, const Spec& spec) {
     }
 
     if (o.ascii) std::printf("\033[?25h\033[0m");           // 恢复光标
+    if (!o.fb_out.empty() && !fe::write_ppm(o.fb_out, px, o.w, o.h)) {
+        std::fprintf(stderr, "写 %s 失败\n", o.fb_out.c_str());
+        return 1;
+    }
     const double wall = std::chrono::duration<double>(Clock::now() - t_start).count();
     if (pure2d) {
         // 2D 模型不计时(引擎在模型里是零延迟执行), 报命令吞吐比报"0 周期"有意义

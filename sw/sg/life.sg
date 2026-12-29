@@ -1,0 +1,55 @@
+# 环形生命游戏。改规则只需编辑 evolve，改配色只需编辑 paint。
+fn evolve(alive: i32, count: i32) -> i32 {
+    if count == 3 or (alive == 1 and count == 2) { return 1; }
+    return 0;
+}
+
+fn paint(old: i32, now: i32) -> i32 {
+    if now == 1 {
+        if old == 0 { return 0xffffcd70; }  # 新生
+        return 0xff61ebca;                  # 存活
+    }
+    if old == 1 { return 0xff334b71; }      # 刚消失
+    return 0xff0b1326;
+}
+
+# 用线性下标生成可复现的初始分布。
+fn seed(i: i32) -> i32 {
+    var v = (i ^ (i >>> 8)) * 0x9e3779b9;
+    v = (v ^ (v >>> 16)) * 0x85ebca6b;
+    return (v >>> 30) & (v >>> 31);
+}
+
+# 左右、上下边界相接。三个偏移是行首地址对应的元素下标。
+fn neighbors(grid: i32[], x: i32, y: i32, w: i32, h: i32) -> i32 {
+    var left = x - 1;
+    var right = x + 1;
+    if left < 0 { left = w - 1; }
+    if right == w { right = 0; }
+    var row = y * w;
+    var up = row - w;
+    var down = row + w;
+    if y == 0 { up = (h - 1) * w; }
+    if y == h - 1 { down = 0; }
+    var n = grid[row + left] + grid[row + right];
+    n += grid[up + left] + grid[up + x] + grid[up + right];
+    n += grid[down + left] + grid[down + x] + grid[down + right];
+    return n;
+}
+
+kernel life(width: i32, height: i32, stride: i32, frame: i32,
+            prev: i32[], next: i32[]) {
+    for p in parallel2d(width, height, stride) {
+        var i = p.y * width + p.x;
+        var old = 0;
+        var now = 0;
+        if frame == 0 {
+            now = seed(i);
+        } else {
+            old = prev[i];
+            now = evolve(old, neighbors(prev, p.x, p.y, width, height));
+        }
+        next[i] = now;
+        framebuffer[i] = paint(old, now);
+    }
+}

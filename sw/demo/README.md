@@ -1,10 +1,13 @@
 # sw/demo —— host 驱动侧的 demo
 
-这里每个 demo 都是"**一个内核镜像 + 一个 host 驱动**"的组合:
+写逐帧图案或元胞自动机时，先试仓库根目录的 `./sg run life`。用 `./sg new ripple art.sg` 创建独立的源文件，改好后执行 `./sg run art.sg`。只要遵循[帧内核的参数顺序](../sg/README.md#帧参数与状态)，所有程序共用一个驱动。
+
+需要自行组织多条命令、特殊输入或 2D/3D 管线时，可参考以下驱动。
 
 | 文件 | 角色 |
 |---|---|
-| `sw/demo/demo.hpp` | anim 和 gfx2d 使用的逐帧框架 |
+| `sw/demo/demo.hpp` | anim、gfx2d 和 sg_frame 使用的逐帧框架 |
+| [sg_frame.cpp](sg_frame.cpp) | 功能模拟器上的通用 SG 帧驱动。与 RTL 共用[双缓冲地址计算](../kernels/sg_frame.h)和[生命游戏参考](../verify/life.h) |
 | `sw/demo/anim.cpp` + `sw/kernels/anim.S` | demo 1: 画面**由 shader 逐像素算出来** |
 | `sw/demo/d3d.hpp` | 3D demo 的**公共框架**(header-only): 向量/矩阵/相机/网格/`Frame`(寄存器+上传+清屏+draw)/`View` |
 | `sw/demo/cube.cpp` | demo 2: **3D 引擎**画 —— 旋转立方体, Y/X 双轴翻滚 |
@@ -79,7 +82,7 @@ RTL 上的 `--scene gfx2d` 走真实 2D 引擎并给出周期数;两边共用 `g
 所以"同一张画面"在三处(模型/demo/RTL)是同一套定义。静态验收仍由清单用例
 (`sw/tests/gfx2d_ops/`、`sw/tests/hybrid_frame/`)承担。
 
-**新增 demo 的步骤**(以 foo 为例):
+**新增专用驱动**（以 foo 为例）
 
 1. 写内核 `sw/kernels/foo.S`(常量区布局写进头注释);
 2. 写驱动 `sw/demo/foo.cpp`: 参数块 (可选 + 参考模型) + 填 `Spec`,最后 `return demo::run(argc, argv, spec);`

@@ -196,6 +196,12 @@ static bool parse_args(int argc, char** argv, Options& o)
     const bool kernel_given = p.has("kernel");
     if (o.kernel.empty()) o.kernel = fe::base_name(o.img);
     if (!image_given && kernel_given && o.kernel != "none") o.img = o.kernel;
+    if (gpu::verify::is_sg_frame(o.kernel.c_str())) {
+        if (!gpu::sg::fits(o.fb_w, o.fb_h) || o.fb_base != gpu::cfg::FB_BASE)
+            return bad("SG 帧内核使用默认 FB_BASE，画布与两块状态缓冲合计最多 15 MiB");
+        if (!p.has("max-cycles"))
+            o.max_cycles = fe::canvas_cycles(gpu::cfg::CP_TIMEOUT_CYCLES, o.fb_w, o.fb_h);
+    }
     if (fe::base_name(o.img) != o.kernel && o.kernel != "none") {
         std::fprintf(stderr,
                      "注意: 镜像 %s 与内核预设 %s 不是同一个程序; 预设的常量布局/期望值"
@@ -838,7 +844,7 @@ int main(int argc, char** argv) {
 
     if (o.do_check) {
         if (gpu.finished() && !gpu.active()) {
-            if (!gpu::verify::has_case(o.kernel.c_str()))
+            if (!gpu::verify::has_verifier(o.kernel.c_str()))
                 LogW("内核 '%s' 没有内置参考模型: 只跑了内核, **结果未被校验**(可用 --param 传参数, "
                      "再用调试器 x 命令或 --fb-out 看内存)", o.kernel.c_str());
             vctx.params = P;

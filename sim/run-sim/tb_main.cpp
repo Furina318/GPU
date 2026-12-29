@@ -22,6 +22,7 @@
 #include "driver/ring.h"           
 #include "api/gpu_api.h"           
 #include "frontend/cli.h"
+#include "frontend/frame_output.h"
 #include "frontend/image_path.h"
 #include "demo/gfx2d_scene.h"
 #include "frontend/manifest.h"
@@ -41,19 +42,11 @@
 #include <vector>
 
 #if defined(RUNSIM_HAVE_SDL)
-#include <SDL.h>
+#include "frontend/frame_controls.h"
 
 // 一次大的 LAUNCH 可能持续很久，等待硬件和读回像素期间也要响应窗口事件。
 struct WindowClosed {};
-static bool poll_window()
-{
-    SDL_Event e;
-    while (SDL_PollEvent(&e)) {
-        if (e.type == SDL_QUIT || (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE))
-            return false;
-    }
-    return true;
-}
+static fe::FrameControls controls;
 #endif
 
 #if defined(RUNSIM_FST)
@@ -104,7 +97,7 @@ static void tick(int n = 1)
         top->eval();
         ++cyc;  // one rising edge per tick, two waveform samples
 #if defined(RUNSIM_HAVE_SDL)
-        if ((cyc & 1023) == 0 && SDL_WasInit(SDL_INIT_VIDEO) && !poll_window())
+        if ((cyc & 1023) == 0 && SDL_WasInit(SDL_INIT_VIDEO) && !controls.poll())
             throw WindowClosed{};
 #endif
         sim_ps += 5000;
@@ -436,38 +429,6 @@ static void print_ascii(const std::vector<uint32_t>& px, uint32_t w, uint32_t h,
         std::fputs(line.c_str(), stdout);
     }
     std::fflush(stdout);
-}
-
-static void ensure_dir(const std::string& dir)
-{
-    if (dir.empty()) return;
-    std::string cur;
-    for (size_t i = 0; i <= dir.size(); ++i) {
-        if (i == dir.size() || dir[i] == '/') {
-            if (!cur.empty() && cur != "." && cur != "..") ::mkdir(cur.c_str(), 0777);
-            if (i < dir.size()) cur.push_back('/');
-        } else {
-            cur.push_back(dir[i]);
-        }
-    }
-}
-
-static void write_ppm(const std::string& dir, uint32_t idx,
-                      const std::vector<uint32_t>& px, uint32_t w, uint32_t h)
-{
-    ensure_dir(dir);
-    char name[512];
-    std::snprintf(name, sizeof(name), "%s/frame_%04u.ppm", dir.c_str(), idx);
-    FILE* g = std::fopen(name, "wb");
-    if (!g) { std::fprintf(stderr, "写不了 %s\n", name); return; }
-    std::fprintf(g, "P6\n%u %u\n255\n", w, h);
-    for (uint32_t i = 0; i < w * h; ++i) {
-        const unsigned char rgb[3] = { (unsigned char)((px[i] >> 16) & 0xFF),
-                                       (unsigned char)((px[i] >> 8) & 0xFF),
-                                       (unsigned char)(px[i] & 0xFF) };
-        std::fwrite(rgb, 1, 3, g);
-    }
-    std::fclose(g);
 }
 
 static void usage(const char* prog)
@@ -827,6 +788,13 @@ static int simulate(int argc, char** argv)
     vctx.fb_base = fb_base;
     vctx.fb_w = disp_w;
     vctx.fb_h = disp_h;
+    if (gpu::verify::is_sg_frame(kernel.c_str()) &&
+        (!gpu::sg::fits(disp_w, disp_h) || fb_base != gpu::cfg::FB_BASE))
+        return bad("SG 帧内核使用默认 FB_BASE，画布与两块状态缓冲合计最多 15 MiB");
+    if (scene.empty() && verify && !gpu::verify::has_verifier(kernel.c_str())) {
+        if (!quiet) std::fprintf(stderr, "内核 %s 没有内置参考模型，结果未校验\n", kernel.c_str());
+        verify = false;
+    }
     const bool static_canvas = scene.empty() && (kernel == "sunset" || kernel == "weave");
     const bool hold_still = view && static_canvas && !p.has("frames");
     if (frames < 0) frames = view && !hold_still ? 0 : 1;
@@ -924,6 +892,12 @@ static int simulate(int argc, char** argv)
     bool quit = false;
 
     for (uint32_t frame = 0; !quit; ++frame) {
+#if defined(RUNSIM_HAVE_SDL)
+        if (view && frame && !controls.next([&] {
+                viewer.present(fb);
+                t_next = std::chrono::steady_clock::now();
+            })) break;
+#endif
         // 每帧的常量区参数: 表值 + 用例表按帧号改的项(anim 的 frame/配色)
         vctx.frame = frame;
         gpu::verify::frame_params(kernel.c_str(), vctx);
@@ -959,7 +933,7 @@ static int simulate(int argc, char** argv)
         if (view || ascii || !ppm_dir.empty() || !fb_out.empty() || (verify && !scene.empty())) {
             for (size_t i = 0; i < fb.size(); ++i) {
 #if defined(RUNSIM_HAVE_SDL)
-                if (view && (i & 2047) == 0 && !poll_window()) throw WindowClosed{};
+                if (view && (i & 2047) == 0 && !controls.poll()) throw WindowClosed{};
 #endif
                 fb[i] = ram_read(fb_base + 4 * i);
             }
@@ -997,11 +971,11 @@ static int simulate(int argc, char** argv)
 #if defined(RUNSIM_HAVE_SDL)
         if (view) {
             viewer.present(fb);
-            if (!poll_window()) throw WindowClosed{};
+            if (!controls.poll()) throw WindowClosed{};
         }
 #endif
         if (ascii) print_ascii(fb, disp_w, disp_h, ascii_cols, ascii_rows);
-        if (!ppm_dir.empty()) write_ppm(ppm_dir, frame, fb, disp_w, disp_h);
+        if (!ppm_dir.empty() && !fe::write_frame(ppm_dir, frame, fb, disp_w, disp_h)) return 1;
 
         if (!quit && frames > 0 && frame + 1 >= uint32_t(frames)) quit = true;
 
@@ -1062,19 +1036,8 @@ static int simulate(int argc, char** argv)
     }
 
     if (!fb_out.empty()) {
-        FILE* g = std::fopen(fb_out.c_str(), "wb");
-        if (!g) std::fprintf(stderr, "写不了 %s\n", fb_out.c_str());
-        else {
-            std::fprintf(g, "P6\n%u %u\n255\n", disp_w, disp_h);
-            for (uint32_t i = 0; i < disp_w * disp_h; ++i) {
-                const unsigned char rgb[3] = { (unsigned char)((fb[i] >> 16) & 0xFF),
-                                               (unsigned char)((fb[i] >> 8) & 0xFF),
-                                               (unsigned char)(fb[i] & 0xFF) };
-                std::fwrite(rgb, 1, 3, g);
-            }
-            std::fclose(g);
-            std::printf("帧缓冲已导出: %s (%ux%u)\n", fb_out.c_str(), disp_w, disp_h);
-        }
+        if (!fe::write_ppm(fb_out, fb, disp_w, disp_h)) return bad("写不了 " + fb_out);
+        std::printf("帧缓冲已导出: %s (%ux%u)\n", fb_out.c_str(), disp_w, disp_h);
     }
     for (const std::string& spec : dump_specs) {
         uint64_t addr = 0, len = 0;
@@ -1110,7 +1073,7 @@ static int simulate(int argc, char** argv)
 #endif
 
     if (bad_frames) {
-        std::fprintf(stderr, "校验失败: %u/%u 帧与参考模型不符(首个坏像素 %u)\n",
+        std::fprintf(stderr, "校验失败: %u/%u 帧与参考模型不符(首个错误帧 %u)\n",
                      bad_frames, n_frames, bad_first);
         return 3;
     }

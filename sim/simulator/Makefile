@@ -33,7 +33,7 @@ LDLIBS   += $(SDL_LIBS)
 # 这样 sw/demo/ 里的 host 驱动可以直接链接同一套 Machine/CP API。
 LIB_SRCS := $(filter-out src/main.cpp,$(SRCS))
 LIB_OBJS := $(patsubst %.cpp,$(OBJDIR)/%.o,$(LIB_SRCS))
-DEMOS     := anim cube pyramid blocks split gfx2d
+DEMOS     := anim cube pyramid blocks split gfx2d sg_frame
 DEMO_BINS := $(addprefix $(BUILD)/,$(DEMOS))
 
 .PHONY: all run debug check check-cli test images sg demo anim cube pyramid blocks split gfx2d clean help
@@ -59,6 +59,7 @@ help:
 	@echo "make demo                                               只编译 demo(不运行)"
 	@echo "make images                                             只汇编出镜像"
 	@echo "make sg / run-sg KERNEL=abs / check-sg                  编译 SG 示例、运行一个内核、校验 SG"
+	@echo "../../sg run life [--headless --frames 8 --ref life]    SG 帧内核、状态双缓冲与窗口"
 	@echo 'make run-sg KERNEL=sunset ARGS="--fb 160x100 --warps 8 --view"  绘制 SG 落日'
 	@echo 'make run-sg KERNEL=weave ARGS="--fb 96x64 --view"        用矩阵变换绘制编织纹理'
 	@echo 'make bench-sg-matmul ARGS="--m 128 --n 128 --k 128 --compare"  校验 SG 分块矩阵乘法并比较周期'
@@ -170,11 +171,11 @@ $(BUILD)/sg/%.bin $(BUILD)/sg/%.S: ../../sw/sg/%.sg $(SG_COMPILER) $(ASM) $(GPU_
 
 .PHONY: run-sg check-sg bench-sg-matmul
 # SG 图形示例的默认预览尺寸与 RTL 一致。
-SG_FB = $(if $(filter sunset weave,$(KERNEL)),$(if $(filter --fb --fb=%,$(ARGS)),,--fb 64x40))
+SG_FB = $(if $(filter sunset weave life ripple,$(KERNEL)),$(if $(filter --fb --fb=%,$(ARGS)),,--fb 64x40))
 run-sg: $(BUILD)/simulator $(BUILD)/sg/$(KERNEL).bin
 	$(BUILD)/simulator --image $(BUILD)/sg/$(KERNEL).bin $(SG_FB) $(ARGS)
 
-check-sg: $(BUILD)/simulator sg
+check-sg: $(BUILD)/simulator $(BUILD)/sg_frame sg
 	SG_BUILD=$(abspath $(BUILD)) python3 ../../sw/tests/test_sg.py
 
 bench-sg-matmul: $(BUILD)/simulator

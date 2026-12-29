@@ -103,8 +103,8 @@ static const Param kClearParams[] = {
     { 16, Src::kImm,      6 },                    // speed = 每帧色相推进量
 };
 
-// SG 图形示例，镜像在 build/sg/sunset.bin。
-static const Param kSunsetParams[] = {
+// SG 帧内核与 sunset 的固定参数。帧号和缓冲区地址由 frame_sg 逐帧填写。
+static const Param kCanvasParams[] = {
     { 0, Src::kFbW,        0 },
     { 4, Src::kFbH,        0 },
     { 8, Src::kWarpsLanes, 0 },
@@ -163,7 +163,10 @@ static const Param kMatmulParams[] = {
 #define GPU_SPEC(name, warps, arr) { name, warps, arr, sizeof(arr) / sizeof(arr[0]) }
 
 static const Spec kSpecs[] = {
-    GPU_SPEC("sunset", gpu::cfg::MAX_WARPS, kSunsetParams),
+    GPU_SPEC("sg_frame", gpu::cfg::MAX_WARPS, kCanvasParams),
+    GPU_SPEC("life",   gpu::cfg::MAX_WARPS, kCanvasParams),
+    GPU_SPEC("ripple", gpu::cfg::MAX_WARPS, kCanvasParams),
+    GPU_SPEC("sunset", gpu::cfg::MAX_WARPS, kCanvasParams),
     GPU_SPEC("weave",  gpu::cfg::MAX_WARPS, kWeaveParams),
     GPU_SPEC("clear",   4, kClearParams),
     GPU_SPEC("gouraud", 4, kGouraudParams),

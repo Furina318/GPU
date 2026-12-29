@@ -9,6 +9,8 @@
 #pragma once
 
 #include "generated/gpu_config.h"
+#include "kernels/sg_frame.h"
+#include "verify/life.h"
 
 #include "verify/kernel_case.h"
 
@@ -290,6 +292,19 @@ inline void canvas_sg(uint32_t* w, uint32_t* h, LogSink&) {
     if (!*h) *h = 40;
 }
 
+inline void frame_sg(Ctx& c) {
+    const auto words = gpu::sg::frame_params(c.fb_w, c.fb_h, c.lanes, c.frame);
+    for (uint32_t i = 0; i < words.size(); ++i) c.params[i * 4] = words[i];
+}
+
+inline int verify_life(Ctx& c) {
+    const auto error = check_life(c.reference, c.fb_w, c.fb_h, c.frame,
+                                  [&](uint32_t i) { return c.r(c.fb_base + i * 4); });
+    if (!error.empty()) { c.log.error(error); return 1; }
+    c.log.info(fmt("life 校验通过，第 %u 帧 %u×%u 个像素逐字一致", c.frame, c.fb_w, c.fb_h));
+    return 0;
+}
+
 // 用整数坐标直接判定经纬交错顺序，独立检查 SG 的矩阵变换和颜色字段。
 inline int verify_weave(Ctx& c) {
     const uint32_t w = c.fb_w, h = c.fb_h;
@@ -364,6 +379,9 @@ inline int verify_sunset(Ctx& c) {
 //  表: 名字与镜像同名(build/<name>.bin)
 // ---------------------------------------------------------------------------
 inline const Case kCases[] = {
+    {"sg_frame", canvas_sg,    nullptr,      nullptr,      frame_sg,    nullptr},
+    {"life",     canvas_sg,    nullptr,      nullptr,      frame_sg,    verify_life},
+    {"ripple",   canvas_sg,    nullptr,      nullptr,      frame_sg,    nullptr},
     {"sunset",   canvas_sg,    nullptr,      nullptr,      nullptr,     verify_sunset},
     {"weave",    canvas_sg,    nullptr,      nullptr,      nullptr,     verify_weave},
     {"clear",    nullptr,      view_clear,   nullptr,      frame_clear, verify_clear},
@@ -376,6 +394,11 @@ inline const Case kCases[] = {
 }  // namespace gpu::verify::builtin
 
 namespace gpu::verify {
+
+inline bool is_sg_frame(const char* name) {
+    const Case* c = find(name);
+    return c && c->frame_params == builtin::frame_sg;
+}
 
 inline const Case* case_table(size_t* n) {
     if (n) *n = sizeof(builtin::kCases) / sizeof(builtin::kCases[0]);

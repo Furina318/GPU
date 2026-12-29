@@ -42,6 +42,7 @@ struct Case {
 | `fb_base` / `fb_w` / `fb_h` | 帧缓冲基址、画面尺寸 |
 | `lanes` | 并发 lane 数 = `warps * gpu::cfg::WARP_SIZE` |
 | `frame` | 第几帧（`frame_params` 用） |
+| `reference` | CPU 侧独立维护的前一帧状态，每次请求单独保存 |
 | `params` | 常量区参数，**键是字节偏移** |
 | `p(off, def)` / `pf(off, def)` | 取参数（整数 / 浮点位型），缺就用默认 |
 | `r(addr)` / `w(addr, v)` | 读/写一个字的内存 |
@@ -68,6 +69,8 @@ if (verify::verify(name, ctx) != 0) rc |= 3;            // 5. 校验
 
 逐帧渲染再加一句 `ctx.frame = frame; verify::frame_params(name, ctx);`
 然后重新下发 PARAMS/LAUNCH。
+
+[生命游戏参考](life.h)用八个方向独立计算每格的邻居数，比较每帧的 ARGB8888 像素。运行 `./sg run life --frames 8 --ref life` 验证。对 `sg_frame`、`ripple` 这类只有参数预设的用例，`has_case` 返回真，`has_verifier` 返回假。
 
 ## 4. 加一个内核 = 加两个表项
 

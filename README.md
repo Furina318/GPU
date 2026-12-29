@@ -4,6 +4,15 @@
 
 **从这里开始读**:想写内核 → [SG 入门](sw/sg/README.md) 和 [ISA 手册](docs/ISA.md);想写驱动 → [命令集手册](docs/CMDS.md);想画 2D/3D 图形 → [图形引擎手册](docs/GFX.md);想改 RTL → [系统接口规格](docs/SPEC.md) 与各模块的 `*.md` 设计说明。
 
+## 用 SG 做动画
+
+在仓库根目录运行 `./sg run life` 打开生命游戏窗口。空格暂停或继续，右方向键单步，Esc 退出。运行 `./sg new life mine.sg` 复制一份，改动 `evolve` 函数后执行 `./sg run mine.sg`。窗口、参数和状态双缓冲由驱动处理。另有[波纹示例与帧参数说明](sw/sg/README.md#用一个文件做动画)。
+
+```bash
+./sg run life --headless --frames 16 --ref life --dump last.ppm
+./sg run life --backend rtl --fb 13x9 --frames 6 --ref life
+```
+
 ## TinyGPT 推理
 
 从仓库根目录运行 `make -C sw/ai help` 可查看默认模型目录及缺少的文件。首次使用建议先做固定权重校验。准备自己的提示词时，请先按 [TinyGPT 快速开始](sw/ai/README.md#快速开始) 配置导出模型和分词器。

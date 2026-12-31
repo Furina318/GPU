@@ -2,6 +2,8 @@
 
 可运行的全系统顶层是 [gpu_system.sv](../sim/run-sim/rtl/gpu_system.sv)。它将 CP、两个 SM、GEMM、2D 和仿真 RAM 连接在一起。板级工作见 [FPGA 说明](../fpga/README.md)。
 
+面向板上 CPU 或 SoC IP 的独立外设见 [Tiny GPU 微架构、接口和综合结果](tiny-rtl/README.md)。
+
 | 任务 | 代码与约定 |
 |---|---|
 | 改参数、MMIO、命令码 | [defines.vh](rtl/defines.vh) 与 [配置生成](../docs/CONFIG.md) |

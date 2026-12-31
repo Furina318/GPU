@@ -155,10 +155,10 @@ public:
             startup += !ran;
             drain += ran && !any_sm;
         }
-        if (r.gpu_system__DOT__u_gemm__DOT__mac_valid) {
+        if (r.gpu_system__DOT__g_gemm__DOT__u_gemm__DOT__mac_valid) {
             ++mac_cycles;
-            macs += r.gpu_system__DOT__u_gemm__DOT__tm * r.gpu_system__DOT__u_gemm__DOT__tn
-                    * (r.gpu_system__DOT__u_gemm__DOT__gemv ? 8 : 1);
+            macs += r.gpu_system__DOT__g_gemm__DOT__u_gemm__DOT__tm * r.gpu_system__DOT__g_gemm__DOT__u_gemm__DOT__tn
+                    * (r.gpu_system__DOT__g_gemm__DOT__u_gemm__DOT__gemv ? 8 : 1);
         }
         sm_busy += any_sm;
         gfx_busy += gfx;

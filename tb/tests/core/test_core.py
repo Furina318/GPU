@@ -164,6 +164,37 @@ async def run_kernel(dut, src, num_warps=1, max_cycles=20000, gmem=None):
 
 
 @cocotb.test()
+async def test_warp_context_cycles(dut):
+    """用相同指令测单 warp 和四 warp 的启动、轮转与写回开销。"""
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    prefix = """
+        wmov r1, wid
+        slli r2, r1, 2
+        lui r3, 0x10000
+        add r2, r2, r3
+    """
+    suffix = """
+        st.g 0(r2), r1
+        exit
+    """
+    for warps in (1, 4):
+        cycles = {}
+        for count in (32, 288):
+            src = prefix + "        addi r1, r1, 1\n" * count + suffix
+            mem = GMem()
+            done, err, pc = await run_kernel(dut, src, num_warps=warps, gmem=mem)
+            assert (done, err) == (1, 0), pc
+            assert [mem.peek(0x10000000 + 4*i) for i in range(warps)] == list(range(count, count+warps))
+            cycles[count] = LAST_CYCLES
+            dut._log.info("%d dependent ADDI, %d warp(s): %d cycles", count, warps, LAST_CYCLES)
+        # Subtract launches with identical setup and output to isolate sustained issue.
+        delta = cycles[288] - cycles[32]
+        dut._log.info("%d warp(s): %d extra ADDI in %d cycles", warps, 256*warps, delta)
+
+
+@cocotb.test()
 async def test_store_constant(dut):
     """一条 store: 8 lane 同址 ⇒ 只写一个字。"""
     sb = Scoreboard("core-store")
@@ -1259,3 +1290,77 @@ async def test_sm_barrier_and_fp_ports(dut):
         start = i // LANES * LANES
         assert g.peek(0x10000000 + 4*i) == _fbits(expected(i))
         assert g.peek(0x10000080 + 4*i) == _fbits(sum(map(expected, range(start, start+LANES))))
+
+
+@cocotb.test()
+async def test_interleaved_workload(dut):
+    """Check lane tags, ALU dependencies, barrier and store visibility across warps."""
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    src = """
+        tmov r1, tid
+        wmov r2, wid
+        slli r2, r2, 3
+        add r1, r1, r2
+        slli r2, r1, 2
+        lui r3, 0x10000
+        add r3, r3, r2
+        addi r4, r1, 1
+        i2f r5, r4
+        st.g 0(r3), r4
+        bar.sync
+        ld.g r6, 0(r3)
+        mul r7, r6, r4
+        fadd r8, r5, r5
+        f2i r8, r8
+        add r9, r7, r8
+        st.g 128(r3), r9
+        exit
+    """
+    mem = GMem()
+    assert (await run_kernel(dut, src, num_warps=4, gmem=mem))[:2] == (1, 0)
+    for i in range(32):
+        x = i + 1
+        assert mem.mem[0x10000080 + 4*i] == x*x + 2*x
+    dut._log.info("4 warp mixed kernel: %d cycles", LAST_CYCLES)
+
+
+@cocotb.test()
+async def test_four_warp_math_rate(dut):
+    """Measure marginal issue cost with four independent dependent chains."""
+    fresh(dut)
+    await tick(dut, 3)
+    dut.rst.value = 0
+    prefix = """
+        tmov r1, tid
+        wmov r2, wid
+        slli r2, r2, 3
+        add r1, r1, r2
+        slli r2, r1, 2
+        lui r3, 0x10000
+        add r2, r2, r3
+        addi r4, r0, 1
+        addi r5, r1, 1
+    """
+    for op, setup, step, finish in (
+        ("mul", "addi r6, r0, 1", "mul r6, r6, r5", ""),
+        ("imad", "addi r6, r0, 0", "imad r6, r6, r5, r4", ""),
+        ("fma", "i2f r4, r4\ni2f r5, r5\ni2f r6, r0",
+         "fma.f32 r6, r6, r4, r5", "f2i r6, r6"),
+    ):
+        cycles = []
+        for length in (8, 40):
+            mem = GMem()
+            src = prefix + setup + "\n" + (step + "\n") * length + finish + "\nst.g 0(r2), r6\nexit"
+            done, err, pc = await run_kernel(dut, src, num_warps=4, gmem=mem)
+            assert (done, err) == (1, 0), pc
+            for i in range(32):
+                x = i + 1
+                expected = x**length if op == "mul" else length*x
+                if op == "imad":
+                    expected = sum(x**j for j in range(length))
+                assert mem.peek(0x10000000 + 4*i) == expected & 0xffffffff, (op, i)
+            cycles.append(LAST_CYCLES)
+        dut._log.info("%s: 128 extra warp instructions in %d cycles (%s)", op,
+                      cycles[1] - cycles[0], cycles)

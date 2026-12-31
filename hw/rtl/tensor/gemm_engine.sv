@@ -115,24 +115,33 @@ module gemm_engine #(
     wire [63:0] a_vec;
     wire [63:0] b_vec [0:7];
     for (genvar i = 0; i < 8; i++) begin : banks
-        logic [63:0] a_mem [0:63], b_mem [0:63];
         logic [1:0] a_offset, b_offset;
         logic [2:0] a_sel, b_sel;
         logic [63:0] a_word, b_word;
         wire [8:0] ai = k_issue + {7'b0, a_offset};
         wire [8:0] bi = k_issue + {7'b0, b_offset};
+`ifdef TINY_GEMM
+        tiny_gemm_bank bank (
+            .clk(clk), .a_we(rd_fire && line_idx == i && !load_b),
+            .word_pos(word_pos), .beat(m_rdata),
+            .b_we(rd_fire && line_idx == i && load_b && transposed),
+            .wide_b(wide_b), .pack_b(state == PACK_B),
+            .pack_index(line_idx[8:0]), .pack_data(normal_row[i*8+:8]),
+            .issue(issue), .bypass(i == 7 && stream_issue),
+            .prev_word(packed_row[31:0]), .a_addr(ai[8:3]), .b_addr(bi[8:3]),
+            .a_word(a_word), .b_word(b_word)
+        );
+`else
+        logic [63:0] a_mem [0:63], b_mem [0:63];
         always_ff @(posedge clk) begin
             if (rd_fire && line_idx == i && !load_b) begin
                 a_mem[word_pos[6:1]][{word_pos[0], 5'b0} +: 32] <= m_rdata[31:0];
-                a_offset <= src[1:0];
             end
             if (rd_fire && line_idx == i && load_b && transposed) begin
                 if (wide_b) b_mem[word_pos[6:1]] <= m_rdata;
                 else b_mem[word_pos[6:1]][{word_pos[0], 5'b0} +: 32] <= m_rdata[31:0];
-                b_offset <= src[1:0];
             end else if (state == PACK_B) begin
                 b_mem[line_idx[8:3]][{line_idx[2:0], 3'b0} +: 8] <= normal_row[i*8 +: 8];
-                b_offset <= 0;
             end
             if (issue) begin
                 a_word <= a_mem[ai[8:3]];
@@ -141,6 +150,14 @@ module gemm_engine #(
                 if (i == 7 && stream_issue) b_word <= wide_b ? m_rdata :
                                                         {m_rdata[31:0], packed_row[31:0]};
                 else b_word <= b_mem[bi[8:3]];
+            end
+        end
+`endif
+        always_ff @(posedge clk) begin
+            if (rd_fire && line_idx == i && !load_b) a_offset <= src[1:0];
+            if (rd_fire && line_idx == i && load_b && transposed) b_offset <= src[1:0];
+            else if (state == PACK_B) b_offset <= 0;
+            if (issue) begin
                 a_sel <= ai[2:0];
                 b_sel <= bi[2:0];
             end
@@ -169,7 +186,11 @@ module gemm_engine #(
         end
         for (genvar i = 0; i < 8; i++) begin : pe_row
             wire [7:0] rhs = gemv ? b_vec[j][i*8 +: 8] : b_lane[j];
+`ifdef TINY_GEMM
+            tiny_int8_mul mul (.a(a_lane[i]), .b(rhs), .product(prod[i]));
+`else
             assign prod[i] = $signed(a_lane[i]) * $signed(rhs);
+`endif
             wire signed [18:0] delta = (i == 0 && gemv) ? dot8 :
                                        {{3{prod[i][15]}}, prod[i]};
             always_ff @(posedge clk) begin

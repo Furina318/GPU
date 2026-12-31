@@ -1,5 +1,6 @@
 `include "defines.vh"
 
+`ifndef GPU_EXTERNAL_AXI
 // 按区搬进局部空间
 function automatic logic [31:0] loc_addr(input logic [31:0] a);
     if (a >= `DDR_BASE)                       loc_addr = 32'h0100_0000 + (a - `DDR_BASE);
@@ -9,9 +10,12 @@ function automatic logic [31:0] loc_addr(input logic [31:0] a);
     else if (a >= `CMD_QUEUE_BASE)            loc_addr = 32'h0000_0000 + (a - `CMD_QUEUE_BASE);
     else                                      loc_addr = 32'h01F0_0000 + {12'h0, a[19:0]};
 endfunction
+`endif
 
 module gpu_system #(
+`ifndef GPU_EXTERNAL_AXI
     parameter int DDR_WORDS = 1 << 23,
+`endif
     parameter bit HAS_GEMM = 1'b1,
     parameter bit EXTRA_FADD = 1'b0,
     parameter int DIV_SLOTS = 2,
@@ -41,17 +45,40 @@ module gpu_system #(
     output logic [31:0] h_rdata   ,
     output logic [ 1:0] h_rresp   ,
 
+    output logic        irq       ,
+    output logic        sm0_done  ,
+    output logic        sm1_done  ,
+    output logic [ 3:0] sm0_error ,
+    output logic [ 3:0] sm1_error ,
+`ifdef GPU_EXTERNAL_AXI
+    // For out-of-context synthesis. Addresses remain in GPU address space.
+    output wire fabric_rst,
+    output wire m_arvalid, m_rready, m_awvalid, m_wvalid, m_wlast, m_bready,
+    input  wire m_arready, m_rvalid, m_rlast, m_awready, m_wready, m_bvalid,
+    output wire [31:0] m_araddr, m_awaddr, m_wdata,
+    output wire [7:0] m_arlen, m_awlen,
+    output wire [2:0] m_arsize, m_awsize,
+    output wire [1:0] m_arburst, m_awburst,
+    output wire [3:0] m_wstrb,
+    input  wire [31:0] m_rdata,
+    input  wire [1:0] m_rresp, m_bresp,
+
+    output wire b_arvalid, b_rready, d_awvalid, d_wvalid, d_wlast, d_bready,
+    input  wire b_arready, b_rvalid, d_rlast, d_awready, d_wready, d_bvalid,
+    output wire [31:0] b_araddr, d_awaddr,
+    output wire [7:0] b_arlen, d_awlen, d_wstrb,
+    output wire [2:0] b_arsize, d_awsize,
+    output wire [1:0] b_arburst, d_awburst,
+    output wire [63:0] d_wdata,
+    input  wire [63:0] d_rdata,
+    input  wire [1:0] d_rresp, d_bresp
+`else
     // DDR 旁路
     input  wire         ram_we    ,
     input  wire  [31:0] ram_addr  ,
     input  wire  [31:0] ram_wdata ,
     output logic [31:0] ram_rdata ,
 
-    output logic        irq       ,
-    output logic        sm0_done  ,
-    output logic        sm1_done  ,
-    output logic [ 3:0] sm0_error ,
-    output logic [ 3:0] sm1_error ,
     // ---- 诊断探针(仿真专用): 内存子系统的关键状态位 ----
     //   [0] sched.gm_busy  [1] sched.fl_busy  [2] sched.sm_busy  [3] sched.gm_is_wr
     //   [4] arb.r_busy     [5] arb.w_busy     [6] gm0.rsp_vld_q  [7] gm0.wcb_empty
@@ -76,6 +103,7 @@ module gpu_system #(
     output logic [31:0] ctr_cc_pub,         // CP 命令缓存:发布事件次数
     output logic [31:0] ctr_cc_inval,       // CP 命令缓存:全片失效次数
     output logic [31:0] ctr_cc_stream       // LOAD_KERNEL 镜像旁路读的行数
+`endif
 );
 
     //  CP
@@ -112,10 +140,16 @@ module gpu_system #(
     logic [7:0]  cp_twod_error;
     logic [31:0] cp_fb_base;
 
-    // The simulated AXI fabric, all its masters and both RAM endpoints
-    // share this reset. DDR contents and the host AXI-Lite port survive.
     wire reset_engines;
-    wire fabric_rst = rst || reset_engines;
+`ifdef GPU_EXTERNAL_AXI
+    /* verilator lint_off UNUSEDSIGNAL */ // Simulation-only CP statistics
+    wire [31:0] ctr_cc_hit, ctr_cc_miss, ctr_cc_pref, ctr_cc_pref_hit;
+    wire [31:0] ctr_cc_pub, ctr_cc_inval, ctr_cc_stream;
+    /* verilator lint_on UNUSEDSIGNAL */
+`else
+    wire fabric_rst;
+`endif
+    assign fabric_rst = rst || reset_engines;
     cp #(.HAS_GEMM(HAS_GEMM)) u_cp (
         .reset_engines(reset_engines),
         .clk(clk), 
@@ -200,6 +234,7 @@ module gpu_system #(
         .fb_base_o   (cp_fb_base     )
     );
 
+`ifndef GPU_EXTERNAL_AXI
     assign dbg_mem_ctl = {2'(u_gm0.rst_r), 2'(u_core0.u_sched.gm_owner),
                           sm_core_busy[0], cp_sm_err_clr[0],
                           u_gm0.flush_seen, u_gm0.wcb_full, u_gm0.wcb_empty,
@@ -208,6 +243,7 @@ module gpu_system #(
                           u_core0.u_sched.gm_is_wr, u_core0.u_sched.sm_busy,
                           u_core0.u_sched.fl_busy, u_core0.u_sched.gm_busy};
 
+`endif
     /* verilator lint_off UNUSEDSIGNAL */
     logic [3:0] gfx2d_rop_max_used;
     logic [1:0] gfx2d_rop_outstanding;
@@ -313,6 +349,7 @@ module gpu_system #(
     assign sm1_error = cp_sm1_error;
 
     //  仲裁器 + DDR
+`ifndef GPU_EXTERNAL_AXI
     logic        m_arvalid, m_arready, m_rvalid, m_rready, m_rlast;
     logic [31:0] m_araddr, m_rdata;
     logic [ 7:0] m_arlen;
@@ -324,6 +361,7 @@ module gpu_system #(
     logic [ 2:0] m_awsize;
     logic [ 1:0] m_awburst, m_bresp;
     logic [ 3:0] m_wstrb;
+`endif
     logic [ 3:0] gm0_arid, gm0_awid, gm0_bid, gm1_arid, gm1_awid, gm1_bid;
     assign {gm1_bid, gm0_bid} = 8'h00;   // global_mem 是单主口, 写响应 id 不参与路由
     logic [ 3:0] arb_arid, arb_awid;
@@ -347,6 +385,13 @@ module gpu_system #(
     logic [3:0][3:0]   a_wstrb;
 
     // 2D 的 64-bit 通道
+`ifdef GPU_EXTERNAL_AXI
+    wire d_arvalid, d_arready, d_rvalid, d_rready;
+    wire [31:0] d_araddr;
+    wire [7:0] d_arlen;
+    wire [2:0] d_arsize;
+    wire [1:0] d_arburst;
+`else
     logic        d_arvalid, d_arready, d_rvalid, d_rready, d_rlast;
     logic        d_awvalid, d_awready, d_wvalid, d_wready, d_wlast;
     logic        d_bvalid, d_bready;
@@ -356,6 +401,7 @@ module gpu_system #(
     logic [2:0]  d_arsize, d_awsize;
     logic [1:0]  d_arburst, d_awburst, d_rresp, d_bresp;
 
+`endif
     // CP 适配器 → 主 0
     cp_mem_adapter u_cp_ad (
         .clk      (clk           ), 
@@ -530,21 +576,43 @@ module gpu_system #(
     assign a_araddr[3] = g_araddr;
     assign a_arlen[3] = g_arlen;
     assign a_rready[3] = g_rready && !g_arwide;
-    gemm_engine #(.WIDE_GEMV(WIDE_GEMV), .PIPE_GEMV(PIPE_GEMV), .WIDE_GEMM(WIDE_GEMM)) u_gemm (
-        .clk(clk), .rst(fabric_rst),
-        .cmd_valid(cp_eng_valid && select_gemm), .cmd_ready(gemm_ready),
-        .cmd_wvalid(cp_eng_wvalid && select_gemm),
-        .cmd_wdata(cp_eng_wdata), .cmd_wlast(cp_eng_wlast),
-        .err_clr(cp_eng_err_clr[1]), .status(gemm_status), .error(gemm_error),
-        .m_arvalid(g_arvalid), .m_arready(g_arwide ? v_arready : a_arready[3]),
-        .m_araddr(g_araddr), .m_arlen(g_arlen), .m_arwide(g_arwide),
-        .m_rvalid(g_arwide ? v_rvalid : a_rvalid[3]), .m_rready(g_rready),
-        .m_rdata(g_arwide ? d_rdata : {32'b0,a_rdata[3]}),
-        .m_rresp(g_arwide ? d_rresp : a_rresp[3]), .m_rlast(g_arwide ? d_rlast : a_rlast[3]),
-        .m_awvalid(a_awvalid[3]), .m_awready(a_awready[3]), .m_awaddr(a_awaddr[3]),
-        .m_wvalid(a_wvalid[3]), .m_wready(a_wready[3]), .m_wdata(a_wdata[3]),
-        .m_bvalid(a_bvalid[3]), .m_bready(a_bready[3]), .m_bresp(a_bresp[3])
-    );
+    if (HAS_GEMM) begin : g_gemm
+        gemm_engine #(.WIDE_GEMV(WIDE_GEMV), .PIPE_GEMV(PIPE_GEMV), .WIDE_GEMM(WIDE_GEMM)) u_gemm (
+            .clk(clk), .rst(fabric_rst),
+            .cmd_valid(cp_eng_valid && select_gemm), .cmd_ready(gemm_ready),
+            .cmd_wvalid(cp_eng_wvalid && select_gemm),
+            .cmd_wdata(cp_eng_wdata), .cmd_wlast(cp_eng_wlast),
+            .err_clr(cp_eng_err_clr[1]), .status(gemm_status), .error(gemm_error),
+            .m_arvalid(g_arvalid), .m_arready(g_arwide ? v_arready : a_arready[3]),
+            .m_araddr(g_araddr), .m_arlen(g_arlen), .m_arwide(g_arwide),
+            .m_rvalid(g_arwide ? v_rvalid : a_rvalid[3]), .m_rready(g_rready),
+            .m_rdata(g_arwide ? d_rdata : {32'b0,a_rdata[3]}),
+            .m_rresp(g_arwide ? d_rresp : a_rresp[3]), .m_rlast(g_arwide ? d_rlast : a_rlast[3]),
+            .m_awvalid(a_awvalid[3]), .m_awready(a_awready[3]), .m_awaddr(a_awaddr[3]),
+            .m_wvalid(a_wvalid[3]), .m_wready(a_wready[3]), .m_wdata(a_wdata[3]),
+            .m_bvalid(a_bvalid[3]), .m_bready(a_bready[3]), .m_bresp(a_bresp[3])
+        );
+    end else begin : g_no_gemm
+`ifdef VERILATOR
+        // The arbiter still exposes the fourth master's response ports.
+        wire _unused_gemm = &{1'b0, a_arready[3], a_rvalid[3], a_rlast[3],
+                              a_rdata[3], a_rresp[3], a_awready[3], a_wready[3],
+                              a_bvalid[3], a_bresp[3], v_arready, v_rvalid};
+`endif
+        assign gemm_ready = 1'b0;
+        assign gemm_status = '0;
+        assign gemm_error = '0;
+        assign g_arvalid = 1'b0;
+        assign g_arwide = 1'b0;
+        assign g_araddr = '0;
+        assign g_arlen = '0;
+        assign g_rready = 1'b0;
+        assign a_awvalid[3] = 1'b0;
+        assign a_awaddr[3] = '0;
+        assign a_wvalid[3] = 1'b0;
+        assign a_wdata[3] = '0;
+        assign a_bready[3] = 1'b0;
+    end
 
     // 2D 独占 B 口写通道，与矩阵引擎共享读通道。
 
@@ -615,17 +683,28 @@ module gpu_system #(
         .m_bvalid(m_bvalid), .m_bready(m_bready), .m_bresp(m_bresp)
     );
 
+`ifndef GPU_EXTERNAL_AXI
     wire [31:0] ddr_araddr = loc_addr(m_araddr[31:0]);
     wire [31:0] ddr_awaddr = loc_addr(m_awaddr[31:0]);
+`endif
     // One outstanding burst on B. Round robin on ties, keep the owner
     // through RLAST. Backpressure on one reader cannot consume the other's data.
     logic b_owner_gemv, b_read_busy;
+`ifndef GPU_EXTERNAL_AXI
     wire b_arready, b_rvalid;
+    wire b_arvalid, b_rready;
+    wire [7:0] b_arlen;
+    wire [31:0] b_araddr;
+`endif
     wire select_v = v_arvalid && (!d_arvalid || !b_owner_gemv);
-    wire b_arvalid = !b_read_busy && (v_arvalid || d_arvalid);
-    wire [7:0] b_arlen = select_v ? g_arlen : d_arlen;
-    wire [31:0] ddr_daraddr = loc_addr(select_v ? g_araddr : d_araddr);
-    wire b_rready = b_owner_gemv ? v_rready : d_rready;
+    assign b_arvalid = !b_read_busy && (v_arvalid || d_arvalid);
+    assign b_arlen = select_v ? g_arlen : d_arlen;
+    assign b_araddr = select_v ? g_araddr : d_araddr;
+`ifdef GPU_EXTERNAL_AXI
+    assign b_arsize = select_v ? 3'd3 : d_arsize;
+    assign b_arburst = select_v ? 2'b01 : d_arburst;
+`endif
+    assign b_rready = b_owner_gemv ? v_rready : d_rready;
     assign d_arready = !b_read_busy && !select_v && b_arready;
     assign v_arready = !b_read_busy && select_v && b_arready;
     assign d_rvalid = b_rvalid && !b_owner_gemv;
@@ -639,6 +718,8 @@ module gpu_system #(
             b_read_busy <= 1;
         end else if (b_rvalid && b_rready && d_rlast) b_read_busy <= 0;
     end
+`ifndef GPU_EXTERNAL_AXI
+    wire [31:0] ddr_daraddr = loc_addr(b_araddr);
     wire [31:0] ddr_dawaddr = loc_addr(d_awaddr);
     wire [31:0] ddr_haaddr = loc_addr(ram_addr);
 
@@ -706,4 +787,5 @@ module gpu_system #(
         .ctr_unmapped    (ctr_unmapped     )
     );
 
+`endif
 endmodule

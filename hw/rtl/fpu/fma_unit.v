@@ -8,7 +8,8 @@
 
 /* verilator lint_off UNUSEDSIGNAL */
 module fma_unit #(
-    parameter ID_WIDTH = 5
+    parameter ID_WIDTH = 5,
+    parameter USE_DSP = 0
 )(
     input  wire                clk        ,
     input  wire                rst        ,
@@ -128,6 +129,7 @@ module fma_unit #(
 
     wire p_sign = a_sign ^ b_sign;
 
+    wire [67:0] cout2, s;
     wire signed [67:0] multiplicand_ext = {36'd0, {8'd0, a_sig}};
     wire signed [34:0] multiplier_ext   = {2'b0, {8'd0, b_sig}, 1'b0};
 
@@ -135,8 +137,6 @@ module fma_unit #(
     wire [16:0] switch_outputs [0:67];
     wire [13:0] cout_group [0:67];
     wire  cout  [0:67];
-    wire [67:0] cout2;
-    wire [67:0] s;
 
     genvar gi;
     generate
@@ -188,6 +188,10 @@ module fma_unit #(
             assign cout2[gl] = cout[gl];
         end
     endgenerate
+
+    // On FPGA a full unsigned significand product fits exactly in 48
+    // bits. Keep the same stage boundary and all subsequent rounding.
+    (* use_dsp = "yes" *) wire [47:0] dsp_product = a_sig * b_sig;
 
     // Stage0 流水寄存器
     reg                p0_valid;
@@ -343,8 +347,8 @@ module fma_unit #(
                 p0_is_special  <= is_special;
                 p0_sp_result   <= sp_result;
                 p0_sp_fflags   <= sp_fflags;
-                p0_s           <= s;
-                p0_cout2       <= cout2;
+                p0_s           <= USE_DSP ? {20'b0, dsp_product} : s;
+                p0_cout2       <= USE_DSP ? 68'b0 : cout2;
                 p0_p_exp       <= p_exp;
                 p0_c_lsb       <= c_lsb;
                 p0_c_sig       <= c_sig;

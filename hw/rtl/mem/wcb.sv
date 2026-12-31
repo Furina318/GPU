@@ -53,7 +53,6 @@ module wcb #(
     logic                    vld      [ENTRIES];
     logic [26:0]             line_mem [ENTRIES];
     logic [WORDS-1:0]        ok_mem   [ENTRIES];      // 本缓冲写过的字
-    logic [WORDS-1:0][31:0]  dat_mem  [ENTRIES];
 
     logic [IDX_W:0]          cnt;                     // 有效项数
 
@@ -75,7 +74,6 @@ module wcb #(
         out_valid = 1'b0;
         out_line  = '0;
         out_wen   = '0;
-        out_wdata = '0;
         for (oi = 0; oi < ENTRIES; oi = oi + 1) begin
             if (vld[oi] && !found) begin
                 found     = 1'b1;
@@ -83,7 +81,6 @@ module wcb #(
                 out_idx   = IDX_W'(oi);
                 out_line  = line_mem[oi];
                 out_wen   = ok_mem[oi];
-                out_wdata = dat_mem[oi];
             end
         end
     end
@@ -113,33 +110,35 @@ module wcb #(
 
     assign wr_ready = hit_found || free_found;
 
-    // ---- 读旁路 ----
-    always_comb begin : read_bypass
-        integer ri;
-        rd_hit  = 1'b0;
-        rd_data = '0;
-        for (ri = 0; ri < ENTRIES; ri = ri + 1) begin
-            if (vld[ri] && (line_mem[ri] == rd_line) &&
-                ((rd_wen & ~ok_mem[ri]) == '0)) begin
-                rd_hit  = 1'b1;
-                rd_data = dat_mem[ri];
+    // Select addresses before reading data so each word bank has one
+    // write port and asynchronous reads. vld/ok_mem guard all stale data.
+    logic [IDX_W-1:0] rd_idx, mg_idx;
+    wire [IDX_W-1:0] wr_idx = hit_found ? hit_idx : free_idx;
+    always_comb begin
+        rd_idx = '0;
+        rd_hit = 0;
+        mg_idx = '0;
+        mg_mask = '0;
+        for (int i = 0; i < ENTRIES; i++) begin
+            if (vld[i] && line_mem[i] == rd_line) begin
+                rd_idx = IDX_W'(i);
+                rd_hit = (rd_wen & ~ok_mem[i]) == '0;
+            end
+            if (vld[i] && line_mem[i] == mg_line) begin
+                mg_idx = IDX_W'(i);
+                mg_mask = ok_mem[i];
             end
         end
     end
-
-    // ---- 读合并:内存回来的行 + 本缓冲更新的字 ----
-    always_comb begin : read_merge
-        integer mi;
-        mg_data_out = mg_data_in;
-        mg_mask = '0;
-        for (mi = 0; mi < ENTRIES; mi = mi + 1) begin
-            if (vld[mi] && (line_mem[mi] == mg_line)) begin
-                mg_mask = ok_mem[mi];
-                for (int wi = 0; wi < WORDS; wi = wi + 1)
-                    if (ok_mem[mi][wi])
-                        mg_data_out[wi] = dat_mem[mi][wi];
-            end
+    for (genvar w = 0; w < WORDS; w++) begin : bank
+        (* ram_style = "distributed" *) logic [31:0] data [0:ENTRIES-1];
+        always_ff @(posedge clk) begin
+            if (wr_valid && wr_ready && (!hit_found || wr_wen[w]))
+                data[wr_idx] <= wr_wdata[w];
         end
+        assign out_wdata[w] = out_valid ? data[out_idx] : '0;
+        assign rd_data[w] = rd_hit ? data[rd_idx] : '0;
+        assign mg_data_out[w] = mg_mask[w] ? data[mg_idx] : mg_data_in[w];
     end
 
     // ---- 状态 ----
@@ -148,7 +147,9 @@ module wcb #(
     assign do_alloc  = wr_valid && wr_ready && !hit_found;
     assign do_remove = out_valid && out_ready;
     assign empty     = (cnt == '0);
-    assign full      = !free_found;
+    // Full depends only on registered occupancy. The optional sparse
+    // drain policy uses it to decide out_ready in this same cycle.
+    assign full      = cnt == (IDX_W+1)'(ENTRIES);
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -156,7 +157,6 @@ module wcb #(
                 vld[i]      <= 1'b0;
                 line_mem[i] <= '0;
                 ok_mem[i]   <= '0;
-                dat_mem[i]  <= '0;
             end
             cnt        <= '0;
         end else begin
@@ -166,7 +166,6 @@ module wcb #(
                 if (hit_found) begin
                     for (int wi = 0; wi < WORDS; wi = wi + 1) begin
                         if (wr_wen[wi]) begin
-                            dat_mem[hit_idx][wi] <= wr_wdata[wi];
                             ok_mem[hit_idx][wi]  <= 1'b1;
                         end
                     end
@@ -174,7 +173,6 @@ module wcb #(
                     vld[free_idx]      <= 1'b1;
                     line_mem[free_idx] <= wr_line;
                     for (int wi = 0; wi < WORDS; wi = wi + 1) begin
-                        dat_mem[free_idx][wi] <= wr_wdata[wi];
                         ok_mem[free_idx][wi]  <= wr_wen[wi];
                     end
                 end

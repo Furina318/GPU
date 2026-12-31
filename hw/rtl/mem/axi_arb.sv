@@ -15,7 +15,8 @@ module axi_arb #(
     parameter int ADDR_W = 32,
     parameter int DATA_W = 32,
     parameter int ID_W   = 4,
-    parameter int LEN_W  = 8
+    parameter int LEN_W  = 8,
+    parameter bit MULTI_READ = 1'b0
 ) (
     input  wire                 clk,
     input  wire                 rst,
@@ -89,6 +90,17 @@ module axi_arb #(
 
     logic          r_locked, w_locked; // 地址首次展示后到握手前保留授予
 
+    // Tiny has one external AXI ID. Remember each accepted owner through
+    // RLAST, independently of the next (possibly backpressured) AR grant.
+    logic [2:0] r_count;
+    logic [1:0] r_head, r_tail;
+    logic [MW-1:0] owners [4];
+    wire [MW-1:0] r_owner = MULTI_READ ? owners[r_head] : r_sel;
+    wire r_space = MULTI_READ ? r_count < 4 : !r_busy;
+    wire r_push = m_arvalid && m_arready;
+    wire r_pop = m_rvalid && m_rready && m_rlast;
+    assign r_busy = |r_count;
+
     // CP 优先, 其余轮转(从上次被服务的 r_sel 之后开始)
     always_comb begin : r_pick
         integer k;
@@ -112,29 +124,29 @@ module axi_arb #(
         end
     end
 
-    assign m_arvalid = !r_busy && s_arvalid[r_nxt];
+    assign m_arvalid = r_space && s_arvalid[r_nxt];
     assign m_araddr  = s_araddr[r_nxt];
     assign m_arlen   = s_arlen[r_nxt];
     assign m_arsize  = s_arsize[r_nxt];
     assign m_arburst = s_arburst[r_nxt];
-    assign m_arid    = ID_W'(r_nxt);
+    assign m_arid    = MULTI_READ ? '0 : ID_W'(r_nxt);
 
     always_comb begin : r_ready
         integer i;
         for (i = 0; i < NUM_M; i = i + 1)
-            s_arready[i] = (!r_busy) && (i[MW-1:0] == r_nxt) && m_arready;
+            s_arready[i] = r_space && (i[MW-1:0] == r_nxt) && m_arready;
     end
 
     always_comb begin : r_out
         integer i;
         for (i = 0; i < NUM_M; i = i + 1) begin
-            s_rvalid[i] = r_busy && (i[MW-1:0] == r_sel) && m_rvalid;
+            s_rvalid[i] = r_busy && (i[MW-1:0] == r_owner) && m_rvalid;
             s_rdata[i]  = m_rdata;
             s_rresp[i]  = m_rresp;
             s_rlast[i]  = m_rlast;
         end
     end
-    assign m_rready = r_busy && s_rready[r_sel];
+    assign m_rready = r_busy && s_rready[r_owner];
 
     // ------------------------------------------------------------------
     //  写通道
@@ -202,7 +214,9 @@ module axi_arb #(
     // ------------------------------------------------------------------
     always_ff @(posedge clk) begin
         if (rst) begin
-            r_busy    <= 1'b0;
+            r_count <= 0;
+            r_head <= 0;
+            r_tail <= 0;
             r_sel     <= '0;
             r_locked  <= 1'b0;
             w_busy    <= 1'b0;
@@ -213,14 +227,13 @@ module axi_arb #(
         end else begin
             // ---- 读 ----
             r_locked <= m_arvalid && !m_arready;
-            if (!r_busy) begin
-                if (m_arvalid) r_sel <= r_nxt;
-                if (m_arvalid && m_arready) begin
-                    r_busy <= 1'b1;
-                end
-            end else if (m_rvalid && m_rready && m_rlast) begin
-                r_busy <= 1'b0;
+            if (m_arvalid) r_sel <= r_nxt;
+            r_count <= r_count + 3'(r_push) - 3'(r_pop);
+            if (r_push) begin
+                owners[r_tail] <= r_nxt;
+                r_tail <= r_tail + 1'b1;
             end
+            if (r_pop) r_head <= r_head + 1'b1;
 
             // ---- 写 ----
             w_locked <= m_awvalid && !m_awready;

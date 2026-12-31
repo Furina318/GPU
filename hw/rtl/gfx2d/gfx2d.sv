@@ -7,7 +7,8 @@
 // ============================================================================
 
 module gfx2d #(
-    parameter int DATA_W = 32
+    parameter int DATA_W = 32,
+    parameter bit HAS_DRAW = 1'b1
 ) (
     input  wire        clk,
     input  wire        rst,
@@ -134,7 +135,7 @@ module gfx2d #(
         .tex_filter (tex_filter)
     );
 
-    gfx2d_cmd u_cmd (
+    gfx2d_cmd #(.HAS_DRAW(HAS_DRAW)) u_cmd (
         .clk         (clk),
         .rst         (rst),
         .cmd_valid   (cmd_valid),

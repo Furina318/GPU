@@ -96,7 +96,7 @@ module cmd_cache #(
     function automatic logic [CACHE_SIZE-1:0] span_mask(input logic [IDX_W-1:0] s,
                                                         input logic [LINE_W:0] len);
         integer i;
-        logic [LINE_W:0] rel;
+        logic [IDX_W-1:0] rel;
         begin
             span_mask = '0;
             if (len >= (LINE_W+1)'(CACHE_SIZE)) begin
@@ -104,8 +104,8 @@ module cmd_cache #(
             end
             else begin
                 for (i = 0; i < CACHE_SIZE; i = i + 1) begin
-                    rel = (LINE_W+1)'((i + CACHE_SIZE - int'(s)) % CACHE_SIZE);
-                    span_mask[i] = (rel < len);
+                    rel = IDX_W'((i + CACHE_SIZE - int'(s)) % CACHE_SIZE);
+                    span_mask[i] = (rel < len[IDX_W-1:0]);
                 end
             end
         end

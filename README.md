@@ -145,6 +145,8 @@ make -C sim/run-sim run ARGS="--scene gfx2d --frames 60"                    # 2D
 | `hw/rtl/cp/` | CP:命令译码、寄存器、AXI4-Lite 从口、CRC、22 态 FSM;`cp.md` 是设计说明 |
 | `hw/rtl/mem/` | 指令/共享 SRAM、行读写 + 写合并、区域解码、AXI 仲裁、CP 访存适配、性能计数 |
 | `hw/rtl/fpu/` | FPU(译码、FMA、除法、格式转换、仲裁) |
+| [`hw/tiny-rtl/`](hw/tiny-rtl/README.md) | FPGA 单 SM 外设，含共享执行单元、INT8 矩阵引擎及精简 2D |
+| [`fpga/zynq/`](fpga/zynq/README.md) | XC7Z020 参考工程，含 PS7、SmartConnect、复位、DDR 地址窗口和 Vivado 实现脚本 |
 | `hw/rtl/gfx2d/` | 最小 2D 引擎:`SET_REG`/`FILL`/`BLIT`/`DRAW`/`FLUSH`、ARGB8888/RGB565、字节 strobe、8×32B ROP、AXI4 读/写;`gfx2d` 与 GEMV 共享 64-bit 读通道 |
 | `sim/simulator/` | C++ 全系统模拟器:参考模型(`src/`、`shader/`、`2D-engine/`、`3D-engine/`)、内核校验、demo、调试器 |
 | `sim/run-sim/` | RTL 全系统仿真:Verilator 测试台把 CP + 2×SM + GEMM + 2D 引擎 + 内存子系统连起来跑 `sw/kernels/*.S` |

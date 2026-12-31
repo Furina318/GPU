@@ -12,7 +12,9 @@ module cp import cp_pkg::*; #(
     parameter logic [31:0] QUEUE_BASE_DEF = `CMD_QUEUE_BASE,
     parameter logic [31:0] QUEUE_SIZE_DEF = `CMD_QUEUE_SIZE,
     parameter bit          HAS_GEMM       = 1'b1,
-    parameter int          LINE_WORDS     = 16                 // 64B 行
+    parameter int          LINE_WORDS     = 16,                 // 64B 行
+    parameter bit          SINGLE_SM      = 1'b0,
+    parameter bit          HAS_DRAW       = 1'b1
 ) (
     input  wire         clk            ,
     input  wire         rst            ,
@@ -298,6 +300,10 @@ module cp import cp_pkg::*; #(
     function automatic logic [31:0] cmd_addr(input logic [11:0] i);
         return head + {20'h0, i} * 32'd4;      // 命令第 i 个字的全局地址
     endfunction
+
+    // Vivado 2024.1 requires a named vector for part selects on function results.
+    wire [31:0] cmd_addr_i = cmd_addr(idx);
+    wire [31:0] cmd_word_i = line_word(cmd_addr_i);
     /* verilator lint_on UNUSEDSIGNAL */
 
     // LAUNCH 的前置条件
@@ -528,35 +534,18 @@ module cp import cp_pkg::*; #(
     wire door_repub = doorbell_evt & ~tail_seen & (tail != head);
 
     // 发布范围的上界必须是"最后一个被改写的字节所在行 + 1"(开区间)
-    wire [31:6] tail_adv_end = 26'(((ext_wdata - 32'd1) >> 6) + 32'd1);   // 行号, 开区间
-    wire [31:6] repub_end    = 26'(((tail      - 32'd1) >> 6) + 32'd1);   // 行号, 开区间
+    // Round the line numbers up directly, without cascading a 32-bit
+    // subtract and a second increment into the cache range decoder.
+    wire [31:6] tail_adv_end = ext_wdata[31:6] + 26'(|ext_wdata[5:0]);
+    wire [31:6] repub_end    = tail[31:6] + 26'(|tail[5:0]);
 
     assign reset_engines = cp_reset_evt;
     assign cc_inval_all = cp_reset_evt | head_wr | base_wr | size_wr | tail_bad;
-
-    always_comb begin
-        cc_pub   = 1'b0;
-        cc_pub_s = tail_pub;
-        cc_pub_e = tail_pub;
-        if (tail_adv) begin
-            cc_pub   = 1'b1;
-            cc_pub_s = tail_pub;
-            cc_pub_e = tail_adv_end;
-        end
-        else if (door_repub) begin
-            cc_pub   = 1'b1;
-            cc_pub_s = head[31:6];
-            cc_pub_e = repub_end;
-        end
-        else if (cc_inval_all) begin
-            // 这几类只全片失效,不预热;预热留给随后的 TAIL/DOORBELL 发布。
-            if (tail_bad) begin
-                cc_pub_s = head[31:6];
-                cc_pub_e = repub_end;
-                cc_pub   = (head != tail);
-            end
-        end
-    end
+    // The cache ignores endpoints when idle. Select between just the two
+    // active ranges, without a third mux level for the idle state.
+    assign cc_pub = tail_adv || door_repub || (tail_bad && head != tail);
+    assign cc_pub_s = tail_adv ? tail_pub : head[31:6];
+    assign cc_pub_e = tail_adv ? tail_adv_end : repub_end;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -860,24 +849,24 @@ module cp import cp_pkg::*; #(
             // ── 取第 idx 个字。行没命中就先读整行,读完回本态重来(不是跳过) ──────
             // idx=0/1 时顺手抽命令头;idx=1 这一拍同时充当"长度/队列边界"的检查点。
             ST_LOADW: begin
-                if (!line_hit(cmd_addr(idx))) begin
-                    scratch2       <= {cmd_addr(idx)[31:6], 6'b0};
+                if (!line_hit(cmd_addr_i)) begin
+                    scratch2       <= {cmd_addr_i[31:6], 6'b0};
                     mop            <= OP_RD_LINE;
                     req_sent       <= 1'b0;
                     cp_ret_state   <= ST_LOADW;
                     cp_state       <= ST_MEM;
                 end
                 else begin
-                    cmd_w[idx[3:0]] <= line_word(cmd_addr(idx));
+                    cmd_w[idx[3:0]] <= cmd_word_i;
                     if (idx == 12'h0) begin
-                        len_q   <= line_word(cmd_addr(idx))[31:16];
-                        flags_q <= line_word(cmd_addr(idx))[15:8];
-                        op_q    <= line_word(cmd_addr(idx))[7:0];
+                        len_q   <= cmd_word_i[31:16];
+                        flags_q <= cmd_word_i[15:8];
+                        op_q    <= cmd_word_i[7:0];
                         idx     <= 12'h1;
                     end
                     else begin      // idx == 1:抽 sig/wait, 顺带做原 ST_LENCHK 的长度/队列边界校验
-                        sig_q  <= line_word(cmd_addr(idx))[31:16];
-                        wait_q <= line_word(cmd_addr(idx))[15:0];
+                        sig_q  <= cmd_word_i[31:16];
+                        wait_q <= cmd_word_i[15:0];
                         if (len_q < 16'd2) begin                 // 任何命令至少 2 字
                             cp_err_we      <= 1'b1;
                             cp_err_we_data <= CPERR_CMD;
@@ -910,15 +899,15 @@ module cp import cp_pkg::*; #(
                     w2_q <= cmd_w[4'd2]; w3_q <= cmd_w[4'd3]; w4_q <= cmd_w[4'd4][3:0];
                     cp_state   <= ST_DECODE;
                 end
-                else if (!line_hit(cmd_addr(idx))) begin
-                    scratch2 <= {cmd_addr(idx)[31:6], 6'b0};
+                else if (!line_hit(cmd_addr_i)) begin
+                    scratch2 <= {cmd_addr_i[31:6], 6'b0};
                     mop      <= OP_RD_LINE;
                     req_sent <= 1'b0;
                     cp_ret_state   <= ST_LOADW2;
                     cp_state       <= ST_MEM;
                 end
                 else begin
-                    cmd_w[idx[3:0]] <= line_word(cmd_addr(idx));
+                    cmd_w[idx[3:0]] <= cmd_word_i;
                     idx        <= idx + 12'h1;
                 end
             end
@@ -931,8 +920,11 @@ module cp import cp_pkg::*; #(
                     ev_cp_error    <= 1'b1; 
                     cp_state       <= ST_ERR;
                 end
-                else if (!HAS_GEMM && (dec_engine == ENG_GEMM)) begin
-                    // No accelerator attached: never forward GEMM words to 2D.
+                else if ((!HAS_GEMM && dec_engine == ENG_GEMM) ||
+                         (!HAS_DRAW && (op_q == `CMD_2D_DRAW || op_q >= `CMD_2D_DRAW_INDEXED && op_q <= `CMD_2D_SET_PALETTE)) ||
+                         (SINGLE_SM && op_q == `CMD_LOAD_KERNEL && !w4_q[0]) ||
+                         (SINGLE_SM && op_q == `CMD_LAUNCH && w3_q[7:0] > `WARPS_PER_SM)) begin
+                    // Reject absent engines and SM slots before waiting or dispatching.
                     cp_err_we      <= 1'b1;
                     cp_err_we_data <= CPERR_CMD;
                     ev_cp_error    <= 1'b1;
@@ -1096,7 +1088,8 @@ module cp import cp_pkg::*; #(
                         load_bank    <= ~active_bank;   // 写非活跃 bank
                         load_src     <= w2_q;
                         load_last_idx <= 12'(image_words - 13'd1);
-                        load_sm_mask <= w4_q[1:0];
+                        // A broadcast image also works on a one-SM device.
+                        load_sm_mask <= SINGLE_SM ? 2'b01 : w4_q[1:0];
                         idx          <= 12'h0;
                         crc_init     <= 1'b1;
                         // 行双缓冲: 读引擎从 0 行开始, 写侧从 buffer0 开始
@@ -1165,17 +1158,17 @@ module cp import cp_pkg::*; #(
                     cp_ret_state  <= ST_PARAMS;
                     cp_state      <= ST_MEM;
                 end
-                else if (!line_hit(cmd_addr(idx))) begin
-                    scratch2       <= {cmd_addr(idx)[31:6], 6'b0};
+                else if (!line_hit(cmd_addr_i)) begin
+                    scratch2       <= {cmd_addr_i[31:6], 6'b0};
                     mop            <= OP_RD_LINE;
                     req_sent       <= 1'b0;
                     cp_ret_state   <= ST_PARAMS;              // 取回行后重来这一步
                     cp_state       <= ST_MEM;
                 end
                 else begin
-                    scratch       <= line_word(cmd_addr(idx));
+                    scratch       <= cmd_word_i;
                     scratch2      <= params_dst + {18'h0, (idx - 12'd4), 2'b00};
-                    mem_wr_data_q <= line_word(cmd_addr(idx));
+                    mem_wr_data_q <= cmd_word_i;
                     mop           <= OP_WR_WORD;
                     req_sent      <= 1'b0;
                     idx           <= idx + 12'h1;

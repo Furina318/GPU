@@ -18,8 +18,8 @@ DISPLAY_MODE ?= off
 FULLSCREEN ?= 0
 SCALE ?= 2
 CHAR_DELAY_MS ?= 25
-OPS ?= columns
-SCHEDULE ?= pipeline
+OPS ?= $(if $(filter tiny,$(BACKEND)),multi,columns)
+SCHEDULE ?= $(if $(filter tiny,$(BACKEND)),batch,pipeline)
 NORM ?= strict
 DIV_SLOTS ?= 2
 SM_FLAGS = --schedule $(SCHEDULE) --ops $(OPS) --norm $(NORM) $(if $(filter 1,$(CACHE_FFN)),--cache-ffn)
@@ -42,11 +42,14 @@ TinyGPT（Tiny-AI） · 在 sw/ai 中执行以下命令，仓库根目录可用 
   依赖 Python 3、Make、cpp、C++17 和 Linux Kconfig 的 conf。RTL 另需 Verilator
   make test-sm                       # 指令模拟器，检查固定权重、输入边界和显示
   make check-sm-rtl-debug            # RTL，4 个输入 ID → 2 个新 ID，检查末尾的 PASS
+  make check-tiny-debug              # Zynq 单 SM RTL，同一组调试输入
 
 已有导出模型，看到提示后输入英文（如 Once upon a time）并按 Enter
   make setup-infer                   # 缺少 tokenizers 时安装分词依赖，不下载权重
   make infer                         # 贪心续写，v1 默认生成 16 个新 token
   make infer BACKEND=rtl TOKENS=1    # 用 RTL 试一个新 token，首次构建和预填充需等待
+  make check-tiny CASE=prompt0       # 用单 SM RTL 核对已导出模型的完整推理
+  make infer BACKEND=tiny TOKENS=2   # 单 SM、4 warp，使用 Zynq 地址窗口
   make -s story STREAM=1 TOKENS=8    # 采样续写，逐步显示。省略 TOKENS 时生成 48 个
   make sdl                           # SDL2 窗口，默认 32 个，Enter 提交，Esc 退出
   python3 infer.py --prompt 'Once' --tokens 2 --verify   # 指定输入并核对结果
@@ -276,3 +279,14 @@ bench-norm-add: sim rtl-add
 .PHONY: bench-quant
 bench-quant: rtl
 	$(PYTHON) bench_quant.py --rtl $(RTL_BIN)
+
+.PHONY: tiny check-tiny-debug check-tiny
+tiny: sim
+	$(MAKE) -C ../../hw/tiny-rtl tinygpt
+
+check-tiny-debug: tiny
+	$(MAKE) -C $(SIM) test-tinygpt
+	$(PYTHON) infer.py --backend tiny --no-build --fixture --verify --model $(SIM)/build/tinygpt/debug
+
+check-tiny: tiny
+	$(PYTHON) infer.py --backend tiny --no-build --fixture --verify --model "$(MODEL)"

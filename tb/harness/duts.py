@@ -419,6 +419,73 @@ DUTS: dict[str, Dut] = {
 }
 
 
+# The same functional tests exercise the FPGA memories and DSP products.
+TINY_DIR = RTL_DIR.parent / "tiny-rtl"
+TINY_TENSOR = (TINY_DIR / "tensor/tiny_gemm_bank.sv", TINY_DIR / "tensor/tiny_int8_mul.sv")
+DUTS["tiny_gemm"] = replace(
+    DUTS["gemm"], name="tiny_gemm", sources=(*TINY_TENSOR, *DUTS["gemm"].sources),
+    build_args={sim: ["-DTINY_GEMM"] for sim in ("verilator", "icarus")},
+)
+
+
+DUTS["tiny_fpu"] = replace(
+    DUTS["fpu"], name="tiny_fpu", essential=False,
+    parameters={"ID_WIDTH": 5, "FMA_DSP": 1},
+    sources=tuple(TINY_DIR / "core/fsqrt.sv" if f.name == "fsqrt.v" else f
+                  for f in FPU_ALL_SOURCES),
+)
+
+DUTS["tiny_arb"] = replace(
+    DUTS["axi_arb_stall"], name="tiny_arb", essential=False,
+    parameters={"MULTI_READ": 1}, test_module="tests.mem.test_tiny_arb",
+)
+
+DUTS["tiny_wcb"] = replace(
+    DUTS["global_mem_axi"], name="tiny_wcb",
+    parameters={"GATHER_PARTIAL": 1, "MULTI_READ": 1}, test_module="tests.mem.test_tiny_wcb",
+)
+
+
+DUTS["tiny_mdu"] = Dut(
+    name="tiny_mdu", toplevel="mdu", essential=False,
+    sources=(CORE_DIR / "core_pkg.sv", TINY_DIR / "core/mdu.sv"),
+    include_dirs=RTL_INCLUDES, test_module="tests.core.test_tiny_mdu",
+)
+
+
+TINY_SOURCES = tuple((TINY_DIR / f).resolve() for f in
+                     (TINY_DIR / "sources.f").read_text().splitlines() if f)
+DUTS["tiny_core"] = replace(
+    DUTS["core"], name="tiny_core", toplevel="tiny_core", essential=False,
+    test_module="tests.core.test_core,tests.core.test_tiny_core",
+    sources=TINY_SOURCES[:TINY_SOURCES.index(TINY_DIR / "core/tiny_core.sv") + 1],
+)
+
+
+DUTS["tiny_gpu"] = Dut(
+    name="tiny_gpu", toplevel="tiny_gpu_wrap", essential=False,
+    sources=TINY_SOURCES
+            + (TB_RTL_DIR / "axi_ram_dual.sv", TB_RTL_DIR / "tiny_gpu_wrap.sv"),
+    include_dirs=RTL_INCLUDES, test_module="tests.tensor.test_soc_gemm,tests.tensor.test_tiny_gpu",
+    build_args=DUTS["tiny_gemm"].build_args,
+)
+
+
+DUTS["tiny_gpu_full2d"] = replace(
+    DUTS["tiny_gpu"], name="tiny_gpu_full2d",
+    build_args={"verilator": ["-DTINY_GEMM", "-DTINY_FULL_2D"]},
+)
+
+
+ZYNQ_DIR = TINY_DIR.parents[1] / "fpga/zynq"
+DUTS["tiny_zynq"] = replace(
+    DUTS["tiny_gpu"], name="tiny_zynq",
+    sources=(*DUTS["tiny_gpu"].sources, ZYNQ_DIR / "tiny_window.v", ZYNQ_DIR / "tiny_zynq.v"),
+    test_module=DUTS["tiny_gpu"].test_module + ",tests.tensor.test_zynq",
+    build_args={"verilator": ["-DTINY_GEMM", "-DTINY_ZYNQ_TEST"]},
+)
+
+
 # Replay the complete SM suite with simultaneous FP issue and writeback.
 DUTS["core_fadd"] = replace(DUTS["core"], name="core_fadd", essential=False,
                             parameters={"EXTRA_FADD": 1})

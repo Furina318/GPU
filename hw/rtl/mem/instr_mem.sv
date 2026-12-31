@@ -24,7 +24,8 @@ module instr_mem #(
     output logic [31:0]      fetch_data
 );
     // 两个 16KB bank: 运行中的 kernel 从 fetch_bank 取指, CP 可同时写另一个 bank。
-    logic [31:0] sram [0:1][0:NUM_WORDS-1];
+    // Use the bank as the high address bit so Vivado infers a simple dual-port RAM.
+    logic [31:0] sram [0:2*NUM_WORDS-1];
 
     // 预加载口
     always_ff @(posedge clk) begin
@@ -37,7 +38,7 @@ module instr_mem #(
             if (load_en) begin
                 // 在 load_last 那一拍之前都要保持写, 收到 load_done 后 CP 立刻撤销 en
                 if (load_addr[ADDR_W]) err_ovf <= 1'b1;                    // 越界: 不写
-                else                   sram[load_bank][load_addr[ADDR_W-1:0]] <= load_data;
+                else                   sram[{load_bank, load_addr[ADDR_W-1:0]}] <= load_data;
                 if (load_last) load_done <= 1'b1;
             end
         end
@@ -48,7 +49,7 @@ module instr_mem #(
             fetch_data <= 32'h0000_0000;
         end
         else if (fetch_en) begin
-            fetch_data <= sram[fetch_bank][fetch_addr];
+            fetch_data <= sram[{fetch_bank, fetch_addr}];
         end
     end
 

@@ -55,6 +55,33 @@ class CpTb:
 
 # ─────────────────────────── CP-1:寄存器 ───────────────────────────
 @cocotb.test()
+async def test_axil_address_capture(dut):
+    """并发读写的地址握手后立即改变总线，越界地址不能别名到低 12 位。"""
+    await CpTb(dut).bring_up(timeout_cycles=4096)
+    addr = E.MMIO_TIMEOUT_CYCLES
+    for invalid in (True, False):
+        await FallingEdge(dut.clk)
+        dut.s_bready.value = dut.s_rready.value = 0
+        dut.s_awvalid.value = dut.s_wvalid.value = dut.s_arvalid.value = 1
+        dut.s_awaddr.value = dut.s_araddr.value = addr | (0x1000 if invalid else 0)
+        dut.s_wstrb.value = 15
+        dut.s_wdata.value = 128
+        assert dut.s_awready.value and dut.s_wready.value and dut.s_arready.value
+        await FallingEdge(dut.clk)
+        dut.s_awvalid.value = dut.s_wvalid.value = dut.s_arvalid.value = 0
+        dut.s_awaddr.value = dut.s_araddr.value = 0 if invalid else 0x1000
+        dut.s_wstrb.value = 0
+        for _ in range(3):
+            await FallingEdge(dut.clk)
+        assert dut.s_bvalid.value and dut.s_rvalid.value
+        assert int(dut.s_bresp.value) == int(dut.s_rresp.value) == (2 if invalid else 0)
+        assert int(dut.s_rdata.value) == (0 if invalid else 128)
+        dut.s_bready.value = dut.s_rready.value = 1
+        await FallingEdge(dut.clk)
+        assert await E.axil_read(dut, addr) == (4096 if invalid else 128)
+
+
+@cocotb.test()
 async def test_mmio_registers(dut):
     """CMDS §7 的寄存器表:复位值、只读、写任意值清零、CP_STATUS 三条位。"""
     sb = Scoreboard("mmio")

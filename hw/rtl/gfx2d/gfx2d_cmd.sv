@@ -15,7 +15,7 @@
 //    * BLIT 的翻转发生在目标坐标，源地址按目标 dx/dy 反推。
 // ============================================================================
 
-module gfx2d_cmd (
+module gfx2d_cmd #(parameter bit HAS_DRAW = 1'b1) (
     input  wire        clk,
     input  wire        rst,
 
@@ -448,14 +448,22 @@ module gfx2d_cmd (
     // The pipe holds its output through target reads, blend and ROP stalls.
     assign d_ready = rop_wr_ready && ((state == S_DRAW_PIX && blend_q == 0) ||
                                       state == S_DRAW_BLEND);
-    gfx2d_raster u_raster (
-        .clk, .rst(rst || state == S_ERROR), .start(state == S_DRAW_SETUP),
-        .vbuf, .width(fb_width), .height(fb_height), .base(fb_base),
-        .stride(stride_eff32), .rgb565(fb_format == 8'd1), .blend(blend_q != 0),
-        .clip_en(param_mem[3][0]), .scissor_x, .scissor_y, .scissor_w, .scissor_h,
-        .valid(d_valid), .ready(d_ready), .pixel_addr(d_cur_addr),
-        .pixel(d_pix_rgba), .done(d_done)
-    );
+    if (HAS_DRAW) begin : g_raster
+        gfx2d_raster u_raster (
+            .clk, .rst(rst || state == S_ERROR), .start(state == S_DRAW_SETUP),
+            .vbuf, .width(fb_width), .height(fb_height), .base(fb_base),
+            .stride(stride_eff32), .rgb565(fb_format == 8'd1), .blend(blend_q != 0),
+            .clip_en(param_mem[3][0]), .scissor_x, .scissor_y, .scissor_w, .scissor_h,
+            .valid(d_valid), .ready(d_ready), .pixel_addr(d_cur_addr),
+            .pixel(d_pix_rgba), .done(d_done)
+        );
+    end else begin : g_no_raster
+        assign d_valid = 0;
+        assign d_done = 0;
+        assign d_cur_addr = '0;
+        assign d_pix_rgba = '0;
+        wire _unused_raster = &{1'b0, d_ready, vbuf[0]};
+    end
 
     // ------------------------------------------------------------------
     // BLIT 的几何/格式校验与起始地址(组合)
@@ -906,7 +914,7 @@ module gfx2d_cmd (
                             end
                         end
                         OP_DRAW: begin
-                            if (cmd_len == 16'd8) begin
+                            if (HAS_DRAW && cmd_len == 16'd8) begin
                                 expected <= 4'd6;
                                 state    <= S_COLLECT;
                             end else begin
@@ -955,7 +963,7 @@ module gfx2d_cmd (
                                         state <= S_EXEC_FILL;
                                     end else if (op_q == OP_BLIT) begin
                                         state <= S_EXEC_BLIT;
-                                    end else if (op_q == OP_DRAW) begin
+                                    end else if (HAS_DRAW && op_q == OP_DRAW) begin
                                         state <= S_EXEC_DRAW;
                                     end else if (op_q == OP_SET_REG) begin
                                         state <= S_EXEC_SET;

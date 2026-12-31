@@ -9,11 +9,15 @@
 //             4B 字是否有效);`flush_req` 等缓冲排空且写通路空闲才回 done。
 //  * 总线错误(`rresp/bresp != OKAY`)分别通过 rsp_err/wr_err 上报。
 //
-//  v1 每 SM 单次在飞:一次只挂一个读/一个写,协议面小;参考模型有 4 项在飞,
-//  这里为了先用最小面积跑通内核(MEM_LSU §9 已登记)。
+//  默认一读一写。MULTI_READ 允许四笔同 ID 读在途，按请求顺序返回。
 // ============================================================================
 
-module global_mem (
+module global_mem #(
+    // Optional short gathering window for sparse SIMT stores. The default
+    // preserves the original immediate drain policy.
+    parameter bit GATHER_PARTIAL = 1'b0,
+    parameter bit MULTI_READ = 1'b0
+) (
     input  wire                    clk,
     input  wire                    rst,
 
@@ -84,17 +88,32 @@ module global_mem (
 
     // ---- WCB ----
     logic                   wcb_wr_ready;
+    /* verilator lint_off UNUSEDSIGNAL */
     logic                   wcb_rd_hit;
     logic [7:0][31:0]       wcb_rd_data;
+    /* verilator lint_on UNUSEDSIGNAL */
     logic [7:0][31:0]       bus_line;         // 总线回来的行(含最后一拍)
     logic [7:0][31:0]       mg_out;
     logic [7:0]             mg_mask, forward_mask, saved_mask;
     logic                   rd_err_seen;
-    logic                   wcb_empty, wcb_full;
+    logic                   wcb_empty;
+    /* verilator lint_off UNUSEDSIGNAL */ // Used by gpu_system's simulation probe
+    logic                   wcb_full;
+    /* verilator lint_on UNUSEDSIGNAL */
     logic                   wcb_out_valid, wcb_out_ready;
     logic [26:0]            wcb_out_line;
     logic [7:0]             wcb_out_wen;
     logic [7:0][31:0]       wcb_out_wdata;
+
+    typedef enum logic [1:0] {
+        W_IDLE, W_AW, W_DATA, W_RESP
+    } wr_state_t;
+
+    wr_state_t      wr_st;
+    logic [26:0]    wr_line_q;
+    logic [7:0]     wr_wen_q;
+    logic [7:0][31:0] wr_data_q;
+    logic [2:0]     wbeat_q;
 
     wcb u_wcb (
         .clk        (clk),
@@ -146,7 +165,21 @@ module global_mem (
     logic [7:0][31:0]   rsp_data_q;
     logic               rsp_err_q;
 
-    assign rd_ready  = (rst_r == R_IDLE);
+    // One pending AR plus ordered responses, four total in Tiny.
+    // Only the oldest line needs a forwarding snapshot. Delay a younger
+    // alias until the queue drains so a hit cannot pass an older miss.
+    logic [2:0] count;
+    logic [1:0] head, tail;
+    logic [26:0] lines [4];
+    logic ar_pending;
+    wire hit = (rd_wen & ~forward_mask) == 0;
+    assign rd_ready = !ar_pending && (count == 0 ||
+                      (MULTI_READ && count < 4 && !hit && !(|forward_mask)));
+    wire accept = rd_valid && rd_ready;
+    wire push = accept && !hit;
+    wire beat = m_rvalid && m_rready;
+    wire pop = beat && m_rlast;
+    assign rst_r = count == 0 ? R_IDLE : m_rready ? R_BEAT : R_AR;
     assign rsp_valid = rsp_vld_q;
     assign rsp_line  = rd_line_q;
     assign rsp_data  = rsp_data_q;
@@ -162,86 +195,78 @@ module global_mem (
     // Include the final beat before latching the response.
     always_comb begin
         bus_line = line_buf;
-        if ((rst_r == R_BEAT) && m_rvalid && !saved_mask[beat_q])
+        if (beat && !saved_mask[beat_q])
             bus_line[beat_q] = m_rdata;
     end
 
-    assign m_arvalid = (rst_r == R_AR);
-    assign m_araddr  = {rd_line_q, 5'b0};
+    assign m_arvalid = ar_pending;
+    assign m_araddr  = {lines[tail - 2'd1], 5'b0};
     assign m_arlen   = 8'd7;
     assign m_arsize  = AXI_SIZE_4B;
     assign m_arburst = AXI_BURST_INC;
     assign m_arid    = 4'd0;
-    assign m_rready  = (rst_r == R_BEAT);
+    assign m_rready = count > {2'b0, ar_pending};
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            rst_r      <= R_IDLE;
-            rd_line_q  <= '0;
-            beat_q     <= '0;
-            line_buf   <= '0;
-            saved_mask <= '0;
-            rd_err_seen <= 1'b0;
-            rsp_vld_q  <= 1'b0;
-            rsp_data_q <= '0;
-            rsp_err_q  <= 1'b0;
+            count <= 0;
+            head <= 0;
+            tail <= 0;
+            ar_pending <= 0;
+            beat_q <= 0;
+            saved_mask <= 0;
+            rd_err_seen <= 0;
+            rsp_vld_q <= 0;
+            rsp_err_q <= 0;
         end else begin
-            rsp_vld_q <= 1'b0;                 // 默认单拍脉冲
-            unique case (rst_r)
-                R_IDLE: begin
-                    if (rd_valid) begin
-                        rd_line_q   <= rd_line;
-                        rd_err_seen <= 1'b0;
-                        if (wcb_rd_hit || ((rd_wen & ~forward_mask) == 0)) begin
-                            rsp_vld_q  <= 1'b1;
-                            rsp_data_q <= wcb_rd_hit ? wcb_rd_data : mg_out;
-                            rsp_err_q  <= 1'b0;
-                        end else begin
-                            saved_mask <= forward_mask;
-                            line_buf   <= mg_out;
-                            rst_r     <= R_AR;
-                        end
-                    end
+            rsp_vld_q <= 0;
+            if (m_arready) ar_pending <= 0;
+            count <= count + 3'(push) - 3'(pop);
+            if (push) begin
+                lines[tail] <= rd_line;
+                tail <= tail + 1'b1;
+                ar_pending <= 1;
+                if (count == 0) begin
+                    saved_mask <= forward_mask;
+                    line_buf <= mg_out;
                 end
-                R_AR: begin
-                    if (m_arready) begin
-                        rst_r  <= R_BEAT;
-                        beat_q <= '0;
-                    end
+            end
+            if (accept && hit) begin
+                rd_line_q <= rd_line;
+                rsp_vld_q <= 1;
+                rsp_data_q <= mg_out;
+                rsp_err_q <= 0;
+            end
+            if (beat) begin
+                if (!saved_mask[beat_q]) line_buf[beat_q] <= m_rdata;
+                if (m_rresp != 0) rd_err_seen <= 1;
+                beat_q <= beat_q + 1'b1;
+                if (m_rlast) begin
+                    head <= head + 1'b1;
+                    rd_line_q <= lines[head];
+                    rsp_vld_q <= 1;
+                    rsp_data_q <= bus_line;
+                    rsp_err_q <= rd_err_seen || (m_rresp != 0);
+                    saved_mask <= 0;
+                    rd_err_seen <= 0;
+                    beat_q <= 0;
                 end
-                R_BEAT: begin
-                    if (m_rvalid) begin
-                        if (!saved_mask[beat_q]) line_buf[beat_q] <= m_rdata;
-                        if (m_rresp != 0) rd_err_seen <= 1'b1;
-                        if (m_rlast) begin
-                            rsp_vld_q  <= 1'b1;
-                            rsp_data_q <= bus_line;
-                            rsp_err_q  <= rd_err_seen || (m_rresp != 2'b00);
-                            rst_r      <= R_IDLE;
-                        end else begin
-                            beat_q <= beat_q + 3'd1;
-                        end
-                    end
-                end
-                default: rst_r <= R_IDLE;
-            endcase
+            end
         end
     end
 
     // ==========================================================================
     //  写通路: WCB → AXI4(AW + 8 拍 W)
     // ==========================================================================
-    typedef enum logic [1:0] {
-        W_IDLE, W_AW, W_DATA, W_RESP
-    } wr_state_t;
-
-    wr_state_t      wr_st;
-    logic [26:0]    wr_line_q;
-    logic [7:0]     wr_wen_q;
-    logic [7:0][31:0] wr_data_q;
-    logic [2:0]     wbeat_q;
-
-    assign wcb_out_ready = (wr_st == W_IDLE);
+    // Bound the delay even under a continuous stream of matching stores.
+    // A full line, a full queue or a barrier always bypasses the timer.
+    logic [3:0] gather_age;
+    always_ff @(posedge clk) begin
+        if (rst || !wcb_out_valid || wcb_out_ready) gather_age <= 0;
+        else if (!(&gather_age)) gather_age <= gather_age + 1'b1;
+    end
+    assign wcb_out_ready = (wr_st == W_IDLE) &&
+        (!GATHER_PARTIAL || flush_req || wcb_full || &wcb_out_wen || &gather_age);
 
     assign m_awvalid = (wr_st == W_AW);
     assign m_awaddr  = {wr_line_q, 5'b0};
@@ -269,7 +294,7 @@ module global_mem (
             wr_err <= 1'b0;
             unique case (wr_st)
                 W_IDLE: begin
-                    if (wcb_out_valid) begin
+                    if (wcb_out_valid && wcb_out_ready) begin
                         wr_line_q <= wcb_out_line;
                         wr_wen_q  <= wcb_out_wen;
                         wr_data_q <= wcb_out_wdata;
@@ -303,6 +328,6 @@ module global_mem (
         else if (flush_done)         flush_seen <= 1'b1;
     end
 
-    assign busy = (rst_r != R_IDLE) || (wr_st != W_IDLE);
+    assign busy = (rst_r != R_IDLE) || (wr_st != W_IDLE) || (GATHER_PARTIAL && !wcb_empty);
 
 endmodule

@@ -93,6 +93,28 @@ async def test_preload_and_fetch(dut):
 
 
 @cocotb.test()
+async def test_concurrent_bank_access(dut):
+    """两个 bank 的相同字地址应独立，预加载另一 bank 不影响当拍取指。"""
+    await start_clock_once(dut)
+    await idle_inputs(dut)
+    await reset_dut(dut)
+    for addr in (0, NUM_WORDS - 1):
+        for bank in (0, 1):
+            dut.load_bank.value = bank
+            await write_word(dut, addr, 0x1234_0000 + addr)
+            dut.fetch_bank.value = bank
+            dut.fetch_en.value = 1
+            dut.fetch_addr.value = addr
+            dut.load_bank.value = 1 - bank
+            await write_word(dut, addr, 0xABCD_0000 + addr)
+            assert int(dut.fetch_data.value) == 0x1234_0000 + addr
+            dut.fetch_bank.value = 1 - bank
+            assert await read_word(dut, addr) == 0xABCD_0000 + addr
+            dut.fetch_bank.value = bank
+            assert await read_word(dut, addr) == 0x1234_0000 + addr
+
+
+@cocotb.test()
 async def test_read_latency_is_one_cycle(dut):
     """取指口正好 1 拍延迟(fetch.sv 的 imem 协议就是这么假设的)。
 

@@ -22,6 +22,7 @@ BUILD = HERE / "build"
 SIM = HERE.parent.parent / "sim/simulator/build/tinygpt-run"
 RTL = HERE.parent.parent / "sim/run-sim/build/ai/run_sim"
 RTL_ADD = RTL.parent.parent / "ai-add/run_sim"
+TINY = HERE.parent.parent / "hw/tiny-rtl/build/tinygpt/tinygpt-zynq"
 
 
 @functools.lru_cache(maxsize=1)
@@ -36,8 +37,7 @@ def tokenizer_for(model):
     return Tokenizer.from_file(str(model / "tokenizer.json"))
 
 
-def request(args, *, reuse=False):
-    model = args.model.resolve()
+def load_model(model, *, fixture=False, reuse=False):
     manifest = model / "manifest.json"
     if not manifest.is_file():
         raise ValueError(f"{manifest} 不存在。先用 make -C sw/ai export 导出模型，或用 --model 指定导出目录")
@@ -45,11 +45,17 @@ def request(args, *, reuse=False):
     presets = {32: ("debug", 16), 128: ("v1", 128)}
     if meta.get("width") not in presets or meta.get("context") != presets[meta["width"]][1]:
         raise ValueError("仅支持已导出的 debug 和 v1 模型")
-    for name in ["weights.f32"] + ([] if args.fixture else ["tokenizer.json"]):
+    for name in ["weights.f32"] + ([] if fixture else ["tokenizer.json"]):
         if name not in meta["sha256"]:
             raise ValueError(f"模型缺少 {name}，文本推理需要训练后导出的目录")
         if not reuse and hashlib.sha256((model/name).read_bytes()).hexdigest() != meta["sha256"][name]:
             raise ValueError(f"模型文件校验失败 {name}")
+    return meta, presets[meta["width"]][0]
+
+
+def request(args, *, reuse=False):
+    model = args.model.resolve()
+    meta, preset = load_model(model, fixture=args.fixture, reuse=reuse)
     tokenizer = prompt = None
     if args.fixture:
         ids = meta["input_ids"]
@@ -67,7 +73,6 @@ def request(args, *, reuse=False):
     steps = meta["steps"] if args.tokens is None else args.tokens
     if steps < 1 or not ids or len(ids) + steps - 1 > meta["context"]:
         raise ValueError(f"输入 {len(ids)} 个 token，生成 {steps} 个。生成数应为正，输入数 + 生成数 − 1 不能超过 {meta['context']}")
-    preset, _ = presets[meta["width"]]
     return model, preset, ids, steps, tokenizer, prompt
 
 
@@ -218,8 +223,8 @@ def run(args, session=None):
                     no_repeat_ngram=args.no_repeat_ngram)
     if args.temperature or args.no_repeat_ngram:
         (directory/"sampling.txt").write_text(" ".join(map(str, sampling.values()))+"\n")
-    if args.backend == "sim":
-        command = [SIM, "record" if args.verify else "sim", directory]
+    if args.backend in ("sim", "tiny"):
+        command = [TINY if args.backend == "tiny" else SIM, "record" if args.verify else "sim", directory]
     else:
         binary = RTL_ADD if args.extra_fadd else RTL
         if args.div_slots == 4:
@@ -243,7 +248,7 @@ def run(args, session=None):
                     raise
                 if proc.wait():
                     raise ValueError(f"{args.backend} 推理失败，详见 {directory/'run.log'}")
-        elif args.backend == "rtl":
+        elif args.backend in ("rtl", "tiny"):
             print("正在逐周期仿真，首个 token 需要等待完整预填充。", flush=True)
             with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
                 for line in proc.stdout:
@@ -275,7 +280,8 @@ def run(args, session=None):
     data = dict(backend=args.backend, attention=args.attention, ops=args.ops, norm=args.norm,
                 schedule=args.schedule, compute_waits=waits, reused=reuse,
                 display=args.display, screen=args.screen,
-                extra_fadd=args.extra_fadd, div_slots=args.div_slots, cache_ffn=args.cache_ffn, sampling=sampling,
+                extra_fadd=args.extra_fadd, div_slots=1 if args.backend == "tiny" else args.div_slots,
+                cache_ffn=args.cache_ffn, sampling=sampling,
                 stream=args.stream, char_delay_ms=args.char_delay_ms if args.stream else 0,
                 model=str(model), prompt=prompt, input_ids=ids,
                 generated_ids=result, elapsed_seconds=elapsed, verified=args.verify)
@@ -300,7 +306,7 @@ def main():
     source.add_argument("--prompt-file", type=Path, help="读取 UTF-8 文件，保留换行")
     source.add_argument("--fixture", action="store_true", help="使用模型目录中的固定输入 ID")
     parser.add_argument("--tokens", type=int, help="新 token 数，默认 16，debug 默认 2")
-    parser.add_argument("--attention", choices=ATTENTION_MODES, default="history",
+    parser.add_argument("--attention", choices=ATTENTION_MODES,
                         help="默认双 SM 分头，v1 单行从第 17 个位置起拆分历史")
     parser.add_argument("--norm", choices=NORM_MODES, default="strict",
                         help="单行 LayerNorm，strict 按列累加，tree 单 warp 树形，fast 四 warp 树形")
@@ -308,7 +314,7 @@ def main():
                         help="RTL 每个 SM 的 FP32 除法槽数量，默认 2")
     parser.add_argument("--extra-fadd", action="store_true",
                         help="在 RTL 中为每个 SM 增加一条独立的 FP32 加减通路")
-    parser.add_argument("--ops", choices=OP_MODES, default="columns",
+    parser.add_argument("--ops", choices=OP_MODES,
                         help="默认单行按列量化，fused 可回退按行量化")
     parser.add_argument("--temperature", type=float, default=0.0, help="温度，默认 0 为贪心解码")
     parser.add_argument("--top-p", type=float, default=1.0, help="按累计概率保留候选，需正温度")
@@ -316,15 +322,15 @@ def main():
     parser.add_argument("--no-repeat-ngram", type=int, default=0,
                         help="禁止重复连续 N 个 token，含提示词，默认 0 关闭")
     parser.add_argument("--model", type=Path, default=BUILD/"run/prompt0")
-    parser.add_argument("--backend", choices=("sim", "rtl"), default="sim",
-                        help="sim 执行 SM 指令模拟器，rtl 执行逐周期 SoC 仿真")
+    parser.add_argument("--backend", choices=("sim", "rtl", "tiny"), default="sim",
+                        help="sim 指令模拟，rtl 双 SM 仿真，tiny 单 SM Zynq 仿真（默认 multi/multi/batch）")
     parser.add_argument("--verify", action="store_true", help="保存整数和中间状态，生成后与独立主机参考逐项核对")
     parser.add_argument("--stream", action="store_true", help="逐步显示生成文本，日志保留在运行目录。固定样例显示 ID")
     parser.add_argument("--screen", action="store_true", help="写入提示词并校验 480×270 完整显示帧")
     parser.add_argument("--display", choices=("off", "serial", "overlap"), default="off",
                         help="将新 token 送到 2D 帧缓冲，串行或与下一步嵌入重叠")
     parser.add_argument("--events", action="store_true", help="以 JSON Lines 输出文本、像素和计数")
-    parser.add_argument("--schedule", choices=("immediate", "batch", "pipeline"), default="pipeline",
+    parser.add_argument("--schedule", choices=("immediate", "batch", "pipeline"),
                         help="逐算子同步、按层批量提交或流水融合（v1 columns，其余沿用批量提交）")
     parser.add_argument("--cache-ffn", action="store_true",
                         help="在 v1 columns 流水预填充达到 16 行时，由同一 SM 共享 FFN 通道参数")
@@ -336,6 +342,14 @@ def main():
     parser.add_argument("--no-build", action="store_true", help="使用已编译的镜像和后端")
     try:
         args = parser.parse_args()
+        tiny = args.backend == "tiny"
+        args.attention = args.attention or ("multi" if tiny else "history")
+        args.ops = args.ops or ("multi" if tiny else "columns")
+        args.schedule = args.schedule or ("batch" if tiny else "pipeline")
+        if tiny and (args.attention not in ("serial", "reuse", "multi") or
+                     args.ops not in ("single", "gelu", "multi") or
+                     args.schedule == "pipeline" or args.cache_ffn):
+            parser.error("tiny 仅支持单 SM 调度，请使用 --attention multi --ops multi --schedule batch")
         if not args.resident:
             run(args)
             return

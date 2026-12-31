@@ -145,20 +145,12 @@ module mdu import core_pkg::*; #(
         end
     endfunction
 
-    function [5:0] clz32;
-        input [31:0] v;
-        /* verilator lint_off VARHIDDEN */   // 与模块里的 genvar i 同名, 函数内不影响
-        reg [5:0] i;
-        begin
-            clz32 = 32;
-            for (i = 0; i < 32; i = i + 1)
-                if (v[31-i]) begin
-                    clz32 = i;
-                    i = 32;
-                end
-        end
+    // Fixed trip count for synthesis. The highest set bit wins.
+    function automatic logic [5:0] clz32(input logic [31:0] v);
+        clz32 = 6'd32;
+        for (int bit_idx = 0; bit_idx < 32; bit_idx++)
+            if (v[bit_idx]) clz32 = 6'(31 - bit_idx);
     endfunction
-    /* verilator lint_on VARHIDDEN */
 
     wire src1_sign = mdu_src1[31];
     wire src2_sign = mdu_src2[31];
@@ -189,15 +181,15 @@ module mdu import core_pkg::*; #(
     always @(*) begin : arb_sel
         div_sel_valid = 1'b0;
         div_sel_stage = 5'd0;
-        for (si = DIV_DEPTH-1; si >= 0; si = si - 1) begin
+        for (si = 0; si < DIV_DEPTH; si = si + 1) begin
             if (div_v[si] && (div_rem[si] == 5'd0) && !div_out[si]) begin
                 div_sel_valid = 1'b1;
                 div_sel_stage = si[4:0];
-                disable arb_sel;
             end
         end
     end
 
+    wire div_push;
     wire div_head_discard = div_v[DIV_DEPTH-1] && div_out[DIV_DEPTH-1];
     wire div_sel_is_head  = div_sel_valid && (div_sel_stage == 5'(DIV_DEPTH-1));
     wire div_pop          = div_head_discard || (div_sel_is_head && div_push);
@@ -244,7 +236,7 @@ module mdu import core_pkg::*; #(
     wire mul_wants = mul_s1_valid;
     wire div_wants = div_sel_valid;
     wire mul_push  = mul_wants && comp_has_1;
-    wire div_push  = div_wants && (comp_has_2 ? 1'b1 : (comp_has_1 && !mul_push));
+    assign div_push = div_wants && (comp_has_2 ? 1'b1 : (comp_has_1 && !mul_push));
     wire mul_pop   = mul_push;   // 没有冲刷时, pop 等价于 push
 
     wire mul_issue_ok = !mul_s1_valid || mul_pop;

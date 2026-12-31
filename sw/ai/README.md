@@ -372,3 +372,25 @@ cat sim/simulator/build/tinygpt/v1/tokens.tsv
 | 同前缀的 `c.i32`、`output.f32` | 首层原始 INT32 输出 C[M,N] 及按 `(float(C) × sA) × sW + bias` 还原的结果 |
 
 提取单个算例时，按描述符 word2、word3 写入 A 和 W，按 word4 读回 C。对照 [GEMM 格式](../../docs/CMDS.md#611-gemm矩阵引擎opcode-0x18)。描述符使用完整 DDR 地址，缩小 RAM 的测试配置需要先检查映射范围。
+
+### Tiny 单 SM 的逐周期验证
+
+`--backend tiny` 把 [CpPort](../../tb/harness/tinygpt_zynq.cpp) 接到
+`tiny_zynq`。AXI-Lite、CP、SM、矩阵引擎和两路地址转换运行 RTL，PS 侧用测试 RAM
+代替外部 DDR。默认使用 `--attention multi --ops multi --schedule batch --norm strict`，
+最多 4 个 warp。该后端只有 1 个 FP 除法槽，不支持双 SM 调度。
+
+从仓库根目录运行。训练模型使用已导出的本地权重。
+
+```bash
+make -C sw/ai check-tiny-debug
+make -C sw/ai check-tiny CASE=prompt0
+python3 sw/ai/infer.py --backend tiny --model sw/ai/build/run128/prompt0 \
+    --prompt 'Once upon a time, a little rabbit' --tokens 16 --verify
+```
+
+`--verify` 在完整生成结束后、写出 `result.json` 前，逐位核对矩阵整数累加、
+各层隐藏状态、每步完整 logits 和最终 KV 缓存，另核对采样 ID。日志中的
+`Native W8A8 max logit delta` 另行比较原生浮点运算和着色器数学实现。
+`device/operations.tsv` 记录每批的周期与 warp 数。周期包含仿真主机的总线事务，
+与实板端到端耗时有差别。可将输出的请求目录用于[领航者裸机推理](../../fpga/zynq/ps/README.md)。

@@ -2,7 +2,9 @@
 
 module fpu #(
     parameter ID_WIDTH = 5,
-    parameter DIV_SLOTS = 2
+    parameter DIV_SLOTS = 2,
+    parameter FMA_DSP = 0,
+    parameter FMA_ONLY = 0
 )(
 
     input  wire                clk        ,
@@ -31,7 +33,8 @@ module fpu #(
     wire [31:0] fpu_result;
     wire [4:0]  fpu_fflags;
 
-    assign fpu_rsp = '{result: fpu_result, fflags: fpu_fflags};
+    wire arb_valid_out;
+    wire [ID_WIDTH-1:0] arb_id_out;
 
     wire is_fmac = (fpu_op[6:4] == 3'b001);
 
@@ -118,7 +121,7 @@ module fpu #(
     wire [ 4:0] fma_fflags;
 
     fma_unit #(
-        .ID_WIDTH (ID_WIDTH)
+        .ID_WIDTH (ID_WIDTH), .USE_DSP(FMA_DSP)
     ) u_fma_unit (
         .clk         (clk            ),
         .rst         (rst            ),
@@ -149,7 +152,7 @@ module fpu #(
         .s3_snan     (snan_c         ),
         .flush       (flush          ),
         .flush_id    (flush_id       ),
-        .wb_ack      (arb_grant[0]   ),
+        .wb_ack      (FMA_ONLY ? 1'b1 : arb_grant[0]),
         .busy_o      (fma_busy        ),
         .wb_valid    (fma_wb_valid   ),
         .wb_id       (fma_wb_id      ),
@@ -410,8 +413,8 @@ module fpu #(
         .req_data_i  (arb_data        ),
         .req_fflags_i(arb_fflags      ),
         .grant_o     (arb_grant       ),
-        .wb_valid_o  (fpu_valid       ),
-        .wb_id_o     (fpu_id_o        ),
+        .wb_valid_o  (arb_valid_out   ),
+        .wb_id_o     (arb_id_out      ),
         .wb_data_o   (fpu_result      ),
         .wb_fflags_o (fpu_fflags      ),
         .flush       (flush           ),
@@ -421,7 +424,13 @@ module fpu #(
     wire op_is_div  = (fpu_op == `FDIV_S );
     wire op_is_sqrt = (fpu_op == `FSQRT_S);
 
-    assign ready = (~op_is_div  | ~(&fdiv_busy)) &
+    // The companion pipe accepts only FMA-class instructions. Bypass
+    // arbitration so synthesis removes unused conversion and divide units.
+    assign fpu_valid = FMA_ONLY ? fma_wb_valid : arb_valid_out;
+    assign fpu_id_o = FMA_ONLY ? fma_wb_id : arb_id_out;
+    assign fpu_rsp.result = FMA_ONLY ? fma_result : fpu_result;
+    assign fpu_rsp.fflags = FMA_ONLY ? fma_fflags : fpu_fflags;
+    assign ready = FMA_ONLY ? ~fma_busy : (~op_is_div  | ~(&fdiv_busy)) &
                    (~op_is_sqrt | ~fsqrt_busy) &
                    ~fma_busy &
                    qk_free & cv_free;

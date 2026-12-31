@@ -17,11 +17,25 @@ int main(int argc, char** argv) try {
     uint64_t ticks = 0;
     std::ofstream trace("/dev/null"), raw, hidden;
     sm::Forward forward(dir,model,plan,100000000,ticks,trace,raw,req,true);
+    const bool hdmi = sm::fs::exists(dir/"chat.bin");
+    constexpr Word overlay = gpu::cmd::IMG_BASE + 0x3000;
+    gpu::driver::ImageHeader image{};
+    if (hdmi) {
+        if (gpu::driver::load_image(plan,overlay,(dir/"chat.bin").string(),&image)
+                != gpu::driver::ImageError::kOk ||
+            gpu::driver::upload_file(plan,0x80380000,(dir/"grid.bin").string()) != 4096+4800 ||
+            gpu::driver::upload_file(plan,0x80390000,(dir/"labels.bin").string()) != 1024*68)
+            throw std::runtime_error("invalid HDMI assets");
+        plan.poke(0x80383000,0);
+        forward.draw_overlay(overlay,image,false);
+    }
     for (int i=0; i<req.steps; ++i) {
         forward.step(req.ids,hidden);
         plan.sample();
+        if (hdmi) forward.draw_overlay(overlay,image,true);
         req.ids.assign(1,0); // shape placeholder, never serialized
     }
+    if (hdmi) plan.frame(false);
     plan.close();
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

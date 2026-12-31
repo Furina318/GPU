@@ -593,6 +593,19 @@ public:
         return values;
     }
 
+    // Between completed steps the single-SM board may temporarily load a
+    // second shader. Preserve the driver's image metadata and ring position.
+    void draw_overlay(Word addr, const gpu::driver::ImageHeader& image, bool append) {
+        if (!queued.empty() || addr < gpu::cmd::IMG_BASE + gpu.image().size_bytes ||
+            uint64_t(addr)+image.size_bytes > gpu::cmd::IMG_BASE + gpu::cfg::KERNEL_IMG_SIZE)
+            throw std::logic_error("unsafe overlay launch");
+        submit(gpu::cmd::load_kernel(addr,image.size_bytes,1));
+        submit(gpu::cmd::params(0,{Word(append)}));
+        submit(gpu::cmd::launch(image.entry_off,append ? 1 : 4,image.flags));
+        submit(gpu::cmd::load_kernel(gpu::cmd::IMG_BASE,gpu.image().size_bytes,1));
+        if (gpu.flush_and_wait(budget)) throw std::runtime_error("overlay launch failed");
+    }
+
     void present(int id, bool last) {
         display.queue(id);
         if (!last || !display.pending()) return;

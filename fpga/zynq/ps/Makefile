@@ -29,7 +29,12 @@ $(BUILD)/tiny_uart.elf: main.c run.h | $(BUILD)
 	$(ARM_CC) $(CFLAGS) -DUART_PLAN -c $< -o $(BUILD)/uart.o
 	$(ARM_LD) -Ttext=0x00100000 -e _start $(BUILD)/uart.o -o $@
 
-.PHONY: kernel kernel-pack
+.PHONY: kernel kernel-pack chat-hdmi
+chat-hdmi: $(BUILD)/pack $(BUILD)/chat.bin kernel-pack
+
+$(BUILD)/chat.bin: ../video/chat.S $(ROOT)/sw/assembly.py $(ROOT)/sw/generated/gpu_config.h | $(BUILD)
+	python3 $(ROOT)/sw/assembly.py $< --single-sm --format image -o $@
+
 kernel: kernel-pack $(BUILD)/kernel.elf
 kernel-pack: $(BUILD)/kernel-pack
 

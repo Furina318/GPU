@@ -64,6 +64,37 @@ python3 fpga/zynq/ps/chat.py C305B665ABCD /dev/ttyUSB0
 
 加 `--verify` 会额外运行 Verilator 比对各步 ID 和 logits 校验值，需提前运行 `make -C hw/tiny-rtl tinygpt`。需要逐位回读完整 logits 时，使用下方的 `run_board.sh` 验收流程。主机端自测命令为 `python3 -m unittest discover -s fpga/zynq/ps`。
 
+## HDMI 图形续写
+
+用电脑键盘在终端输入英文，按 Enter 提交。板卡 HDMI 显示与 [SDL 窗口](../../../sw/ai/README.md#sdl-显示) 共用字库和配色的 INPUT、OUTPUT 两区。无需在裸机上安装 SDL。保持显示器独立供电并选中 HDMI，接好 JTAG 和 PS USB UART。已有构建产物时在仓库根目录运行以下命令。
+
+```bash
+source "$HOME/Xilinx/Vivado/2024.1/settings64.sh"
+python3 fpga/zynq/ps/chat.py C305B665ABCD /dev/ttyUSB0 --hdmi
+```
+
+第一次提交会复位测试板并加载 HDMI 比特流、`kernel.elf`，先显示输入再传输模型。首次可能等几分钟。之后每轮复用 DDR 中未变化的数据。提交前的键盘编辑只在终端可见。每轮清屏显示新输入和逐 token 输出。可输入 `/continue`、`/new`、`/tokens 32` 或 `/quit`。模型适合英文故事续写，采用贪心采样。
+
+已正常退出 HDMI 会话且板卡保持上电时，可用以下命令免去 JTAG 重载。新进程从空的对话上下文开始。若曾断电、强制中断或切换到无显示版，请去掉 `--reuse` 重新启动。
+
+```bash
+python3 fpga/zynq/ps/chat.py C305B665ABCD /dev/ttyUSB0 --hdmi --reuse
+```
+
+加 `--prompt 'Once upon a time, a little rabbit' --tokens 16` 可自动运行一轮。加 `--verify` 还会用同一计划在 Verilator 中对照 token、logits 校验值和画面记录，耗时另计。
+
+- [chat.S](../video/chat.S) 将 40×30 个 8×8 字符格绘制到 320×240 帧缓冲，HDMI 放大到 640×480。输入区最多显示 288 字符，较长时保留尾部并加省略号。输出区每行 36 字符，每 504 字符翻页。空白按空格处理，字库之外的字符显示为问号。
+- [hdmi_chat.py](hdmi_chat.py) 从分词器构造 1024 个 token 的文本表。GPU 地址 `0x80380000`、`0x80381000`、`0x80383000`、`0x80390000` 分别放置字库、初始画面、光标和文本表。ARM 每次选出 token 后，单 SM 暂时切换到绘制内核，读取该 ID 并追加字形，随后恢复 TinyGPT 内核。两个内核分时运行。
+- ARM 在本轮末尾读回 DDR 帧缓冲并计算统计值。主机用生成的 ID 独立绘制参考画面，比较首像素、异色像素数和整帧校验值。显示器锁定和画面可见性仍需现场确认。
+
+从源码构建时，先按[图形程序说明](../video/README.md#从源码构建)准备 HDMI 比特流、`kernel.elf` 和模型目录，再执行
+
+```bash
+make -C sw/ai build/sm.bin
+make -C fpga/zynq/ps chat-hdmi
+python3 -m unittest discover -s fpga/zynq/ps
+```
+
 ## 构建
 
 在仓库根目录执行。需要 Vivado、XSDB、Verilator、C++17 编译器和 ARM 裸机工具链。先完成[离线实现](../README.md)，再运行下面的命令。把 REQUEST 设为本次推理打印的目录。使用绝对路径，避免 make 切换目录时指向其他文件。

@@ -1,5 +1,7 @@
 # 领航者 7020 上运行自己的图形内核
 
+要在外接屏幕显示 TinyGPT 输入与逐 token 续写，请使用 [HDMI 图形续写](../ps/README.md#hdmi-图形续写)。
+
 ## 直接运行
 
 使用 JTAG 启动的专用测试板。下载会复位 ARM 和 FPGA 并占用 DDR，断电后需要重新下载。请连接 JTAG、P5 选择 PS 的 USB UART 和板载 HDMI。显示器单独供电，选择对应 HDMI 输入。板卡的 USB_SLAVE 接 PS USB 2.0，HDMI 差分对接 PL，见[领航者 FPGA 开发指南第三章](https://www.openedv.com/forum.php?action=printable&mod=viewthread&tid=331198)。串口消失时见 [CH340 排障](../ps/README.md#usb-串口排障)。

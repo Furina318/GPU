@@ -100,6 +100,13 @@ public:
 };
 
 // Exercise the bare-metal control loop with the same PS-side bus model.
+#define KERNEL_PLAN
+static int frame_command() {
+    std::fflush(stdout);
+    return std::getchar();
+}
+static void send(const char* s) { std::fputs(s,stdout); }
+static void hex(Word value) { std::printf("%08x",value); }
 #include "../../fpga/zynq/ps/run.h"
 ZynqPort* bus;
 static Word ps_read(Word a) {

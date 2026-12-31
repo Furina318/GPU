@@ -2,7 +2,16 @@
 set_param general.maxThreads 2
 open_checkpoint [lindex $argv 0]
 if {[get_property PART [current_project]] ne "xc7z020clg400-1"} { error "Part mismatch" }
-if {[llength [get_ports -quiet -filter {NAME !~ DDR* && NAME !~ FIXED_IO*}]]} {
+set extra [get_ports -quiet -filter {NAME !~ DDR* && NAME !~ FIXED_IO*}]
+if {[lindex $argv 1] eq "hdmi"} {
+    if {[llength $extra] != 8} { error "Expected four differential pairs" }
+    foreach pin $extra {
+        if {![regexp {^video_[pn]\[[0-3]\]$} $pin] || [get_property IOSTANDARD $pin] ne "TMDS_33"} {
+            error "Unexpected HDMI pin $pin"
+        }
+    }
+    report_io -file video_io.rpt
+} elseif {[llength $extra]} {
     error "Unexpected external PL ports"
 }
 foreach type {max min} {

@@ -6,7 +6,24 @@ create_project -force tiny_soc ./tiny_soc -part $part
 set_property target_language Verilog [current_project]
 source $here/../../hw/tiny-rtl/add_sources.tcl
 add_files -norecurse [list $here/../../hw/rtl/defines.vh $here/../../hw/rtl/fpu/fpu_config.vh]
-add_files -norecurse [list $here/tiny_window.v $here/tiny_zynq.v]
+add_files -norecurse $here/tiny_window.v
+set video [expr {[lindex $argv 2] eq "hdmi"}]
+if {$video} {
+    if {[lindex $argv 1] ne "navigator7020"} {error "HDMI requires Navigator 7020"}
+    # IP Integrator discovers module pins before applying fileset defines.
+    set src [open $here/tiny_zynq.v r]
+    set dst [open tiny_zynq_video.v w]
+    puts $dst {`define TINY_VIDEO}
+    puts $dst [read $src]
+    puts $dst {`undef TINY_VIDEO}
+    close $src
+    close $dst
+    add_files -norecurse [file normalize tiny_zynq_video.v]
+    add_files -norecurse [list $here/video/video.v $here/video/hdmi.v]
+    add_files -fileset constrs_1 -norecurse $here/video/hdmi.xdc
+} else {
+    add_files -norecurse $here/tiny_zynq.v
+}
 update_compile_order -fileset sources_1
 create_bd_design system
 
@@ -48,6 +65,11 @@ foreach port {DDR FIXED_IO} {
 }
 
 create_bd_cell -type module -reference tiny_zynq gpu
+if {$video} {
+    foreach name {video_p video_n} {
+        connect_bd_net [create_bd_port -dir O -from 3 -to 0 $name] [get_bd_pins gpu/$name]
+    }
+}
 add_ip reset proc_sys_reset:5.0
 net ps/FCLK_CLK0 ps/M_AXI_GP0_ACLK ps/S_AXI_HP0_ACLK ps/S_AXI_HP1_ACLK reset/slowest_sync_clk gpu/clk
 net ps/FCLK_RESET0_N reset/ext_reset_in

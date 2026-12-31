@@ -1,5 +1,8 @@
 // Verilog module reference for Vivado IP Integrator. Keep all buses on FCLK0.
 module tiny_zynq (
+`ifdef TINY_VIDEO
+    output wire [3:0] video_p, video_n,
+`endif
     (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 CLK CLK" *)
     (* X_INTERFACE_PARAMETER = "XIL_INTERFACENAME CLK, ASSOCIATED_BUSIF S_AXI:M_AXI_A:M_AXI_B, ASSOCIATED_RESET resetn" *)
     input wire clk,
@@ -336,4 +339,13 @@ module tiny_zynq (
         .m_rlast(m_axi_b_rlast),
         .rlast(gpu_m_axi_b_rlast)
     );
+`ifdef TINY_VIDEO
+    tiny_hdmi video(
+        .clk(clk), .resetn(resetn),
+        .aw(gpu_m_axi_a_awvalid && gpu_m_axi_a_awready),
+        .addr(gpu_m_axi_a_awaddr),
+        .beat(gpu_m_axi_a_wvalid && gpu_m_axi_a_wready),
+        .last(m_axi_a_wlast), .strb(m_axi_a_wstrb), .data(m_axi_a_wdata),
+        .video_p(video_p), .video_n(video_n));
+`endif
 endmodule

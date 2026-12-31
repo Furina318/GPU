@@ -1,5 +1,7 @@
 # Tiny GPU 接入 Zynq-7000
 
+可直接运行 [clear、自定义 SG 程序和板载 HDMI 输出](video/README.md)。
+
 本目录提供 XC7Z020 的离线参考工程和[正点原子领航者 7020 裸机推理流程](ps/README.md)。用 [create.tcl](create.tcl) 生成 Vivado Block Design 和顶层 `system_wrapper`，以 [tiny_zynq.v](tiny_zynq.v) 作为 RTL 模块引用，内部实例化 [tiny_gpu](../../hw/tiny-rtl/tiny_gpu.sv)。不依赖仿真 SoC、RAM 或主机旁路。
 
 ## IP 连接

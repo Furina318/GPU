@@ -52,3 +52,32 @@ navigator-bit:
 	mkdir -p "$(NAV_OUT)"
 	cd "$(NAV_OUT)" && flock "$(CURDIR)/build/synth.lock" "$(VIVADO)" -mode batch \
 	    -source "$(CURDIR)/zynq/bit.tcl" -tclargs "$(ZYNQ_OUT)/system_routed.dcp"
+
+# Keep the display implementation independent of the validated inference image.
+VIDEO_OUT := $(CURDIR)/build/navigator-hdmi
+.PHONY: video-project video-synth video-route video-bit video
+video-project video-synth video-route video-bit:
+	mkdir -p "$(VIDEO_OUT)"
+	cd "$(VIDEO_OUT)" && flock "$(CURDIR)/build/synth.lock" "$(VIVADO)" -mode batch \
+	    -source "$(CURDIR)/zynq/$(if $(filter video-project,$@),create,$(patsubst video-%,%,$@)).tcl" \
+	    -tclargs $(if $(filter video-bit,$@),system_routed.dcp hdmi,$(PART) navigator7020 hdmi)
+video:
+	$(MAKE) video-project
+	$(MAKE) video-synth
+	$(MAKE) video-route
+	$(MAKE) video-bit
+
+.PHONY: video-test
+video-test:
+	mkdir -p "$(VIDEO_OUT)/test"
+	CCACHE_DIR="$(VIDEO_OUT)/test/cache" CCACHE_TEMPDIR="$(VIDEO_OUT)/test/tmp" \
+	verilator --binary --timing -j 2 --top-module test_video --Mdir "$(VIDEO_OUT)/test" \
+	    zynq/video/video.v zynq/video/test_video.sv
+	"$(VIDEO_OUT)/test/Vtest_video"
+
+.PHONY: video-serial-test
+video-serial-test:
+	mkdir -p "$(VIDEO_OUT)/serial"
+	cd "$(VIDEO_OUT)/serial" && xvlog --sv $(addprefix $(CURDIR)/zynq/video/,video.v hdmi.v test_serial.sv) "$$XILINX_VIVADO/data/verilog/src/glbl.v"
+	cd "$(VIDEO_OUT)/serial" && xelab --timescale 1ps/1ps --mt 2 -L unisims_ver -L secureip test_serial glbl -s serial_test
+	cd "$(VIDEO_OUT)/serial" && xsim serial_test -runall && grep -q 'PASS TMDS pins' xsim.log

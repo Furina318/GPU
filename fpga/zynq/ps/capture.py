@@ -8,7 +8,8 @@ import time
 import tty
 
 
-def capture(fd, output, timeout, raw, payload=None, *, start=None, echo=True):
+def capture(fd, output, timeout, raw, payload=None, *, start=None, echo=True, ready_timeout=None,
+            on_line=None):
     previous = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
@@ -19,14 +20,16 @@ def capture(fd, output, timeout, raw, payload=None, *, start=None, echo=True):
         if start:
             start()  # Arm the tty before the board can send READY.
         deadline = time.monotonic() + timeout
+        ready_by = time.monotonic() + ready_timeout if ready_timeout else deadline
         buf = b""
         started = False
         if echo:
-            print("Waiting for TINYGPU READY" if payload else "Waiting for TINYGPU START", flush=True)
+            print("Waiting for UART READY" if payload else "Waiting for TINYGPU START", flush=True)
         while True:
-            left = deadline - time.monotonic()
+            waiting = payload and not payload.ready
+            left = (ready_by if waiting else deadline) - time.monotonic()
             if left <= 0 or not select.select([fd], [], [], left)[0]:
-                raise TimeoutError("UART timeout")
+                raise TimeoutError("UART READY timeout" if waiting else "UART timeout")
             chunk = os.read(fd, 4096)
             if not chunk:
                 raise EOFError("USB serial disconnected")
@@ -55,6 +58,12 @@ def capture(fd, output, timeout, raw, payload=None, *, start=None, echo=True):
                 output.flush()
                 if echo:
                     print(line.decode("ascii"), flush=True)
+                if on_line:
+                    reply = on_line(line)
+                    if reply:
+                        if os.write(fd, reply) != len(reply):
+                            raise OSError("无法发送帧控制命令")
+                        deadline = time.monotonic() + timeout
                 if line.startswith(b"RESULT "):
                     return
     finally:

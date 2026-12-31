@@ -4,6 +4,7 @@ open_checkpoint system_synth.dcp
 if {[llength $argv] && [get_property PART [current_project]] ne [lindex $argv 0]} {
     error "Part mismatch. Rebuild the project and synthesis checkpoint with the requested PART."
 }
+if {[lindex $argv 2] eq "hdmi"} {source [file join [file dirname [info script]] video implement.tcl]}
 opt_design
 place_design
 write_checkpoint -force system_placed.dcp

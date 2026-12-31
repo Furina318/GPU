@@ -1,5 +1,7 @@
 # 领航者 7020 的裸机 TinyGPT 推理
 
+图形程序请参阅 [实板运行 clear 与自定义内核](../video/README.md)。
+
 板卡采用 JTAG 启动，初始状态下没有板上操作系统。下载会复位 PS、重配 PL 并覆盖本次使用的 DDR 区域，不写入 Flash、SD 或 eMMC。仅在专用测试板上运行。
 
 - 根据[领航者的嵌入式实验配置](https://openvela.csdn.net/694c9def5b9f5f31781a83f7.html)，[工程脚本](../create.tcl)设置 33.333333 MHz 输入、32 位 DDR3L、MT41K256M16 RE-125 兼容参数、UART0 MIO14/15 和 115200 8N1。GPU 使用低 512 MiB 地址窗口。核对自己的核心板和[资料版本](https://www.openedv.com/docs/boards/fpga/zdyz_linhanz%28V2%29.html)。
@@ -7,6 +9,36 @@
 - PC 完成分词和权重打包。[pack.cpp](pack.cpp) 复用 `sm::Forward`，为固定长度的贪心请求编译出 DDR 写入、提交和采样序列，不读取参考输出。脚本只接受本机可信的工程、镜像和任务文件。
 - Cortex-A9 在复位后的无数据缓存环境运行 [main.c](main.c)，加载权重、内核、输入 token 和命令环。它在写屏障后通过 GP0 发布队尾、敲门、轮询完成。GPU 经 HP0/HP1 访问 DDR，在硬件执行各层和词表投影。ARM 从每步 1024 个 logits 中选出最大值，将 ID 写回下一步输入。UART 按步发送十六进制序号、ID 和 32 位校验值。PC 回读每步完整 logits 逐位核对。
 - 裸机独占地址包括 ELF `0x00100000`、栈顶 `0x00400000`、状态和 ID `0x00500000`、logits 副本 `0x00600000`、命令环 `0x01000000`、常量和内核 `0x02000000`、计划 `0x04000000` 及模型工作区 `0x18000000–0x183FFFFF`。GPU 侧模型区从 `0x80000000` 开始。
+
+## USB 串口排障
+
+Linux 上 USB UART 用于 PC 与 ARM 之间的命令和结果传输。JTAG 独立下载，`USB_SLAVE` 和 HDMI 也是另外的接口。能正常打开串口时，跳过本节。
+
+本机 Ubuntu 自带的 BRLTTY 盲文设备规则也匹配 CH340 的 USB ID `1a86:7523`，有时在插入时会占用接口，使 `ttyUSB0` 消失。先检查实际设备、端口和驱动。
+
+```bash
+lsusb -d 1a86:7523
+ls -l /dev/serial/by-id/
+lsusb -t
+systemctl is-active brltty-udev.service
+journalctl -k -b | grep -Ei 'ch341|brltty|ttyUSB' | tail -20
+```
+
+若接口已由 `ch341` 绑定，使用实际端口即可。权限不足时检查 `id` 与串口的用户组，串口被占用时用 `fuser /dev/ttyUSB0` 定位程序。若确认是 BRLTTY 抢占，且没有正在使用的盲文设备，才执行下面的临时恢复。本机这次的接口为 `1-2.2:1.0`，换 USB 口或虚拟机重连后可能变化。
+
+```bash
+grep -Hi '^PRODUCT=1a86/7523/' /sys/bus/usb/devices/*:*/uevent
+# 核对上面列出的接口路径，多个设备时先确认对应板卡
+iface=1-2.2:1.0
+if grep -qi '^PRODUCT=1a86/7523/' "/sys/bus/usb/devices/$iface/uevent" &&
+   [ ! -L "/sys/bus/usb/devices/$iface/driver" ]; then
+    sudo systemctl stop brltty-udev.service &&
+    printf '%s' "$iface" | sudo tee /sys/bus/usb/drivers/ch341/bind
+fi
+ls -l /dev/serial/by-id/
+```
+
+`stop` 只停止当前服务，可能中断盲文设备，未禁用开机启动。`&&` 要求前一步成功。`printf` 输出接口编号，`sudo tee` 用管理员权限把它写给内核的 ch341 驱动以重新绑定。若服务原本运行且需要恢复，串口工作完成后执行 `sudo systemctl start brltty-udev.service`。脚本不自动停止服务。
 
 ## 在板上交互续写
 

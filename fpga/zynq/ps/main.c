@@ -1,11 +1,11 @@
 // JTAG boot only. The Navigator's ps7_init sets UART0 to 115200 8N1.
 // Enter from processor reset with the MMU and data cache disabled.
 #include <stdint.h>
+#define UART 0xe0000000u
 static void send(const char *s);
 static void hex(uint32_t x);
 #include "run.h"
 
-#define UART 0xe0000000u
 #define REPORT 0x00500000u
 #define SNAPSHOT 0x00600000u
 #define PLAN 0x04000000u
@@ -43,6 +43,12 @@ static void report_token(uint32_t step, uint32_t id, uint32_t sum) {
 }
 
 #ifdef UART_PLAN
+#ifdef KERNEL_PLAN
+static int frame_command(void) {
+    while (ps_read(UART+0x2c) & 2) {}
+    return ps_read(UART+0x30) & 255;
+}
+#endif
 static uint32_t receive_word(int *timeout) {
     uint32_t word = 0;
     for (unsigned shift = 0; shift < 32; shift += 8) {
@@ -87,7 +93,11 @@ static void query(const char *kind, uint32_t start, uint32_t end) {
 // repair and verify each 2 KiB block before checking the full plan.
 static int receive_plan(int *resident) {
     while (!(ps_read(UART+0x2c) & 2)) (void)ps_read(UART+0x30);
+#ifdef KERNEL_PLAN
+    send("KERNEL READY 3\r\n");
+#else
     send("TINYGPU READY 2\r\n");
+#endif
     while (ps_read(UART+0x2c) & 2) {}
     int timeout = 0;
     uint32_t words = receive_word(&timeout), expected = receive_word(&timeout);

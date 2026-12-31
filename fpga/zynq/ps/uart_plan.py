@@ -24,11 +24,13 @@ def encode(words):
 
 
 class Upload:
-    def __init__(self, data, *, resident=False, verbose=True):
+    def __init__(self, data, *, resident=False, verbose=True, kernel=False, stream=False):
         if not data or len(data) % 8 or len(data) > 0x1000000:
             raise ValueError("invalid plan length")
         self.words = struct.unpack(f"<{len(data)//4}I", data)
         self.data = memoryview(data)
+        self.kernel = kernel
+        self.stream = stream
         self.resident = resident
         self.verbose = verbose
         self.crc = False
@@ -37,8 +39,12 @@ class Upload:
         self.ready = False
 
     def reply(self, line):
-        if line.endswith((b"TINYGPU READY", b"TINYGPU READY 2")):
-            self.crc = line.endswith(b" 2")
+        if line.endswith((b"TINYGPU READY", b"TINYGPU READY 2", b"KERNEL READY 2", b"KERNEL READY 3")):
+            if self.kernel != line.endswith((b"KERNEL READY 2", b"KERNEL READY 3")):
+                raise ValueError("ARM 程序类型不匹配，请重新加载对应的 ELF")
+            if self.stream and not line.endswith(b"KERNEL READY 3"):
+                raise ValueError("连续运行需要新版 kernel.elf，请用 --hdmi 重新加载")
+            self.crc = line.endswith((b" 2", b" 3"))
             if self.resident and not self.crc:
                 raise ValueError("请重新构建 tiny_uart.elf 以支持多轮推理")
             self.ready = True

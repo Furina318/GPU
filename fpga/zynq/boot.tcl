@@ -1,16 +1,30 @@
 # Run from fpga/build/navigator7020 using XSDB on a JTAG-booted board.
 # Usage: xsdb ../../zynq/boot.tcl CABLE_SERIAL plan.bin output_prefix
-set chat [expr {[llength $argv] == 4 && [lindex $argv 3] eq "chat"}]
+# For the built-in test pattern only: xsdb ../../zynq/boot.tcl CABLE_SERIAL bars
+set bars [expr {[llength $argv] == 2 && [lindex $argv 1] eq "bars"}]
+set mode [lindex $argv 3]
+set kernel [expr {$mode in {kernel hdmi}}]
+set chat [expr {[llength $argv] == 4 && ($mode eq "chat" || $kernel)}]
 set uart [expr {$chat || ([llength $argv] == 4 && [lindex $argv 3] eq "uart")}]
-if {!$uart && [llength $argv] != 3} {error "Expected cable serial, plan.bin, output prefix, optional uart or chat"}
+if {!$bars && !$uart && [llength $argv] != 3} {error "Expected cable serial, plan.bin, output prefix, optional uart, chat, kernel or hdmi"}
 set elf [expr {$uart ? "tiny_uart.elf" : "tiny.elf"}]
 lassign $argv serial plan out
 set init tiny_soc/tiny_soc.gen/sources_1/bd/system/ip/system_ps_0/ps7_init.tcl
-foreach f [list $init tiny_gpu.bit $elf $plan] {
+if {$kernel} {set elf kernel.elf}
+set bit tiny_gpu.bit
+if {$bars || $mode eq "hdmi"} {
+    set init [file join .. navigator-hdmi $init]
+    set bit ../navigator-hdmi/tiny_gpu.bit
+}
+set files [list $init $bit]
+if {!$bars} {lappend files $elf $plan}
+foreach f $files {
     if {![file isfile $f]} {error "Missing $f"}
 }
-set bytes [file size $plan]
-if {$bytes < 8 || $bytes % 8 || $bytes > 0x1000000} {error "Invalid plan size"}
+if {!$bars} {
+    set bytes [file size $plan]
+    if {$bytes < 8 || $bytes % 8 || $bytes > 0x1000000} {error "Invalid plan size"}
+}
 source $init
 connect
 after 1000
@@ -58,7 +72,7 @@ after 1000
 cpu
 stop
 targets -set -filter {name == "xc7z020"}
-fpga -file tiny_gpu.bit
+fpga -file $bit
 puts "PL configured"
 cpu
 ps7_init
@@ -67,6 +81,12 @@ after 100
 puts "DDR [mrd 0xf8006054]"
 if {([mrd -value 0xf8006054] & 7) != 1} {
     error "DDR not ready"
+}
+if {$bars} {
+    # The PL produces bars until the first framebuffer write. Leave CPU0 stopped.
+    puts "HDMI color bars selected. Use run_kernel.py --hdmi to start a kernel session."
+    disconnect
+    exit
 }
 # Exercise DDR in the scratch space before downloading any commands.
 mwr 0x18000000 0xa55a5aa5
@@ -109,7 +129,7 @@ mwr 0x00500000 0xffffffff
 mwr 0x00500004 0
 con
 if {$chat} {
-    # In a persistent session the host reads completion over UART.
+    # The interactive and kernel hosts read completion over UART.
     disconnect
     exit
 }

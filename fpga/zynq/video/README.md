@@ -76,6 +76,27 @@ xsdb fpga/zynq/video/probe.tcl C305B665ABCD 3
 
 测试后用 `--hdmi` 重新建立运行环境。彩条期间、断电后或使用原版无显示比特流时，`--reuse` 不能开启 HDMI。若只有彩条可见，检查 GPU 写入的地址、端口和字节使能。
 
+## 在板上运行 anim.S
+
+从仓库根目录运行 [anim_hdmi.S](anim_hdmi.S) 可在 320×240 帧缓冲中绘制移动斜条纹和沿对角线移动的色块。首次启动或复位后执行
+
+```bash
+source "$HOME/Xilinx/Vivado/2024.1/settings64.sh"
+python3 fpga/zynq/ps/run_kernel.py fpga/zynq/video/anim_hdmi.S \
+    --hdmi --params 76800 32 0x10000000 0 320 240 40 \
+    0xff142044 0xff2878ba 0xffffce40 --frame-word 3
+```
+
+已有 HDMI 图形会话时把 `--hdmi` 换为 `--reuse`。按 Ctrl+C 停止，或加 `--frames 5` 只运行五帧。参数依次为像素数、线程步长、帧缓冲基址、起始帧号、宽、高、色块大小、两种背景色和色块颜色。颜色使用 ARGB8888。第四个字是帧号，因此指定 `--frame-word 3`。调色板在这条命令中保持固定。
+
+仓库的[原版 anim.S](../../../sw/kernels/anim.S) 使用方形画布，边长为 2 的幂。下面的原版示例将第 5、6 个字设为 255 和 8，分别表示宽度掩码和右移位数。它按 256×256 连续写入前 65,536 个像素。HDMI 固定按每行 320 个像素扫描，因此会错行，末尾还会保留旧画面。用此命令可单独检查原版的执行状态。
+
+```bash
+python3 fpga/zynq/ps/run_kernel.py sw/kernels/anim.S \
+    --reuse --params 65536 32 0x10000000 0 255 8 40 \
+    0xff142044 0xff2878ba 0xffffce40 --frame-word 3 --frames 3
+```
+
 ## 改写内核
 
 把 [fill.sg](../../../sw/sg/fill.sg) 复制为自己的文件，例如 `/tmp/my_fill.sg`。入口名可自定义。下面的内核按像素编号每 16 像素切换颜色。
